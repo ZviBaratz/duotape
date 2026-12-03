@@ -15,6 +15,8 @@ command line or the configuration, and says so here.
   answer as the tray app started and its user manager restarts later (an upgrade of systemd, for example).
 - `duotape status` says "Discarding…" during a discard, as the tray does, instead of "Saving…". As a recording ends,
   it says how the session ended at once, instead of "cancelled · audio only" or "saved · audio only" for a moment.
+- "Open recordings folder" in the tray says why when the folder cannot be created ("Cannot open the recordings
+  folder"), instead of doing nothing.
 
 ## [0.1.0] - 2026-12-03
 
