@@ -1097,7 +1097,10 @@ def test_stop_help_says_when_wait_exits_1(paths: RuntimePaths, capsys: pytest.Ca
     with pytest.raises(SystemExit):
         main(["stop", "--help"], FakeSystem(paths).dependencies())
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "exit 1 if the recording failed or is still saving after 180 s" in help_text
+    expected_wait_help = (
+        "exit 1 if the recording failed, was discarded with something left behind, or is still saving after 180 s"
+    )
+    assert expected_wait_help in help_text
 
 
 def test_toggle_while_busy_says_so_on_the_terminal(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
