@@ -11,6 +11,8 @@ command line or the configuration, and says so here.
 
 - The tray icon no longer stays hidden when the last recording's folder cannot be looked at: inside a folder that
   cannot be opened, or on a network folder whose connection dropped (Python 3.11 to 3.13).
+- `duotape status` says "Discarding…" during a discard, as the tray does, instead of "Saving…". As a recording ends,
+  it says how the session ended at once, instead of "cancelled · audio only" or "saved · audio only" for a moment.
 
 ## [0.1.0] - 2026-12-03
 

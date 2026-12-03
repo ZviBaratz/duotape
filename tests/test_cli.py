@@ -601,6 +601,53 @@ def test_status_json_keeps_a_discards_phase_cancelled(paths: RuntimePaths, capsy
     assert json.loads(capsys.readouterr().out)["phase"] == "cancelled"
 
 
+def test_status_during_a_discard_says_discarding(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    write_recording_status(paths, phase=SessionPhase.STOPPING, is_discard_requested=True)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines()[0] == "Discarding…"
+
+
+@pytest.mark.parametrize(
+    ("ended_status", "expected_line"),
+    [
+        (
+            SessionStatus(SessionPhase.CANCELLED, "audio", "2026-11-24T14:00", "", is_discard_requested=True),
+            "not recording (last session: discarded)",
+        ),
+        (
+            SessionStatus(SessionPhase.CANCELLED, "audio", "2026-11-24T14:00", ""),
+            "not recording (last session: cancelled)",
+        ),
+        (
+            SessionStatus(SessionPhase.SAVED, "audio", "2026-11-24T14:00", "/r/x"),
+            "not recording (last session: saved, /r/x)",
+        ),
+        (
+            SessionStatus(SessionPhase.FAILED, "audio", "2026-11-24T14:00", "/r/x"),
+            "not recording (last session: failed, /r/x)",
+        ),
+    ],
+    ids=["discarded", "cancelled", "saved", "failed"],
+)
+def test_status_of_a_session_whose_end_is_written_says_how_it_ended_while_its_unit_exits(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str], ended_status: SessionStatus, expected_line: str
+) -> None:
+    # The supervisor writes the end, then starts the transcript's and listening copy's units or deletes the files left
+    # by a discard, and only then exits: the unit is still active for that moment.
+    write_status(paths.status_file, ended_status)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out == f"{expected_line}\n"
+
+
+def test_status_json_of_a_session_whose_end_is_written_keeps_the_units_state(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_status(paths.status_file, SessionStatus(SessionPhase.SAVED, "audio", "2026-11-24T14:00", "/r/x"))
+    main(["status", "--json"], FakeSystem(paths, unit_state="active").dependencies())
+    reported = json.loads(capsys.readouterr().out)
+    assert (reported["phase"], reported["active"]) == ("saved", True)
+
+
 def test_stop_while_saving_waits_with_wait(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
     system = FakeSystem(paths, unit_state="deactivating")
     states = iter(["deactivating", "deactivating", "inactive"])

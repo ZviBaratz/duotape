@@ -28,7 +28,7 @@ from duotape.config import (
     is_language_code,
     load_settings,
 )
-from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE
+from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE, DISCARDING_STATUS
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import Urgency, notify_once, notify_replacing
@@ -99,6 +99,9 @@ SAVING_VERB = "saving"
 DISCARDING_VERB = "discarding"
 # What `duotape status` calls a discarded last session; its `--json` phase stays "cancelled".
 DISCARDED_SESSION_WORD = "discarded"
+# Phases a session writes at its end. Its unit runs a moment longer (it starts the listening copy's and the
+# transcript's units, or exits after a discard), and `duotape status` already says how it ended.
+ENDED_PHASES = frozenset({SessionPhase.SAVED, SessionPhase.FAILED, SessionPhase.CANCELLED})
 CALL_END_WAIT_LIMIT_S = 2 * 3600
 USAGE_EXIT_CODE = 2
 INTERRUPTED_EXIT_CODE = 130  # the shell's convention for a command ended by Ctrl-C: 128 + SIGINT
@@ -602,14 +605,15 @@ def describe_activity(status: SessionStatus, elapsed_s: int | None) -> str:
     -------
     str
         "Recording 12:34 · audio only" while recording; plain "Starting…" while starting, since the supervisor's
-        starting mode is "audio only" all through OBS's load; "Saving…" while stopping; else the phase and the mode.
+        starting mode is "audio only" all through OBS's load; "Saving…" while stopping, or "Discarding…" for a
+        confirmed discard, as the tray says; else the phase and the mode.
     """
     if status.phase == SessionPhase.RECORDING:
         return describe_recording(elapsed_s, status.mode)
     if status.phase == SessionPhase.STARTING:
         return "Starting…"
     if status.phase == SessionPhase.STOPPING:
-        return "Saving…"
+        return DISCARDING_STATUS if status.is_discard_requested else "Saving…"
     return f"{status.phase} · {describe_mode(status.mode)}"
 
 
@@ -652,7 +656,8 @@ def command_status(arguments: argparse.Namespace, dependencies: CliDependencies)
             report["elapsed_seconds"] = elapsed_s
         print(json.dumps(report))
         return 0
-    if not is_active:
+    has_session_ended = status is not None and status.phase in ENDED_PHASES
+    if not is_active or has_session_ended:
         print(f"not recording{_describe_last_session(status)}")
         return 0
     if status is None:
