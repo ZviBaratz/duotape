@@ -33,8 +33,8 @@ NO_SYSTEMD_BUS_ADDRESS = "unix:path=/nonexistent/duotape-test-bus"
 # What the bus answers a call to a name nobody owns, as while a user manager re-executes.
 MANAGER_MISSING_ERRORS = ["org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner"]
 # A fake user manager. Its arguments are the bus address, each unit that exists at the start as ``name=state``, and
-# optionally ``slow=getunit`` or ``slow=get`` (see ``slow`` below) and ``getunit_error=<D-Bus error name>`` (see
-# ``fail-getunit`` below). Like systemd, it keeps a set of subscribed clients
+# optionally ``slow=subscribe``, ``slow=getunit`` or ``slow=get`` (see ``slow`` below) and
+# ``getunit_error=<D-Bus error name>`` (see ``fail-getunit`` below). Like systemd, it keeps a set of subscribed clients
 # (``AlreadySubscribed`` for a second ``Subscribe``, ``NotSubscribed`` for an unmatched ``Unsubscribe``) and sends
 # ``UnitNew``, ``UnitRemoved`` and ``PropertiesChanged`` to them only. ``Properties.Get`` on the path of an unloaded
 # unit loads a stub: it answers "inactive" and sends ``UnitNew``, then ``UnitRemoved``. Its stdin lines:
@@ -42,10 +42,10 @@ MANAGER_MISSING_ERRORS = ["org.freedesktop.DBus.Error.ServiceUnknown", "org.free
 # <state>`` (``ActiveState`` listed as invalidated), ``remove <unit>``, ``vanish <unit>`` (removed without a signal),
 # ``stub <unit>`` (an unloaded unit's object appears, with a ``UnitNew``), ``unload <unit>`` (no longer loaded, its
 # object still answers ``Get``, no signal), ``invalidate-unloaded <unit>``, ``race <unit> <state>`` (the unit changes
-# state, with a signal, right after the next ``Get`` of it is answered), ``slow getunit|get|none`` (that call then
-# takes 0.6 s to answer, longer than the tests' call timeout), ``fail-getunit <D-Bus error name>|none`` (``GetUnit``
-# then fails with that error), ``release manager`` (the fake gives up the manager's bus name, as a re-executing user
-# manager does for a moment).
+# state, with a signal, right after the next ``Get`` of it is answered), ``slow subscribe|getunit|get|none`` (that
+# call then takes 0.6 s to answer, longer than the tests' call timeout; a slow ``Subscribe`` still subscribes),
+# ``fail-getunit <D-Bus error name>|none`` (``GetUnit`` then fails with that error), ``release manager`` (the fake gives
+# up the manager's bus name, as a re-executing user manager does for a moment).
 FAKE_SYSTEMD_SCRIPT = """
 import sys
 import time
@@ -141,6 +141,8 @@ def emit_state(name, is_invalidated):
 
 def on_manager_call(_connection, sender, _path, _interface, method, parameters, invocation):
     if method == "Subscribe":
+        if slow == "subscribe":
+            time.sleep(SLOW_REPLY_S)
         if sender in subscribers:
             invocation.return_dbus_error("org.freedesktop.systemd1.AlreadySubscribed", "Already subscribed.")
             return
@@ -511,12 +513,33 @@ def test_start_with_a_manager_that_does_not_answer_returns_a_present_state(
     assert make_watch().start() == STATE_WHEN_UNKNOWN_AT_START
 
 
-def test_no_manager_on_the_bus_says_inactive(
-    private_bus_address: str, make_watch: Callable[..., UnitWatch], reports: Reports
+def test_no_manager_on_the_bus_says_inactive_at_start_and_unknown_on_a_recheck(
+    private_bus_address: str,
+    make_watch: Callable[..., UnitWatch],
+    reports: Reports,
+    two_unknown_reads_are_enough: None,
 ) -> None:
+    # Only the first read takes a missing manager for no session; a recheck takes it for one that re-executes.
     assert make_watch(recheck_interval_s=1).start() == "inactive"
-    serve_main_loop(lambda: "inactive" in reports.session_states, 3)
-    assert "inactive" in reports.session_states
+    serve_main_loop(lambda: reports.transcription_count == 1, 3)
+    assert reports.session_states == []
+    serve_main_loop(lambda: reports.transcription_count == 2, 3)
+    assert reports.session_states == ["inactive"]  # the cap
+
+
+def test_the_cap_is_warned_about_once_while_systemd_stays_away(
+    private_bus_address: str,
+    make_watch: Callable[..., UnitWatch],
+    reports: Reports,
+    two_unknown_reads_are_enough: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING", logger="duotape.unit_watch")
+    make_watch(recheck_interval_s=1).start()
+    serve_main_loop(lambda: reports.transcription_count == 3, 5)  # the cap, then one more unknown read
+    assert reports.session_states == ["inactive", "inactive"]
+    cap_warnings = [record for record in caplog.records if "rechecks in a row" in record.getMessage()]
+    assert len(cap_warnings) == 1
 
 
 def test_a_second_subscribe_on_the_connection_counts_as_success(
@@ -704,6 +727,24 @@ def test_a_manager_that_leaves_the_bus_is_unknown_on_a_recheck(
     assert reports.session_states == []
     serve_main_loop(lambda: reports.transcription_count == 2, 3)
     assert reports.session_states == ["inactive"]
+
+
+def test_a_recheck_that_subscribes_again_and_finds_no_manager_is_unknown(
+    fake_systemd_factory: Callable[..., subprocess.Popen[str]],
+    make_watch: Callable[..., UnitWatch],
+    reports: Reports,
+    short_call_timeout: None,
+    two_unknown_reads_are_enough: None,
+) -> None:
+    # The first Subscribe timed out, so a recheck subscribes again. A manager that re-executes meanwhile is away for a
+    # moment while the session runs on: taken for "inactive", the resident would show beside the recording's own icon.
+    fake_systemd = fake_systemd_factory(f"{SESSION_UNIT_NAME}=active", "slow=subscribe")
+    assert make_watch(recheck_interval_s=1).start() == STATE_WHEN_UNKNOWN_AT_START
+    send_command(fake_systemd, "release manager")
+    serve_main_loop(lambda: reports.transcription_count == 1, 3)
+    assert reports.session_states == []
+    serve_main_loop(lambda: reports.transcription_count == 2, 3)
+    assert reports.session_states == ["inactive"]  # the cap: the session is taken as ended
 
 
 @pytest.mark.parametrize("error", MANAGER_MISSING_ERRORS, ids=lambda error: error.rsplit(".", 1)[-1])
