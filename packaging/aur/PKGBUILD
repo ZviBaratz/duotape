@@ -23,7 +23,7 @@ checkdepends=(python-pytest)
 source=("https://files.pythonhosted.org/packages/source/${pkgname::1}/$pkgname/$pkgname-$pkgver.tar.gz")
 # Set from the published sdist at each release (updpkgsums): the sdist is dated from its commit, so its sum is known
 # only once the release is built.
-sha256sums=('SKIP')
+sha256sums=('46671abbb280e565ba9a25289211dd4575734e58adc229a6785a63299f8ac4f4')
 
 build() {
   cd "$pkgname-$pkgver"

@@ -23,6 +23,6 @@ pkgbase = duotape
 	optdepends = obs-studio: screen video (experimental)
 	optdepends = xdg-utils: open the recordings folder when no file manager answers over D-Bus
 	source = https://files.pythonhosted.org/packages/source/d/duotape/duotape-0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 46671abbb280e565ba9a25289211dd4575734e58adc229a6785a63299f8ac4f4
 
 pkgname = duotape
