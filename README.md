@@ -184,6 +184,15 @@ There is no apt repository: to update, install the next release's `.deb` the sam
 
 ### From the AUR
 
+> **Not on the AUR yet.** The AUR has paused new account registrations, so the package is not there yet. Until it
+> is, build the same package from this repository. It downloads the release from PyPI and checks its checksum:
+>
+> ```sh
+> git clone https://github.com/ZviBaratz/duotape.git && cd duotape/packaging/aur
+> makepkg -si
+> duotape doctor
+> ```
+
 On Arch, build the `duotape` package from the AUR with an AUR helper, or by hand:
 
 ```sh
