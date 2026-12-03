@@ -405,8 +405,10 @@ def test_a_last_recording_inside_a_folder_that_cannot_be_searched_still_shows_th
     harness.status = SessionStatus(SessionPhase.RECORDING, "audio", "2026-12-02T09:36:00", str(folder))
     unsearchable_parent.chmod(0o000)
     try:
+        assert not os.access(folder, os.F_OK)  # the filesystem honours the mode, so the check below is real
         harness.resident.start("inactive")
         refreshed_menu_ids = [item.item_id for item in harness.resident.menu()]  # the host's AboutToShow
+        harness.tray.on_menu_item(OPEN_LAST_RECORDING_ITEM_ID)  # a click from a menu built before the change
     finally:
         unsearchable_parent.chmod(0o700)
 
@@ -414,6 +416,7 @@ def test_a_last_recording_inside_a_folder_that_cannot_be_searched_still_shows_th
     assert harness.tray.states[-1] == ICON_IDLE
     assert OPEN_LAST_RECORDING_ITEM_ID not in harness.tray.menu_ids[-1]
     assert OPEN_LAST_RECORDING_ITEM_ID not in refreshed_menu_ids
+    assert harness.opened == []
 
 
 def test_quit_ends_with_exit_zero(harness: Harness) -> None:

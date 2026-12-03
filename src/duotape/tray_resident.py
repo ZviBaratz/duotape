@@ -452,6 +452,7 @@ class TrayResident:
         if status is None or not status.folder:
             return None
         folder = Path(status.folder)
-        # os.path rather than Path: on Python 3.11 to 3.13, Path.is_dir raises when a parent cannot be searched, and
-        # this runs on every draw, so a raise here would keep the idle icon hidden.
+        # os.path rather than Path: on Python 3.11 to 3.13, Path.is_dir raises for any error but not-found (a parent
+        # that cannot be searched, a network folder whose connection dropped), and this runs on every draw, so a
+        # raise here would keep the idle icon hidden.
         return folder if os.path.isdir(folder) else None
