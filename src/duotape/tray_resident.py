@@ -447,9 +447,11 @@ class TrayResident:
         return is_set_up
 
     def _last_recording_folder(self) -> Path | None:
-        """Return the folder ``status.json`` names, when it still exists."""
+        """Return the folder ``status.json`` names, when it still exists and can be looked at."""
         status = self._deps.read_status()
         if status is None or not status.folder:
             return None
         folder = Path(status.folder)
-        return folder if folder.is_dir() else None
+        # os.path rather than Path: on Python 3.11 to 3.13, Path.is_dir raises when a parent cannot be searched, and
+        # this runs on every draw, so a raise here would keep the idle icon hidden.
+        return folder if os.path.isdir(folder) else None

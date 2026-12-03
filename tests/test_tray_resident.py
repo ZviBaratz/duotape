@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,7 @@ OBS_CHECK_ERRORS = [
     IsADirectoryError(21, "Is a directory"),
     UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
 ]
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 VIDEO_START_LABEL = "Start recording (video + audio)"
 AUDIO_START_LABEL = "Start recording (audio only)"
 
@@ -390,6 +392,28 @@ def test_open_the_last_recording_opens_the_status_folder(harness: Harness, tmp_p
     assert OPEN_LAST_RECORDING_ITEM_ID in harness.tray.menu_ids[-1]
     harness.tray.on_menu_item(OPEN_LAST_RECORDING_ITEM_ID)
     assert harness.opened == [folder]
+
+
+@pytest.mark.skipif(IS_ROOT, reason="permissions do not stop root from searching a folder")
+def test_a_last_recording_inside_a_folder_that_cannot_be_searched_still_shows_the_idle_icon(
+    harness: Harness, tmp_path: Path
+) -> None:
+    # Python 3.11 to 3.13's Path.is_dir raises PermissionError here instead of answering False.
+    unsearchable_parent = tmp_path / "unsearchable"
+    folder = unsearchable_parent / "meeting"
+    folder.mkdir(parents=True)
+    harness.status = SessionStatus(SessionPhase.RECORDING, "audio", "2026-12-02T09:36:00", str(folder))
+    unsearchable_parent.chmod(0o000)
+    try:
+        harness.resident.start("inactive")
+        refreshed_menu_ids = [item.item_id for item in harness.resident.menu()]  # the host's AboutToShow
+    finally:
+        unsearchable_parent.chmod(0o700)
+
+    assert harness.tray.is_shown()
+    assert harness.tray.states[-1] == ICON_IDLE
+    assert OPEN_LAST_RECORDING_ITEM_ID not in harness.tray.menu_ids[-1]
+    assert OPEN_LAST_RECORDING_ITEM_ID not in refreshed_menu_ids
 
 
 def test_quit_ends_with_exit_zero(harness: Harness) -> None:

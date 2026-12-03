@@ -5,6 +5,13 @@ All notable changes to duotape are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html): while the version is 0.x, a minor release may change the
 command line or the configuration, and says so here.
 
+## [Unreleased]
+
+### Fixed
+
+- The tray icon no longer stays hidden when the last recording's folder sits inside a folder that cannot be opened
+  (Python 3.11 to 3.13).
+
 ## [0.1.0] - 2026-12-03
 
 The first public release, an alpha. Tested on Ubuntu 26.04 with GNOME on an Intel GPU; best effort elsewhere.
