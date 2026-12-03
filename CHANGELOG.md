@@ -11,6 +11,8 @@ command line or the configuration, and says so here.
 
 - The tray icon no longer stays hidden when the last recording's folder cannot be looked at: inside a folder that
   cannot be opened, or on a network folder whose connection dropped (Python 3.11 to 3.13).
+- The tray app's idle icon no longer shows beside the recording's red one for up to 30 s when systemd was slow to
+  answer as the tray app started and its user manager restarts later (an upgrade of systemd, for example).
 
 ## [0.1.0] - 2026-12-03
 

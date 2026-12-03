@@ -5,12 +5,12 @@ subscribes to the manager (``Subscribe``), follows ``UnitNew`` and ``UnitRemoved
 ``ActiveState`` through ``PropertiesChanged`` on the unit's own object. Every ``SESSION_STATE_RECHECK_S`` seconds it
 reads the state again and reports it, changed or not, so a missed signal is healed; the resident's handlers are
 idempotent. Calls are synchronous with a short timeout, and none of them raises into the resident. An error that
-says there is no unit or no bus means ``inactive``. So does one that says there is no manager, at the first read or
-while the watch is not subscribed to systemd. Otherwise a manager missing from the bus is taken for one that
-re-executes (``daemon-reexec``, an upgrade of systemd) and comes back with the session still running. That error, and
-any other, such as a timeout, means the state is unknown: nothing is reported and every subscription stays, until
-``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row have not got an answer. PyGObject is imported only through
-``session_bus.load_gio``.
+says there is no unit or no bus means ``inactive``. So does one that says there is no manager, at the first read.
+Later, a manager missing from the bus is taken for one that re-executes (``daemon-reexec``, an upgrade of systemd)
+and comes back with the session still running, whether ``GetUnit`` or a ``Subscribe`` made again finds it missing.
+That error, and any other, such as a timeout, means the state is unknown: nothing is reported and every subscription
+stays, until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row have not got an answer. PyGObject is imported only
+through ``session_bus.load_gio``.
 """
 
 from __future__ import annotations
@@ -93,9 +93,9 @@ class UnitWatch:
     """Reports the session unit's state and the coming and going of transcription units.
 
     A read that fails because there is no unit or no bus reports ``inactive``; so does one that finds no manager on the
-    bus at the first read, or while the watch is not subscribed to systemd. A read that gets no answer (a timeout,
-    ``NoReply``, any other error), and a later ``GetUnit`` that finds no manager (one re-executing), report nothing and
-    keep every subscription; the next recheck reads again. After ``UNKNOWN_READS_BEFORE_INACTIVE`` such rechecks in a
+    bus at the first read. A read that gets no answer (a timeout, ``NoReply``, any other error), and a later
+    ``Subscribe`` or ``GetUnit`` that finds no manager (one re-executing), report nothing and keep every
+    subscription; the next recheck reads again. After ``UNKNOWN_READS_BEFORE_INACTIVE`` such rechecks in a
     row, ``inactive`` is reported.
 
     Parameters
@@ -192,8 +192,9 @@ class UnitWatch:
         Returns
         -------
         str or None
-            The state (``inactive`` when there is no unit, manager or bus); None when systemd did not answer, or, after
-            the first read, when ``GetUnit`` found no manager on the bus.
+            The state (``inactive`` when there is no unit or bus, or, at the first read, no manager); None when
+            systemd did not answer, or, after the first read, when ``Subscribe`` or ``GetUnit`` found no manager on
+            the bus.
         """
         if self._connection is not None and self._connection.is_closed():
             self._unsubscribe_from_signals()
@@ -202,8 +203,11 @@ class UnitWatch:
             return INACTIVE_STATE
         if not self._is_manager_subscribed:
             outcome = self._subscribe_to_manager()
+            if outcome is _SubscribeOutcome.NO_MANAGER and is_first_read:
+                return INACTIVE_STATE
             if outcome is not _SubscribeOutcome.SUBSCRIBED:
-                return INACTIVE_STATE if outcome is _SubscribeOutcome.NO_MANAGER else None
+                # After the first read, a manager missing from the bus is one re-executing, as in ``GetUnit`` below.
+                return None
         return self._read_session_state(is_first_read=is_first_read)
 
     def _connect(self) -> bool:
@@ -311,7 +315,7 @@ class UnitWatch:
         """Read the session's state and report it with the transcriptions; return False to run only once.
 
         An unknown state is not reported, until ``UNKNOWN_READS_BEFORE_INACTIVE`` of them in a row: then the manager is
-        taken to be gone, and ``inactive`` is reported with a warning.
+        taken to be gone, and ``inactive`` is reported, with a warning the first time.
         """
         if not self._is_running:
             return False
@@ -319,7 +323,11 @@ class UnitWatch:
         if state is None:
             self._unknown_reads_in_a_row += 1
             if self._unknown_reads_in_a_row >= UNKNOWN_READS_BEFORE_INACTIVE:
-                LOGGER.warning(
+                # Warned about once, when the cap is reached: a systemd that stays away would otherwise warn each time.
+                is_cap_just_reached = self._unknown_reads_in_a_row == UNKNOWN_READS_BEFORE_INACTIVE
+                level = logging.WARNING if is_cap_just_reached else logging.DEBUG
+                LOGGER.log(
+                    level,
                     "systemd did not answer %d rechecks in a row: taking the session as ended",
                     self._unknown_reads_in_a_row,
                 )
