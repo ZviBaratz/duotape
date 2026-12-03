@@ -1,0 +1,77 @@
+[build-system]
+# 1.27 writes the SPDX license and license-files metadata (PEP 639).
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "duotape"
+dynamic = ["version"]
+description = "Start-anytime local meeting recorder for Linux: one toggle, separate speaker tracks, local transcripts"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Zvi Baratz" }]
+requires-python = ">=3.11"
+# None from PyPI: PyGObject, PipeWire, ffmpeg and OBS come from the system (see the README's requirements).
+dependencies = []
+keywords = ["meeting", "call", "recorder", "pipewire", "obs", "transcription", "whisper"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Communications :: Conferencing",
+    "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
+    "Topic :: Multimedia :: Video :: Capture",
+]
+
+[project.urls]
+Homepage = "https://github.com/ZviBaratz/duotape"
+Repository = "https://github.com/ZviBaratz/duotape"
+Issues = "https://github.com/ZviBaratz/duotape/issues"
+Changelog = "https://github.com/ZviBaratz/duotape/blob/main/CHANGELOG.md"
+
+[project.scripts]
+duotape = "duotape.cli:run_and_exit"
+
+[tool.hatch.version]
+path = "src/duotape/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+# Maintainer files stay in the repository. tests/, bin/ and packaging/ stay: the AUR package runs the suite from
+# the sdist.
+exclude = ["/CLAUDE.md", "/.github", "/.pre-commit-config.yaml"]
+
+[tool.hatch.build.targets.wheel]
+# The package with its data/ folder: the icons, the launcher entry's template, the GNOME helper and the OBS script.
+packages = ["src/duotape"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "N", "D"]
+ignore = ["D105", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+extraPaths = ["src"]

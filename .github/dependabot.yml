@@ -1,0 +1,7 @@
+# The workflows pin each action to a commit; this proposes the updates. duotape has no PyPI dependencies to update.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+"""Run duotape from this checkout, with the system Python and its PyGObject."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from duotape.cli import run_and_exit  # noqa: E402  (the path above must be set first)
+
+run_and_exit()

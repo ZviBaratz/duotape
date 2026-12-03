@@ -1,0 +1,522 @@
+"""Local transcription with whisper.cpp, each speaker taken from their own audio track.
+
+It accepts three layouts:
+
+- duotape's ``.mka``: two mono streams, titled ``Them`` (the far side) and ``Me`` (the microphone);
+- an OBS recording: track 2 = microphone, track 3 = far side;
+- a stereo file from another recorder: left = far side, right = microphone.
+
+Each side is extracted with gaps filled by silence (so a dropout never shifts later timestamps), transcribed
+separately on the GPU, and merged by time. Nothing is uploaded.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from duotape.config import Settings, TranscriberSettings
+from duotape.fs_utils import atomic_write_text
+from duotape.media_descriptors import descriptor_input_arguments, descriptor_url_arguments, open_for_reading
+from duotape.recording_folder import LISTENING_COPY_SUFFIX, is_listening_copy
+
+WHISPER_SAMPLE_RATE_HZ = 16000
+WHISPER_BEAM_SIZE = 5
+VAD_THRESHOLD = 0.5
+VAD_MIN_SILENCE_MS = 500
+# 0 = decode each window without conditioning on the previous text, which stops whisper's runaway repetition loops
+# on noise, cross-talk or a language the model is weak at (measured on a test call, 2026-11-23).
+WHISPER_MAX_CONTEXT_TOKENS = 0
+WHISPER_ERROR_TAIL_CHARS = 800
+WHISPER_HELP_TIMEOUT_S = 10
+# A whisper-cli that does not know an option prints this line, then its usage, and exits 0.
+WHISPER_UNKNOWN_ARGUMENT_PATTERN = re.compile(r"^error: unknown argument: .*$", re.MULTILINE)
+WHISPER_VAD_OPTION = "--vad"
+# The first release with voice activity detection (--vad), from 2025-06.
+MINIMUM_WHISPER_CPP_VERSION = "1.7.6"
+WHISPER_UPDATE_ADVICE = f"update whisper.cpp to {MINIMUM_WHISPER_CPP_VERSION} or later, for voice activity detection"
+# Fill timestamp gaps with silence and start at 0, so both tracks share one timeline even after a dropout.
+GAP_PRESERVING_RESAMPLE = "aresample=async=1:first_pts=0"
+STEREO_FAR_SIDE_FILTER = "pan=mono|c0=c0"
+STEREO_MICROPHONE_FILTER = "pan=mono|c0=c1"
+DUOTAPE_STREAM_COUNT = 2
+OBS_MIN_AUDIO_STREAMS = 3
+OBS_MICROPHONE_STREAM = "0:a:1"
+OBS_FAR_SIDE_STREAM = "0:a:2"
+STEREO_CHANNELS = 2
+
+# Consecutive segments by the same speaker closer than this are joined into one paragraph.
+SAME_TURN_MAX_GAP_S = 2.0
+# Segments made only of these characters carry no speech (whisper emits "-" for audio it cannot read).
+NON_SPEECH_CHARACTERS = set("-–—.… ")
+# A phrase of up to this many words repeated this many times in a row is a decoding loop, not speech.
+LOOP_PHRASE_MAX_WORDS = 4
+LOOP_MIN_REPEATS = 4
+LOOP_PATTERN = re.compile(
+    rf"(?P<phrase>\S+(?:\s+\S+){{0,{LOOP_PHRASE_MAX_WORDS - 1}}}?)(?:[\s,]+(?P=phrase)){{{LOOP_MIN_REPEATS - 1},}}"
+)
+# A "Me" segment that overlaps a "Them" segment and says much the same is the far side heard through the speakers.
+BLEED_SIMILARITY_MIN = 0.6
+BLEED_MARKER = "*(echo?)* "
+WORD_PATTERN = re.compile(r"\w+")
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+TRANSCRIPT_SUFFIX = "_transcript.md"
+
+
+class TranscriptionError(RuntimeError):
+    """Raised when the recording cannot be read or a transcription step fails."""
+
+
+@dataclass(frozen=True)
+class StreamInfo:
+    """One audio stream of a recording: its channel count and title tag."""
+
+    channels: int
+    title: str
+
+
+@dataclass(frozen=True)
+class SpeakerTrack:
+    """One speaker's audio inside the recording: the label and the ffmpeg arguments that select it."""
+
+    label: str
+    ffmpeg_arguments: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Segment:
+    """A stretch of speech by one speaker, timed from the start of the recording."""
+
+    start_s: float
+    end_s: float
+    speaker: str
+    text: str
+
+
+def _select(stream: str, audio_filter: str | None = None) -> tuple[str, ...]:
+    filter_chain = f"{audio_filter},{GAP_PRESERVING_RESAMPLE}" if audio_filter else GAP_PRESERVING_RESAMPLE
+    return ("-map", stream, "-af", filter_chain)
+
+
+def choose_speaker_tracks(stream_layout: Sequence[StreamInfo], my_label: str, their_label: str) -> list[SpeakerTrack]:
+    """Work out where each speaker's audio is, from the recording's audio streams.
+
+    Parameters
+    ----------
+    stream_layout
+        The recording's audio streams, in order.
+    my_label, their_label
+        The labels for the microphone side and the far side.
+
+    Returns
+    -------
+    list[SpeakerTrack]
+        The microphone track first, then the far side.
+
+    Raises
+    ------
+    TranscriptionError
+        If the layout is none of the three supported ones.
+    """
+    stream_count = len(stream_layout)
+    if stream_count >= OBS_MIN_AUDIO_STREAMS:
+        return [
+            SpeakerTrack(my_label, _select(OBS_MICROPHONE_STREAM)),
+            SpeakerTrack(their_label, _select(OBS_FAR_SIDE_STREAM)),
+        ]
+    if stream_count == DUOTAPE_STREAM_COUNT:
+        titles = [stream.title.casefold() for stream in stream_layout]
+        my_index = titles.index("me") if "me" in titles else 1
+        their_index = 1 - my_index
+        return [
+            SpeakerTrack(my_label, _select(f"0:a:{my_index}")),
+            SpeakerTrack(their_label, _select(f"0:a:{their_index}")),
+        ]
+    if stream_count == 1 and stream_layout[0].channels == STEREO_CHANNELS:
+        return [
+            SpeakerTrack(my_label, _select("0:a:0", STEREO_MICROPHONE_FILTER)),
+            SpeakerTrack(their_label, _select("0:a:0", STEREO_FAR_SIDE_FILTER)),
+        ]
+    channel_counts = [stream.channels for stream in stream_layout]
+    raise TranscriptionError(
+        f"the recording has {stream_count} audio stream(s) with channels {channel_counts}; expected duotape's "
+        "2 mono streams, an OBS file with 3 tracks, or a stereo file (left = the other side, right = you)"
+    )
+
+
+def collapse_repetition_loops(text: str) -> str:
+    """Replace a phrase repeated many times in a row with one copy marked with its count, e.g. "testing [×27]"."""
+
+    def mark_loop(match: re.Match[str]) -> str:
+        phrase = match.group("phrase")
+        repeat_count = len(re.findall(re.escape(phrase), match.group(0)))
+        return f"{phrase} [×{repeat_count}]"
+
+    return LOOP_PATTERN.sub(mark_loop, text)
+
+
+def _words(text: str) -> list[str]:
+    return WORD_PATTERN.findall(text.casefold())
+
+
+def _overlaps(first: Segment, second: Segment) -> bool:
+    return min(first.end_s, second.end_s) - max(first.start_s, second.start_s) > 0
+
+
+def mark_speaker_bleed(segments: Sequence[Segment], my_label: str, their_label: str) -> list[Segment]:
+    """Mark "Me" segments that repeat an overlapping "Them" segment (the far side heard through speakers).
+
+    Marked segments keep their text, prefixed with ``*(echo?)*``; nothing is removed, because a short real reply
+    ("yes", "okay") can look like an echo.
+
+    Parameters
+    ----------
+    segments
+        Both speakers' segments.
+    my_label, their_label
+        The labels of the microphone side and the far side.
+
+    Returns
+    -------
+    list[Segment]
+        The same segments, in the same order, with echoes marked.
+    """
+    their_segments = [segment for segment in segments if segment.speaker == their_label]
+    marked_segments: list[Segment] = []
+    for segment in segments:
+        is_echo = segment.speaker == my_label and any(
+            _overlaps(segment, their_segment)
+            and difflib.SequenceMatcher(None, _words(segment.text), _words(their_segment.text)).ratio()
+            >= BLEED_SIMILARITY_MIN
+            for their_segment in their_segments
+        )
+        marked_segments.append(replace(segment, text=f"{BLEED_MARKER}{segment.text}") if is_echo else segment)
+    return marked_segments
+
+
+def read_whisper_segments(json_path: Path, speaker: str) -> list[Segment]:
+    """Turn whisper.cpp's JSON output into timed segments for one speaker.
+
+    Raises
+    ------
+    TranscriptionError
+        If the output cannot be read or does not have the expected shape.
+    """
+    try:
+        # whisper.cpp can cut a multi-byte character in half; one bad byte must not cost the whole transcript.
+        with json_path.open(encoding="utf-8", errors="replace") as json_file:
+            whisper_output = json.load(json_file)
+        segments: list[Segment] = []
+        for item in whisper_output.get("transcription", []):
+            text = collapse_repetition_loops(item.get("text", "").strip())
+            is_empty = not text or set(text) <= NON_SPEECH_CHARACTERS
+            is_repeat = bool(segments) and segments[-1].text == text
+            if is_empty or is_repeat:  # drop filler and back-to-back duplicates (a residual hallucination pattern)
+                continue
+            offsets = item["offsets"]
+            segments.append(Segment(offsets["from"] / 1000, offsets["to"] / 1000, speaker, text))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        error_description = f"{type(err).__name__}: {err}"
+        raise TranscriptionError(f"whisper.cpp's output for {speaker} could not be read ({error_description})") from err
+    return segments
+
+
+def join_turns(segments: Sequence[Segment]) -> list[Segment]:
+    """Interleave both speakers by time and join each run of one speaker's segments into a turn."""
+    turns: list[Segment] = []
+    for segment in sorted(segments, key=lambda s: s.start_s):
+        previous = turns[-1] if turns else None
+        is_same_turn = (
+            previous is not None
+            and previous.speaker == segment.speaker
+            and segment.start_s - previous.end_s <= SAME_TURN_MAX_GAP_S
+        )
+        if previous is not None and is_same_turn:
+            joined_text = f"{previous.text} {segment.text}"
+            turns[-1] = Segment(previous.start_s, max(previous.end_s, segment.end_s), previous.speaker, joined_text)
+        else:
+            turns.append(segment)
+    return turns
+
+
+def format_timestamp(seconds: float) -> str:
+    """Format seconds as mm:ss, or h:mm:ss past the hour."""
+    hours, remainder = divmod(int(seconds), SECONDS_PER_HOUR)
+    minutes, secs = divmod(remainder, SECONDS_PER_MINUTE)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def render_transcript(
+    recording: Path, language: str, model_name: str, turns: Sequence[Segment], my_label: str, their_label: str
+) -> str:
+    """Build the Markdown transcript: a short header, then one ``[mm:ss] **Speaker:** text`` paragraph per turn."""
+    generated_at = time.strftime("%Y-%m-%d %H:%M")
+    header_lines = [
+        f"# Transcript: {recording.stem}",
+        "",
+        f"Source: `{recording}`  ",
+        f"Language: {language} · model: {model_name} · generated locally on {generated_at}  ",
+        f"Speakers come from separate audio tracks: **{my_label}** is the microphone, "
+        f"**{their_label}** is the other side. `*(echo?)*` marks a line of yours that repeats theirs "
+        "(speakers heard by the microphone); `[×N]` marks a spot where the model looped.",
+    ]
+    turn_lines = [f"[{format_timestamp(turn.start_s)}] **{turn.speaker}:** {turn.text}" for turn in turns]
+    return "\n".join(header_lines) + "\n\n" + "\n\n".join(turn_lines) + "\n"
+
+
+def default_transcript_path(recording: Path) -> Path:
+    """Return ``<recording stem>_transcript.md`` next to the recording."""
+    return recording.with_name(f"{recording.stem}{TRANSCRIPT_SUFFIX}")
+
+
+def missing_transcriber_files(transcriber: TranscriberSettings, language: str) -> list[Path]:
+    """Return the files whisper.cpp needs for a language that do not exist.
+
+    Parameters
+    ----------
+    transcriber
+        Where whisper.cpp and its models are.
+    language
+        The spoken language code, which picks the whisper model.
+
+    Returns
+    -------
+    list[Path]
+        The missing ones of whisper-cli, the VAD model and the model for the language; empty when all exist.
+    """
+    required_files = [transcriber.whisper_cli, transcriber.vad_model, transcriber.model_for(language)]
+    return [path for path in required_files if not path.exists()]
+
+
+def check_prerequisites(transcriber: TranscriberSettings, language: str) -> Path:
+    """Fail early, with a clear message, if a tool or model the run needs is missing.
+
+    Parameters
+    ----------
+    transcriber
+        Where whisper.cpp and its models are.
+    language
+        The spoken language code, which picks the whisper model.
+
+    Returns
+    -------
+    Path
+        The whisper model for the language.
+
+    Raises
+    ------
+    TranscriptionError
+        If whisper-cli, the VAD model or the language's model is missing, or ffmpeg or ffprobe is not installed.
+    """
+    model_path = transcriber.model_for(language)
+    missing_files = [str(path) for path in missing_transcriber_files(transcriber, language)]
+    if missing_files:
+        raise TranscriptionError(f"missing transcriber files: {', '.join(missing_files)}")
+    for tool in ("ffmpeg", "ffprobe"):
+        if shutil.which(tool) is None:
+            raise TranscriptionError(f"{tool} is not installed")
+    return model_path
+
+
+def read_stream_layout(recording: Path) -> list[StreamInfo]:
+    """Return the channel count and title of every audio stream in the recording, in order.
+
+    ffprobe reads the recording through an inherited descriptor, so its arguments do not name the meeting.
+    """
+    try:
+        with open_for_reading(recording) as recording_descriptor:
+            probe_command = [
+                "ffprobe", "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=channels:stream_tags=title", "-of", "json",
+                *descriptor_url_arguments(recording_descriptor),
+            ]  # fmt: skip
+            probe = subprocess.run(
+                probe_command, capture_output=True, text=True, check=True, pass_fds=(recording_descriptor,)
+            )
+    except subprocess.CalledProcessError as err:
+        raise TranscriptionError(f"ffprobe could not read {recording}: {err.stderr.strip()}") from err
+    except OSError as err:
+        raise TranscriptionError(f"ffprobe could not be run on the recording: {err}") from err
+    try:
+        streams = json.loads(probe.stdout).get("streams", [])
+        return [
+            StreamInfo(int(stream.get("channels", 0)), stream.get("tags", {}).get("title", "")) for stream in streams
+        ]
+    except (ValueError, TypeError, AttributeError) as err:
+        raise TranscriptionError(f"ffprobe's description of {recording} could not be read: {err}") from err
+
+
+def extract_speaker_audio(recording: Path, track: SpeakerTrack, wav_path: Path) -> None:
+    """Write one speaker's audio as the 16 kHz mono WAV that whisper.cpp reads.
+
+    ffmpeg reads the recording through an inherited descriptor, and writes the WAV by its name in its own folder, so
+    its arguments do not name the meeting.
+    """
+    try:
+        with open_for_reading(recording) as recording_descriptor:
+            extract_command = [
+                "ffmpeg", "-v", "error", "-y", *descriptor_input_arguments(recording_descriptor),
+                *track.ffmpeg_arguments,
+                "-ac", "1", "-ar", str(WHISPER_SAMPLE_RATE_HZ), wav_path.name,
+            ]  # fmt: skip
+            subprocess.run(
+                extract_command,
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=wav_path.parent,
+                pass_fds=(recording_descriptor,),
+            )
+    except subprocess.CalledProcessError as err:
+        raise TranscriptionError(f"could not extract {track.label}'s audio: {err.stderr.strip()}") from err
+    except OSError as err:
+        raise TranscriptionError(f"ffmpeg could not be run on the recording: {err}") from err
+
+
+def _whisper_environment(transcriber: TranscriberSettings) -> dict[str, str]:
+    """Return the environment whisper-cli runs in: duotape's, with whisper.cpp's own libraries found first."""
+    return dict(os.environ, LD_LIBRARY_PATH=str(transcriber.library_dir))
+
+
+def whisper_supports_vad(transcriber: TranscriberSettings) -> bool | None:
+    """Return whether whisper-cli lists the ``--vad`` option in its help.
+
+    Returns
+    -------
+    bool | None
+        None when whisper-cli cannot be run, or fails without listing the option.
+    """
+    help_command = [str(transcriber.whisper_cli), "--help"]
+    try:
+        completed = subprocess.run(
+            help_command, env=_whisper_environment(transcriber), capture_output=True, text=True, errors="replace",
+            timeout=WHISPER_HELP_TIMEOUT_S,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # whisper-cli prints its help on stderr.
+    if WHISPER_VAD_OPTION in completed.stdout + completed.stderr:
+        return True
+    return False if completed.returncode == 0 else None
+
+
+def run_whisper(
+    transcriber: TranscriberSettings, model_path: Path, wav_path: Path, language: str, output_base: Path
+) -> Path:
+    """Transcribe one WAV with whisper.cpp and return the path of its JSON output.
+
+    whisper-cli runs in the WAV's folder, which must also hold ``output_base``, and is given both by name only, so its
+    arguments do not name the meeting.
+
+    Raises
+    ------
+    TranscriptionError
+        If whisper.cpp cannot be run, fails, or writes no output.
+    """
+    whisper_command = [
+        str(transcriber.whisper_cli), "-m", str(model_path), "-f", wav_path.name, "-l", language,
+        "-bs", str(WHISPER_BEAM_SIZE), "-t", str(transcriber.threads), "-mc", str(WHISPER_MAX_CONTEXT_TOKENS),
+        "-oj", "-of", output_base.name, "-np",
+        "--vad", "-vm", str(transcriber.vad_model), "-vt", str(VAD_THRESHOLD), "-vsd", str(VAD_MIN_SILENCE_MS),
+    ]  # fmt: skip
+    try:
+        completed = subprocess.run(
+            whisper_command,
+            env=_whisper_environment(transcriber),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            cwd=wav_path.parent,
+        )
+    except OSError as err:
+        raise TranscriptionError(f"whisper.cpp could not be run ({transcriber.whisper_cli}): {err}") from err
+    json_path = output_base.with_suffix(".json")
+    if completed.returncode != 0 or not json_path.exists():
+        # The line naming the unknown option comes before the whole usage text, which the tail below would keep.
+        unknown_argument = WHISPER_UNKNOWN_ARGUMENT_PATTERN.search(completed.stderr)
+        if unknown_argument is not None:
+            raise TranscriptionError(f"whisper.cpp is too old ('{unknown_argument.group(0)}'): {WHISPER_UPDATE_ADVICE}")
+        stderr_tail = completed.stderr[-WHISPER_ERROR_TAIL_CHARS:].strip()
+        raise TranscriptionError(f"whisper.cpp failed (exit {completed.returncode}): {stderr_tail}")
+    return json_path
+
+
+def _ignore_progress(_message: str) -> None:
+    """Drop a progress message; the default for callers that show none."""
+
+
+def transcribe_recording(
+    recording: Path,
+    language: str,
+    settings: Settings,
+    output_path: Path | None = None,
+    *,
+    report_progress: Callable[[str], None] = _ignore_progress,
+) -> Path:
+    """Transcribe both speakers of a recording into one private Markdown file.
+
+    Parameters
+    ----------
+    recording
+        A duotape ``.mka``, an OBS recording, or a stereo file (left = far side, right = microphone).
+    language
+        The spoken language; it uses its own model from the settings, or the default model.
+    settings
+        Transcriber paths and speaker labels.
+    output_path
+        Where to write; ``default_transcript_path(recording)`` when omitted.
+    report_progress
+        Called with a short message before each track is transcribed and before the transcript is written.
+
+    Returns
+    -------
+    Path
+        The transcript's path.
+
+    Raises
+    ------
+    TranscriptionError
+        If the file is duotape's listening copy (its ``.mka`` is beside it), a tool or model is missing, the layout
+        is unsupported, or a step fails.
+    """
+    if is_listening_copy(recording):
+        lossless_recording = recording.with_name(f"{recording.name.removesuffix(LISTENING_COPY_SUFFIX)}.mka")
+        # Without its .mka beside it, the file is another tool's, and the layout check decides what it holds.
+        if lossless_recording.exists():
+            raise TranscriptionError(
+                f"{recording.name} is the listening copy, both sides mixed into one track; "
+                f"transcribe {lossless_recording.name} instead"
+            )
+    model_path = check_prerequisites(settings.transcriber, language)
+    speaker_tracks = choose_speaker_tracks(read_stream_layout(recording), settings.my_label, settings.their_label)
+    all_segments: list[Segment] = []
+    # Intermediate audio is private too, and is deleted when the run ends, whether it succeeds or not.
+    with tempfile.TemporaryDirectory(prefix=".transcribe-", dir=recording.parent) as work_dir_name:
+        work_dir = Path(work_dir_name)
+        track_count = len(speaker_tracks)
+        for track_number, track in enumerate(speaker_tracks):
+            track_position = track_number + 1
+            report_progress(f"transcribing {track.label} ({track_position} of {track_count})…")
+            wav_path = work_dir / f"track{track_number}.wav"
+            extract_speaker_audio(recording, track, wav_path)
+            json_path = run_whisper(
+                settings.transcriber, model_path, wav_path, language, work_dir / f"track{track_number}"
+            )
+            all_segments.extend(read_whisper_segments(json_path, track.label))
+    report_progress("writing the transcript…")
+    marked_segments = mark_speaker_bleed(all_segments, settings.my_label, settings.their_label)
+    turns = join_turns(marked_segments)
+    transcript_path = output_path or default_transcript_path(recording)
+    transcript = render_transcript(recording, language, model_path.name, turns, settings.my_label, settings.their_label)
+    atomic_write_text(transcript_path, transcript)
+    return transcript_path

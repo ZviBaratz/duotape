@@ -1,0 +1,184 @@
+"""The listening-copy job: what the listening-copy unit is given, handed over privately."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from duotape.button_notice import ButtonNotice
+from duotape.job_files import JobFileError, write_private_job
+from duotape.listening_copy_job import (
+    FOLDER_KEY,
+    JOB_FILE_PREFIX,
+    RECORDING_KEY,
+    SAVED_BODY_KEY,
+    SAVED_ICON_KEY,
+    SAVED_NOTIFICATION_ID_KEY,
+    SAVED_SUMMARY_KEY,
+    SAVED_URGENCY_KEY,
+    ListeningCopyJob,
+    launch_listening_copy_unit,
+    take_listening_copy_job,
+)
+from duotape.notifications import Urgency
+from duotape.package_data import ICON_APP, ICON_RECORDING, ICON_WARNING
+from duotape.runtime_paths import RuntimePaths
+from duotape.systemd_units import BACKGROUND_JOB_NICENESS, LISTENING_COPY_UNIT_PREFIX, UnitError
+
+LAUNCHER = Path("/opt/duotape/bin/duotape")
+FOLDER = Path("/home/user/Documents/Recordings/2026-11-26_1000_board-call")
+RECORDING = FOLDER / "2026-11-26_1000_board-call.mka"
+SAVED_NOTICE = ButtonNotice("Saved 00:42", f"The problem & more\n{FOLDER}", ICON_APP, Urgency.NORMAL, replaces_id=4242)
+JOB = ListeningCopyJob(RECORDING, FOLDER, SAVED_NOTICE)
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> RuntimePaths:
+    runtime_paths = RuntimePaths(tmp_path / "runtime")
+    runtime_paths.root.mkdir(mode=0o700)
+    return runtime_paths
+
+
+class FakeUnitStarter:
+    def __init__(self, *, refusal: UnitError | None = None) -> None:
+        self.started: list[tuple[str, list[str], dict[str, object]]] = []
+        self.refusal = refusal
+
+    def __call__(self, unit: str, command: list[str], **options: object) -> None:
+        if self.refusal is not None:
+            raise self.refusal
+        self.started.append((unit, list(command), options))
+
+
+def test_the_unit_command_holds_only_the_job_file(paths: RuntimePaths) -> None:
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    ((unit, command, options),) = start_unit.started
+    assert unit.startswith(LISTENING_COPY_UNIT_PREFIX)
+    assert not any("board" in argument for argument in command)
+    assert command[:3] == [str(LAUNCHER), "_listening-copy", "--job"]
+    assert len(command) == 4
+    assert f"Nice={BACKGROUND_JOB_NICENESS}" in options["properties"]  # type: ignore[operator]
+
+
+def test_the_job_file_holds_the_recording_the_folder_and_the_raw_saved_notice(paths: RuntimePaths) -> None:
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    job_file = Path(start_unit.started[0][1][3])
+    assert json.loads(job_file.read_text(encoding="utf-8")) == {
+        "recording": str(RECORDING),
+        "folder": str(FOLDER),
+        "saved_summary": "Saved 00:42",
+        "saved_body": f"The problem & more\n{FOLDER}",
+        "saved_icon": ICON_APP,
+        "saved_urgency": "1",
+        "saved_notification_id": "4242",
+    }
+    assert job_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_unit_that_cannot_start_leaves_no_job_file(paths: RuntimePaths) -> None:
+    start_unit = FakeUnitStarter(refusal=UnitError("could not start the unit"))
+    with pytest.raises(UnitError):
+        launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    assert list(paths.root.iterdir()) == []
+
+
+def test_the_job_round_trips_the_saved_notice(tmp_path: Path, paths: RuntimePaths) -> None:
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    job_file = Path(start_unit.started[0][1][3])
+    assert take_listening_copy_job(job_file) == JOB
+    assert not job_file.exists()
+
+
+@pytest.mark.parametrize("urgency", list(Urgency))
+def test_every_urgency_round_trips(paths: RuntimePaths, urgency: Urgency) -> None:
+    notice = ButtonNotice("Saved 00:42", "body", ICON_WARNING, urgency, replaces_id=7)
+    job = ListeningCopyJob(RECORDING, FOLDER, notice)
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    assert take_listening_copy_job(Path(start_unit.started[0][1][3])) == job
+
+
+def test_a_job_without_a_recording_means_no_copy_to_make(paths: RuntimePaths) -> None:
+    job = ListeningCopyJob(None, FOLDER, SAVED_NOTICE)
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    job_file = Path(start_unit.started[0][1][3])
+    assert json.loads(job_file.read_text(encoding="utf-8"))["recording"] == ""
+    taken_job = take_listening_copy_job(job_file)
+    assert taken_job.recording is None and taken_job == job
+
+
+def test_a_missing_job_is_an_error(paths: RuntimePaths) -> None:
+    with pytest.raises(JobFileError):
+        take_listening_copy_job(paths.root / "listening-copy-job-gone.json")
+
+
+def test_a_unit_whose_command_cannot_run_leaves_no_job_file(paths: RuntimePaths) -> None:
+    def fail_to_run(_unit: str, _command: list[str], **_options: object) -> None:
+        raise FileNotFoundError("systemd-run")
+
+    with pytest.raises(FileNotFoundError):
+        launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=fail_to_run)
+    assert list(paths.root.iterdir()) == []
+
+
+def complete_job_fields() -> dict[str, str]:
+    return {
+        RECORDING_KEY: str(RECORDING),
+        FOLDER_KEY: str(FOLDER),
+        SAVED_SUMMARY_KEY: "Saved 00:42",
+        SAVED_BODY_KEY: "body",
+        SAVED_ICON_KEY: ICON_APP,
+        SAVED_URGENCY_KEY: "1",
+        SAVED_NOTIFICATION_ID_KEY: "4242",
+    }
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        RECORDING_KEY,
+        FOLDER_KEY,
+        SAVED_SUMMARY_KEY,
+        SAVED_BODY_KEY,
+        SAVED_ICON_KEY,
+        SAVED_URGENCY_KEY,
+        SAVED_NOTIFICATION_ID_KEY,
+    ],
+)
+def test_a_job_missing_a_field_is_refused(paths: RuntimePaths, key: str) -> None:
+    fields = complete_job_fields()
+    del fields[key]
+    job_file = write_private_job(paths, JOB_FILE_PREFIX, fields)
+    with pytest.raises(JobFileError):
+        take_listening_copy_job(job_file)
+    assert not job_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        (SAVED_NOTIFICATION_ID_KEY, "four"),
+        (SAVED_NOTIFICATION_ID_KEY, ""),
+        (SAVED_URGENCY_KEY, "high"),
+        (SAVED_URGENCY_KEY, "9"),
+        (FOLDER_KEY, ""),
+    ],
+)
+def test_a_job_with_an_unusable_value_is_refused(paths: RuntimePaths, key: str, value: str) -> None:
+    job_file = write_private_job(paths, JOB_FILE_PREFIX, {**complete_job_fields(), key: value})
+    with pytest.raises(JobFileError):
+        take_listening_copy_job(job_file)
+
+
+def test_a_job_with_a_red_icon_is_refused(paths: RuntimePaths) -> None:
+    # ButtonNotice accepts any icon; red belongs to the recording states, so the unit boundary refuses it.
+    job_file = write_private_job(paths, JOB_FILE_PREFIX, {**complete_job_fields(), SAVED_ICON_KEY: ICON_RECORDING})
+    with pytest.raises(JobFileError, match="icon"):
+        take_listening_copy_job(job_file)
+    assert not job_file.exists()

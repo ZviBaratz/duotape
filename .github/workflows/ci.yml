@@ -1,0 +1,171 @@
+# Lint, test on four distributions with their own Python and PyGObject, and build and install the packages, on every
+# pull request and every push to main. The release workflow calls it, so a tag is tested before anything is published,
+# and it publishes the very files built and installed here.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The version the project is formatted with; a newer ruff may format differently.
+  RUFF_VERSION: "0.17.6"
+  ZIZMOR_VERSION: "1.32.0"
+  # Builds the sdist and the wheel; pinned so a release does not change with a newer uv.
+  UV_VERSION: "0.13.8"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ruff
+        run: |
+          pipx run "ruff==$RUFF_VERSION" check src tests packaging
+          pipx run "ruff==$RUFF_VERSION" format --check src tests packaging
+      - name: shellcheck
+        run: shellcheck src/duotape/data/*.sh .github/scripts/*.sh packaging/deb/postinst packaging/deb/prerm
+      - name: zizmor, a security audit of the workflows
+        run: pipx run "zizmor==$ZIZMOR_VERSION" --offline .github/workflows/
+      - name: The control script compiles under LuaJIT, as in OBS
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends luajit
+          luajit -bl src/duotape/data/duotape-control.lua > /dev/null
+
+  test:
+    name: test (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned, so that the image a run starts from changes only here. Fedora moves to each new release by hand;
+        # Arch is rolling, and the install script upgrades it to the current packages, so its dated image is only
+        # the starting point.
+        image: ["ubuntu:26.04", "debian:13", "fedora:45", "archlinux:base-20261122.0.629543"]
+    steps:
+      # The images have no git yet, so this downloads the commit through the API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the distribution's packages
+        run: bash .github/scripts/install-test-packages.sh
+      - name: Run the tests as an unprivileged user
+        run: bash .github/scripts/run-tests-unprivileged.sh -rs
+
+  minimum-python:
+    # requires-python and the classifiers start at 3.11; the oldest and the next one are tested here. These interpreters
+    # have no PyGObject, so those tests skip.
+    name: test (Python ${{ matrix.python }}, without PyGObject)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pytest
+        run: python -m pip install pytest
+      - name: Run the tests
+        run: python -m pytest -q -rs
+
+  package:
+    # The sdist, the wheel and the Debian package, dated from the commit; the release publishes these very files.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          # Nothing from a cache goes into a package.
+          enable-cache: false
+      - name: Build the sdist, the wheel and the .deb, and check them for PyPI
+        run: bash .github/scripts/build-distributions.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-distributions
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debian-package
+          path: dist/*.deb
+          if-no-files-found: error
+
+  install-deb:
+    # apt must resolve every dependency; the command, the launcher entry and doctor must run; a purge leaves nothing.
+    name: install the .deb (${{ matrix.image }})
+    needs: package
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:13", "ubuntu:26.04"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debian-package
+          path: dist
+      - name: Install, run and purge the package
+        run: bash .github/scripts/check-deb-install.sh
+
+  install-pipx:
+    # The README's install: pipx with the system's PyGObject, then the launcher entry in and out, as an ordinary user.
+    name: install the wheel with pipx (ubuntu:26.04)
+    needs: package
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist
+      - name: Install with pipx, set up and remove the launcher entry, and uninstall
+        run: bash .github/scripts/check-pipx-install.sh
+
+  install-aur:
+    # makepkg builds the AUR package from the sdist, running the tests; it must install, run, and be removed cleanly.
+    name: build and install the AUR package (archlinux)
+    needs: package
+    runs-on: ubuntu-24.04
+    # The test job's Arch image; change both together.
+    container: archlinux:base-20261122.0.629543
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist
+      - name: Build with makepkg, install, run and remove the package
+        run: bash .github/scripts/check-aur-package.sh

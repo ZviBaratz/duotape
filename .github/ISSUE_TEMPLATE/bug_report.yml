@@ -1,0 +1,66 @@
+name: Bug report
+description: Something did not work, or recorded wrongly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting this. For a security problem, don't open an issue: use the
+        "Report a security problem" link instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `duotape --version`.
+      placeholder: duotape 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: How you installed it
+      options:
+        - pipx
+        - The .deb package
+        - The AUR package
+        - A checkout
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: distribution_and_desktop
+    attributes:
+      label: Distribution and desktop
+      description: For example, Ubuntu 24.04 with GNOME on Wayland.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Output of `duotape doctor`
+      description: |
+        `duotape doctor` shows device names and paths. Read it before you paste it, and leave out what is private.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: journal_output
+    attributes:
+      label: Output of `journalctl --user -u duotape-session -n 100`
+      description: |
+        The journal can hold device names and paths, and a meeting's title appears in its folder's name. Read it
+        before you paste it, and leave out what is private. Don't attach a recording or a transcript.
+      render: text
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened
+      description: What you did, and what you saw. Say whether it was your side, the other side, or both.
+    validations:
+      required: true
+  - type: textarea
+    id: what_you_expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true

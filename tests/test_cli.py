@@ -1,0 +1,2005 @@
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import logging
+import os
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator, Sequence
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from duotape import listening_copy
+from duotape.button_notice import ButtonNotice, NoticeButton
+from duotape.cli import (
+    ALREADY_RECORDING_MESSAGE,
+    BUSY_MESSAGE,
+    INTERRUPTED_EXIT_CODE,
+    INTERRUPTED_MESSAGE,
+    STOP_WAIT_INTERRUPTED_MESSAGE,
+    TRANSCRIBE_USAGE,
+    TRANSCRIPTION_INTERRUPTED_MESSAGE,
+    CliDependencies,
+    _session_command,
+    build_parser,
+    describe_saved_session,
+    elapsed_seconds_since,
+    log_level_for,
+    main,
+    notifies_on_error,
+    run_and_exit,
+)
+from duotape.config import DEFAULT_CONFIG_TEMPLATE, VIDEO_MODE, ConfigError, Settings, load_settings
+from duotape.desktop_entry import render_desktop_entry
+from duotape.launcher_location import LauncherNotFoundError
+from duotape.listening_copy import ListeningCopyError
+from duotape.listening_copy_job import ListeningCopyJob, launch_listening_copy_unit
+from duotape.notifications import Urgency
+from duotape.package_data import DESKTOP_ENTRY_TEMPLATE, ICON_APP, ICON_WARNING
+from duotape.runtime_paths import RuntimePaths
+from duotape.session_request import take_session_title
+from duotape.session_state import SessionPhase, SessionStatus, read_status, write_status
+from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, UnitError, session_properties
+from duotape.transcription import TranscriptionError
+from duotape.transcription_job import TranscriptionJob, launch_transcription_unit, write_transcription_job
+from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, read_live_phases
+from fake_desktop_tools import NO_GNOME_ENV_VAR, TrialDesktop, read_duotape_shortcut_key, set_custom_list
+
+LAUNCHER = Path("/opt/duotape/bin/duotape")
+SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
+SUBPROCESS_TIMEOUT_S = 30
+
+
+# The wall clock `FakeSystem` reports, in seconds since the epoch.
+FAKE_NOW_S = 1_800_000_000.0
+
+# The keys `status --json` printed before it gained `elapsed_seconds`; status bars read them.
+OLD_JSON_KEYS = {
+    "phase",
+    "mode",
+    "started_at",
+    "folder",
+    "microphone",
+    "speaker",
+    "warnings",
+    "video_note",
+    "updated_at",
+    "active",
+    "unit_state",
+}
+
+
+class FakeSystem:
+    def __init__(self, paths: RuntimePaths, unit_state: str = "inactive") -> None:
+        self.paths = paths
+        self.state = unit_state
+        self.started: list[tuple[str, list[str]]] = []
+        self.stopped: list[tuple[str, bool]] = []
+        self.notifications: list[str] = []
+        self.notification_icons: list[str] = []
+        self.obs_closes = 0
+        self.now_s = FAKE_NOW_S
+        self.served: list[tuple[ButtonNotice, list[NoticeButton]]] = []
+        # The resident's unit is told apart from the session's: starting one must not make the other "active".
+        self.tray_state = "inactive"
+        self.launch_notices: list[str] = []
+
+    def dependencies(self, settings: Settings | None = None) -> CliDependencies:
+        return CliDependencies(
+            paths=self.paths,
+            load_settings=lambda: settings or Settings(),
+            unit_state=lambda unit: self.tray_state if unit == TRAY_UNIT else self.state,
+            start_unit=self.start_unit,
+            stop_unit=self.stop_unit,
+            notify=self.record_notification,
+            wall_clock=lambda: self.now_s,
+            find_launcher=lambda: LAUNCHER,
+            environment={"WAYLAND_DISPLAY": "wayland-0"},
+            close_leftover_obs=self.close_leftover_obs,
+            serve_buttons=self.serve_buttons,
+            is_interactive=lambda: False,
+            ask=lambda _prompt: "",
+            unit_invocation_id=lambda _unit: None,
+            request_discard=lambda _invocation_id: "not-that-recording",
+            notify_replacing=lambda _id_file, summary, _body: self.launch_notices.append(summary),
+            tray_introduced_marker_file=self.paths.root / "tray-introduced",
+            read_tray_host_presence=lambda: True,
+            sleep=lambda _seconds: None,
+        )
+
+    def serve_buttons(self, notice: ButtonNotice, buttons: Sequence[NoticeButton]) -> bool:
+        self.served.append((notice, list(buttons)))
+        return True
+
+    def record_notification(
+        self, summary: str, body: str, *_urgency: object, icon: str = ICON_APP, **_options: object
+    ) -> None:
+        self.notifications.append(summary)
+        self.notification_icons.append(icon)
+
+    def close_leftover_obs(self) -> bool:
+        self.obs_closes += 1
+        return True
+
+    def start_unit(self, unit: str, command: list[str], **_options: object) -> None:
+        self.started.append((unit, list(command)))
+        if unit == TRAY_UNIT:
+            self.tray_state = "active"
+        else:
+            self.state = "active"
+
+    def stop_unit(self, unit: str, *, wait: bool) -> None:
+        self.stopped.append((unit, wait))
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> RuntimePaths:
+    runtime_paths = RuntimePaths(tmp_path)
+    runtime_paths.obs_dir.mkdir(parents=True)
+    return runtime_paths
+
+
+def test_toggle_starts_when_status_stale(paths: RuntimePaths) -> None:
+    write_status(paths.status_file, SessionStatus(SessionPhase.RECORDING, "audio", "2026-11-24T14:00", "/r/x"))
+    system = FakeSystem(paths, unit_state="inactive")
+    assert main(["toggle"], system.dependencies()) == 0
+    unit, command = system.started[0]
+    assert unit == SESSION_UNIT
+    assert command[:2] == [str(LAUNCHER), "_session"]
+    assert "--mode=audio" in command
+    assert system.stopped == []
+
+
+def test_toggle_stops_when_active(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    assert main(["toggle"], system.dependencies()) == 0
+    assert system.stopped == [(SESSION_UNIT, False)]
+    assert system.started == []
+
+
+def test_toggle_debounced(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="inactive")
+    main(["toggle"], system.dependencies())
+    system.now_s = FAKE_NOW_S + 1
+    main(["toggle"], system.dependencies())
+    assert system.stopped == []
+    system.now_s = FAKE_NOW_S + 3
+    main(["toggle"], system.dependencies())
+    assert system.stopped == [(SESSION_UNIT, False)]
+
+
+def test_toggle_busy_while_saving(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    main(["toggle"], system.dependencies())
+    assert system.started == [] and system.stopped == []
+    assert system.notifications and "saving" in system.notifications[0].lower()
+
+
+def test_cli_parses_start_flags(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+    main(
+        ["start", "--audio-only", "--language", "he", "--title", "Board call", "--no-transcribe"], system.dependencies()
+    )
+    _unit, command = system.started[0]
+    assert command[2:] == ["--mode=audio", "--language=he", "--no-transcribe"]
+    assert take_session_title(paths) == "Board call"
+
+
+@pytest.mark.parametrize("command_name", ["start", "transcribe"])
+def test_a_language_that_is_not_a_language_code_is_refused_before_anything_runs(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str], command_name: str
+) -> None:
+    system = FakeSystem(paths)
+    recording_argument = ["/r/x.mka"] if command_name == "transcribe" else []
+    with pytest.raises(SystemExit) as exit_info:
+        main([command_name, *recording_argument, "--language", "en-US"], system.dependencies())
+    assert exit_info.value.code == 2
+    assert system.started == []
+    assert "language code" in capsys.readouterr().err
+
+
+def test_start_refuses_when_active(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    assert main(["start"], system.dependencies()) == 1
+    assert system.started == []
+
+
+def test_stop_without_transcript_writes_request(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    assert main(["stop", "--no-transcribe"], system.dependencies()) == 0
+    assert json.loads(paths.stop_request_file.read_text())["transcribe"] is False
+    assert system.stopped == [(SESSION_UNIT, False)]
+
+
+def test_stop_when_idle_is_harmless(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths, unit_state="inactive")
+    assert main(["stop"], system.dependencies()) == 0
+    assert system.stopped == []
+
+
+def test_print_default_config(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--print-default-config"], FakeSystem(paths).dependencies()) == 0
+    assert capsys.readouterr().out == DEFAULT_CONFIG_TEMPLATE
+
+
+@pytest.fixture
+def installed_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An executable ``duotape`` that the CLI finds as its launcher."""
+    launcher_file = tmp_path / "venv" / "bin" / "duotape"
+    launcher_file.parent.mkdir(parents=True)
+    launcher_file.write_text("#!/bin/sh\n", encoding="utf-8")
+    launcher_file.chmod(0o755)
+    monkeypatch.setattr("duotape.cli.launcher_path", lambda: launcher_file)
+    return launcher_file
+
+
+def test_install_desktop_needs_no_login_session_and_sends_no_notification(
+    trial_desktop: TrialDesktop, installed_launcher: Path, desktop_notifications: list[str]
+) -> None:
+    # The trial desktop has no XDG_RUNTIME_DIR: an install may run over ssh.
+    assert main(["install-desktop"]) == 0
+    assert f"Exec={installed_launcher} tray" in trial_desktop.desktop_entry.read_text(encoding="utf-8")
+    assert desktop_notifications == []
+
+
+def test_install_desktop_reports_an_invalid_config_on_stderr_only(
+    trial_desktop: TrialDesktop,
+    installed_launcher: Path,
+    capsys: pytest.CaptureFixture[str],
+    desktop_notifications: list[str],
+) -> None:
+    trial_desktop.config_file.parent.mkdir(parents=True)
+    trial_desktop.config_file.write_text('[launcher]\nlanguages = ["en-US"]\n', encoding="utf-8")
+    assert main(["install-desktop"]) == 1
+    assert "launcher.languages" in capsys.readouterr().err
+    assert not trial_desktop.desktop_entry.exists()
+    assert desktop_notifications == []
+
+
+def test_install_desktop_without_a_launcher_says_how_to_run_duotape(
+    trial_desktop: TrialDesktop,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    desktop_notifications: list[str],
+) -> None:
+    def no_launcher() -> Path:
+        raise LauncherNotFoundError("cannot find the duotape command")
+
+    monkeypatch.setattr("duotape.cli.launcher_path", no_launcher)
+    assert main(["install-desktop"]) == 1
+    assert "cannot find the duotape command" in capsys.readouterr().err
+    assert desktop_notifications == []
+
+
+def test_uninstall_desktop_passes_its_options_on(
+    trial_desktop: TrialDesktop, installed_launcher: Path, desktop_notifications: list[str]
+) -> None:
+    main(["install-desktop"])
+    assert main(["uninstall-desktop", "--purge-config"]) == 0
+    assert not trial_desktop.desktop_entry.exists()
+    assert not trial_desktop.config_file.exists()
+    assert desktop_notifications == []
+
+
+def test_uninstall_desktop_exits_non_zero_when_something_was_kept(
+    trial_desktop: TrialDesktop, desktop_notifications: list[str]
+) -> None:
+    trial_desktop.config_file.parent.mkdir(parents=True)
+    trial_desktop.config_file.write_text("not toml [", encoding="utf-8")
+    # The OBS profile's name is in the config, which cannot be read.
+    assert main(["uninstall-desktop", "--remove-obs-profile"]) == 1
+
+
+def test_gnome_shortcut_install_runs_the_helper_with_the_launcher(
+    trial_desktop: TrialDesktop, installed_launcher: Path
+) -> None:
+    set_custom_list(trial_desktop.store, "@as []")
+    assert main(["gnome-shortcut", "install", "--binding", "<Super><Alt>m"]) == 0
+    assert read_duotape_shortcut_key(trial_desktop.store, "command") == f"{installed_launcher} toggle"
+    assert read_duotape_shortcut_key(trial_desktop.store, "binding") == "<Super><Alt>m"
+
+
+def test_gnome_shortcut_passes_the_helpers_exit_code_on(
+    trial_desktop: TrialDesktop, installed_launcher: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(NO_GNOME_ENV_VAR, "1")
+    assert main(["gnome-shortcut", "check"]) == 1
+
+
+def test_the_hidden_desktop_entry_command_is_gone(paths: RuntimePaths) -> None:
+    # install-desktop renders the entry itself now.
+    with pytest.raises(SystemExit) as exit_info:
+        main(["_desktop-entry", "--template", "x", "--launcher", "y"], FakeSystem(paths).dependencies())
+    assert exit_info.value.code == 2
+
+
+def test_transcribe_help_names_the_three_accepted_layouts(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["transcribe", "--help"], FakeSystem(paths).dependencies())
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "two mono streams" in help_text
+    assert "OBS recording" in help_text
+    assert "stereo file: left = the other side, right = you" in help_text
+
+
+def help_text_of(arguments: list[str], paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> str:
+    """Return the output of ``duotape`` run with ``arguments`` (a ``--help``), on one line of single spaces."""
+    with pytest.raises(SystemExit) as exit_info:
+        main(arguments, FakeSystem(paths).dependencies())
+    assert exit_info.value.code == 0
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_transcribe_help_shows_the_recording_as_required(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    help_text = help_text_of(["transcribe", "--help"], paths, capsys)
+    assert "[recording]" not in help_text
+    assert "[RECORDING]" not in help_text
+    assert "[--notify] RECORDING" in help_text
+    assert "duotape's .mka, an OBS recording, or a stereo file" in help_text
+
+
+def test_transcribe_usage_matches_what_argparse_builds_from_the_options() -> None:
+    """``TRANSCRIBE_USAGE`` is written out by hand, so it must follow the parser's options (``usage:`` removed)."""
+    root_parser = build_parser()
+    subcommands_action = next(
+        action for action in root_parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    transcribe_parser = subcommands_action.choices["transcribe"]
+    transcribe_parser.usage = None  # argparse then builds the usage from the options, as without the override
+    transcribe_parser.color = (
+        False  # Python 3.14 colours the usage under FORCE_COLOR; escape codes would break the compare
+    )
+    generated_usage = " ".join(transcribe_parser.format_usage().removeprefix("usage:").split())
+    # The only difference is meant: the recording is optional to the parser (the units pass --job) but required to you.
+    expected_usage = " ".join(TRANSCRIBE_USAGE.split()).replace("RECORDING", "[RECORDING]")
+    assert generated_usage == expected_usage
+
+
+def test_uninstall_help_says_what_it_keeps(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    help_text = help_text_of(["uninstall-desktop", "--help"], paths, capsys)
+    assert "the launcher entry, the icons, the OBS control script and the GNOME shortcut" in help_text
+    assert "the config and OBS's profile only when asked; recordings never" in help_text
+
+
+def test_top_level_help_points_to_doctor_and_the_readme(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    help_text = help_text_of(["--help"], paths, capsys)
+    assert "First run 'duotape doctor'." in help_text
+    assert "Documentation: https://github.com/ZviBaratz/duotape#readme" in help_text
+
+
+def test_status_json(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    write_status(paths.status_file, SessionStatus(SessionPhase.RECORDING, "audio", "2026-11-24T14:00", "/r/x"))
+    main(["status", "--json"], FakeSystem(paths, unit_state="active").dependencies())
+    reported = json.loads(capsys.readouterr().out)
+    assert reported["active"] is True
+    assert reported["phase"] == "recording"
+
+
+def started_seconds_ago(seconds: int) -> str:
+    """Return the ISO ``started_at`` of a session that began ``seconds`` before the fake clock's now.
+
+    Parameters
+    ----------
+    seconds
+        How long ago the session started; negative for a start in the future.
+
+    Returns
+    -------
+    str
+        A naive local timestamp, as the supervisor writes it.
+    """
+    return datetime.fromtimestamp(FAKE_NOW_S - seconds).isoformat(timespec="seconds")
+
+
+def write_recording_status(paths: RuntimePaths, **overrides: object) -> None:
+    """Write the status file of a session recording with a USB headset and a Bluetooth speaker, started 12:34 ago.
+
+    Parameters
+    ----------
+    paths
+        Where the status file is written.
+    **overrides
+        Fields to change; ``phase`` and ``started_at`` are the other two inputs, the rest are ``SessionStatus`` fields.
+    """
+    fields = {
+        "microphone": "alsa_input.usb-headset",
+        "speaker": "bluez_output.AA_BB_CC_DD_EE_FF.1",
+        "microphone_description": "USB Headset",
+        "speaker_description": "Bluetooth Headphones",
+        **overrides,
+    }
+    phase = fields.pop("phase", SessionPhase.RECORDING)
+    started_at = fields.pop("started_at", started_seconds_ago(754))
+    write_status(paths.status_file, SessionStatus(phase, "audio", started_at, "/r/x", **fields))
+
+
+def test_status_while_recording_says_how_long_with_what_and_where(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_recording_status(paths)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines() == [
+        "Recording 12:34 · audio only",
+        "microphone: USB Headset",
+        "speaker: Bluetooth Headphones",
+        "folder: /r/x",
+    ]
+
+
+def test_status_json_keeps_its_fields_and_adds_the_elapsed_seconds(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_recording_status(paths)
+    main(["status", "--json"], FakeSystem(paths, unit_state="active").dependencies())
+    reported = json.loads(capsys.readouterr().out)
+    assert reported.keys() >= OLD_JSON_KEYS
+    assert reported["elapsed_seconds"] == 754
+    assert reported["microphone"] == "alsa_input.usb-headset"
+
+
+def test_status_json_has_no_elapsed_seconds_when_nothing_is_running(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_recording_status(paths)
+    main(["status", "--json"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert "elapsed_seconds" not in json.loads(capsys.readouterr().out)
+
+
+def test_a_status_written_before_descriptions_shows_node_names(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    older_status = {
+        "phase": "recording",
+        "mode": "audio",
+        "started_at": started_seconds_ago(5),
+        "folder": "/r/x",
+        "microphone": "alsa_input.usb-headset",
+        "speaker": "alsa_output.pci-speakers",
+        "warnings": [],
+        "video_note": "",
+        "updated_at": "",
+    }
+    paths.status_file.write_text(json.dumps(older_status), encoding="utf-8")
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines() == [
+        "Recording 00:05 · audio only",
+        "microphone: alsa_input.usb-headset",
+        "speaker: alsa_output.pci-speakers",
+        "folder: /r/x",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("phase", "first_line"),
+    [
+        (SessionPhase.STOPPING, "Saving…"),
+        (SessionPhase.STARTING, "Starting…"),
+    ],
+)
+def test_status_names_the_phases_in_words(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str], phase: SessionPhase, first_line: str
+) -> None:
+    write_recording_status(paths, phase=phase)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines()[0] == first_line
+
+
+def test_status_while_starting_skips_the_lines_that_are_not_known_yet(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The mark `duotape start` writes has no devices and no folder; the mode is the requested one, so it is not shown.
+    write_status(paths.status_file, SessionStatus(SessionPhase.STARTING, "video", started_seconds_ago(1), folder=""))
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines() == ["Starting…"]
+
+
+def test_status_while_starting_shows_the_devices_once_they_are_known(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_recording_status(paths, phase=SessionPhase.STARTING)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines() == [
+        "Starting…",
+        "microphone: USB Headset",
+        "speaker: Bluetooth Headphones",
+        "folder: /r/x",
+    ]
+
+
+def test_status_names_no_time_when_the_start_cannot_be_read(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_recording_status(paths, started_at="not a time")
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines()[0] == "Recording · audio only"
+
+
+def test_status_names_no_time_when_the_start_is_not_a_string(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A hand-edited status file; duotape itself never writes one.
+    write_recording_status(paths, started_at=None)
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines()[0] == "Recording · audio only"
+
+
+def test_status_names_warnings_in_words(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    write_recording_status(paths, warnings=["mic-silent", "something else"], video_note="only 3 GB free")
+    main(["status"], FakeSystem(paths, unit_state="active").dependencies())
+    assert capsys.readouterr().out.splitlines()[4:] == [
+        "warning: Your microphone seems dead",
+        "warning: something else",
+        "video: only 3 GB free",
+    ]
+
+
+def test_elapsed_seconds_treats_a_naive_start_as_local_time_and_rejects_nonsense() -> None:
+    assert elapsed_seconds_since(started_seconds_ago(90), FAKE_NOW_S) == 90
+    assert elapsed_seconds_since(started_seconds_ago(-10), FAKE_NOW_S) == 0
+    assert elapsed_seconds_since(None, FAKE_NOW_S) is None  # type: ignore[arg-type]
+    assert elapsed_seconds_since("not a time", FAKE_NOW_S) is None
+
+
+def test_status_names_the_last_sessions_folder(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    write_status(paths.status_file, SessionStatus(SessionPhase.SAVED, "audio", "2026-11-24T14:00", "/r/x"))
+    main(["status"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert capsys.readouterr().out == "not recording (last session: saved, /r/x)\n"
+
+
+def test_status_of_a_last_session_without_a_folder_has_no_dangling_comma(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A cancelled start, or one that failed before it had a meeting folder.
+    write_status(paths.status_file, SessionStatus(SessionPhase.CANCELLED, "video", "2026-11-24T14:00", ""))
+    main(["status"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert capsys.readouterr().out == "not recording (last session: cancelled)\n"
+
+
+def test_status_calls_a_clean_discards_last_session_discarded(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    discard_status = SessionStatus(SessionPhase.CANCELLED, "audio", "2026-11-24T14:00", "", is_discard_requested=True)
+    write_status(paths.status_file, discard_status)
+    main(["status"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert capsys.readouterr().out == "not recording (last session: discarded)\n"
+
+
+def test_status_names_the_folder_a_discard_left_items_in(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    discard_status = SessionStatus(
+        SessionPhase.CANCELLED,
+        "audio",
+        "2026-11-24T14:00",
+        "/r/x",
+        warnings=DISCARD_ITEMS_LEFT,
+        is_discard_requested=True,
+    )
+    write_status(paths.status_file, discard_status)
+    main(["status"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert capsys.readouterr().out == "not recording (last session: discarded, /r/x)\n"
+
+
+def test_status_json_keeps_a_discards_phase_cancelled(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    discard_status = SessionStatus(SessionPhase.CANCELLED, "audio", "2026-11-24T14:00", "", is_discard_requested=True)
+    write_status(paths.status_file, discard_status)
+    main(["status", "--json"], FakeSystem(paths, unit_state="inactive").dependencies())
+    assert json.loads(capsys.readouterr().out)["phase"] == "cancelled"
+
+
+def test_stop_while_saving_waits_with_wait(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    states = iter(["deactivating", "deactivating", "inactive"])
+    dependencies = system.dependencies()
+    dependencies.unit_state = lambda _unit: next(states, "inactive")
+    assert main(["stop", "--wait"], dependencies) == 0
+    assert system.stopped == []
+    assert "saving" in capsys.readouterr().out.lower()
+    assert next(states, "drained") == "drained"
+
+
+def test_stop_while_saving_without_wait_says_so(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    assert main(["stop"], system.dependencies()) == 0
+    assert "saving" in capsys.readouterr().out.lower()
+
+
+def test_stop_wait_queues_the_stop_then_polls_until_saved(paths: RuntimePaths) -> None:
+    # A video session's stop (OBS saves, then closes) can outlast systemctl's 15 s call timeout (2026-11-24).
+    system = FakeSystem(paths, unit_state="active")
+    states = iter(["active", "deactivating", "deactivating", "inactive"])
+    dependencies = system.dependencies()
+    dependencies.unit_state = lambda _unit: next(states, "inactive")
+    assert main(["stop", "--wait"], dependencies) == 0
+    assert system.stopped == [(SESSION_UNIT, False)]
+    assert next(states, "drained") == "drained"
+
+
+def raise_config_error() -> Settings:
+    raise ConfigError("unknown config key audio.mircophone")
+
+
+@pytest.fixture
+def desktop_notifications(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Catch what would otherwise be sent to the real desktop through ``notify-send``."""
+    sent_summaries: list[str] = []
+    monkeypatch.setattr("duotape.cli.notify_once", lambda summary, *_rest: sent_summaries.append(summary))
+    return sent_summaries
+
+
+def test_doctor_with_a_bad_config_still_runs(
+    paths: RuntimePaths, desktop_notifications: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reported_problems: list[str | None] = []
+
+    def record_config_problem(_settings: Settings, *, config_problem: str | None = None) -> int:
+        reported_problems.append(config_problem)
+        return 1
+
+    monkeypatch.setattr("duotape.doctor.run_doctor", record_config_problem)
+    system = FakeSystem(paths)
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(["doctor"], dependencies) == 1
+    assert reported_problems == ["unknown config key audio.mircophone"]
+    assert system.notifications == []
+    assert desktop_notifications == []
+
+
+@pytest.mark.parametrize(
+    "config_bytes",
+    [
+        b'[recording]\nfolder = "~Documents/Recordings"\n',  # a home folder of no user: expanduser fails
+        '[recording]\ntitle = "Besprechung für"\n'.encode("latin-1"),  # not UTF-8: the read fails
+    ],
+)
+def test_doctor_reports_a_config_value_python_cannot_expand_or_decode(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_bytes: bytes
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_bytes(config_bytes)
+    reported_problems: list[str | None] = []
+
+    def record_config_problem(_settings: Settings, *, config_problem: str | None = None) -> int:
+        reported_problems.append(config_problem)
+        return 1
+
+    monkeypatch.setattr("duotape.doctor.run_doctor", record_config_problem)
+    dependencies = FakeSystem(paths).dependencies()
+    dependencies.load_settings = lambda: load_settings(config_path)
+    assert main(["doctor"], dependencies) == 1
+    (config_problem,) = reported_problems
+    assert config_problem is not None and config_problem.startswith(f"{config_path}: ")
+
+
+def test_toggle_stops_a_recording_when_the_config_is_invalid(
+    paths: RuntimePaths, desktop_notifications: list[str]
+) -> None:
+    # A typo saved in the config file during a recording must not leave the key unable to stop it.
+    system = FakeSystem(paths, unit_state="active")
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(["toggle"], dependencies) == 0
+    assert system.stopped == [(SESSION_UNIT, False)]
+    assert desktop_notifications == []
+
+
+def test_toggle_reports_an_invalid_config_when_it_would_start(
+    paths: RuntimePaths, desktop_notifications: list[str]
+) -> None:
+    system = FakeSystem(paths, unit_state="inactive")
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(["toggle"], dependencies) == 1
+    assert system.started == []
+    assert system.notifications == ["duotape could not do that"]
+    assert desktop_notifications == []
+
+
+def test_after_session_reports_a_crash_when_the_config_is_invalid(
+    paths: RuntimePaths, desktop_notifications: list[str]
+) -> None:
+    write_status(paths.status_file, SessionStatus(SessionPhase.RECORDING, "audio", "2026-11-24T14:00", "/r/x"))
+    system = FakeSystem(paths, unit_state="inactive")
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(["_after-session"], dependencies) == 0
+    assert system.notifications == ["Recording stopped unexpectedly"]
+    assert system.obs_closes == 1
+    assert desktop_notifications == []
+
+
+def test_start_marks_the_session_starting_before_the_unit_exists(paths: RuntimePaths) -> None:
+    # If the unit dies before its supervisor writes a status, this mark is all the after-session step has to go on.
+    system = FakeSystem(paths)
+    phases_seen_by_systemd: list[SessionPhase | None] = []
+
+    def start_unit_noting_the_status(unit: str, command: list[str], **options: object) -> None:
+        status = read_status(paths.status_file)
+        phases_seen_by_systemd.append(status.phase if status else None)
+        system.start_unit(unit, command, **options)
+
+    dependencies = system.dependencies()
+    dependencies.start_unit = start_unit_noting_the_status
+    assert main(["start", "--audio-only"], dependencies) == 0
+    assert phases_seen_by_systemd == [SessionPhase.STARTING]
+    status = read_status(paths.status_file)
+    assert status is not None and status.mode == "audio" and status.folder == ""
+
+
+def test_a_refused_unit_start_marks_the_session_failed(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+
+    def refuse_to_start(unit: str, command: list[str], **options: object) -> None:
+        raise UnitError("could not start duotape-session: unit already loaded")
+
+    dependencies = system.dependencies()
+    dependencies.start_unit = refuse_to_start
+    assert main(["toggle"], dependencies) == 1
+    assert system.notifications == ["duotape could not do that"]
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.FAILED
+
+
+def test_transcribe_notifies_on_an_unexpected_error(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, desktop_notifications: list[str]
+) -> None:
+    # The transcription job runs unattended in its own unit; its notification is the only way it can say it failed.
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+
+    def transcribe_with_a_bug(*_arguments: object, **_options: object) -> Path:
+        raise KeyError("an unexpected shape in whisper's output")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe_with_a_bug)
+    system = FakeSystem(paths)
+    assert main(["transcribe", str(recording), "--notify"], system.dependencies()) == 1
+    assert system.notifications == ["Transcription failed"]
+    assert desktop_notifications == []
+
+
+def test_the_title_reaches_the_session_in_a_private_file_not_its_arguments(paths: RuntimePaths) -> None:
+    # Every local user can read a process's arguments, and the session's ran for the whole meeting.
+    system = FakeSystem(paths)
+    main(["start", "--title=-1 on 1 $HOME", "--audio-only"], system.dependencies())
+    _unit, command = system.started[0]
+    assert not any("on 1" in argument for argument in command)
+    assert stat.S_IMODE(paths.session_request_file.stat().st_mode) == 0o600
+    assert take_session_title(paths) == "-1 on 1 $HOME"
+    assert not paths.session_request_file.exists()
+
+
+def test_a_refused_session_unit_leaves_no_title_behind(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+
+    def refuse_to_start(unit: str, command: list[str], **options: object) -> None:
+        raise UnitError("could not start duotape-session: unit already loaded")
+
+    dependencies = system.dependencies()
+    dependencies.start_unit = refuse_to_start
+    main(["start", "--title", "Board call"], dependencies)
+    assert not paths.session_request_file.exists()
+
+
+def test_the_session_takes_a_missing_title_as_the_default(paths: RuntimePaths) -> None:
+    assert take_session_title(paths) is None
+
+
+def test_a_transcription_job_is_read_from_its_file(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "de"))
+    transcribed: list[tuple[Path, str]] = []
+
+    def transcribe(recording_path: Path, language: str, *_arguments: object, **_options: object) -> Path:
+        transcribed.append((recording_path, language))
+        return recording_path.with_suffix(".md")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
+    system = FakeSystem(paths)
+    assert main(["transcribe", "--job", str(job_file)], system.dependencies()) == 0
+    assert transcribed == [(recording, "de")]
+    assert not job_file.exists()
+
+
+def test_a_broken_transcription_job_is_reported(paths: RuntimePaths, desktop_notifications: list[str]) -> None:
+    system = FakeSystem(paths)
+    absent_job_file = paths.root / "transcription-job-absent.json"
+    assert main(["transcribe", "--job", str(absent_job_file), "--notify"], system.dependencies()) == 1
+    assert system.notifications == ["Transcription failed"]
+
+
+def test_transcribe_needs_a_recording_or_a_job(paths: RuntimePaths) -> None:
+    with pytest.raises(SystemExit):
+        main(["transcribe"], FakeSystem(paths).dependencies())
+
+
+def test_the_session_reads_its_title_from_the_private_file(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from duotape import session
+
+    requests: list[object] = []
+
+    class SupervisorThatRecordsItsRequest:
+        def __init__(self, request: object, *_arguments: object) -> None:
+            requests.append(request)
+
+        def run(self) -> int:
+            return 0
+
+    monkeypatch.setattr(session, "SessionSupervisor", SupervisorThatRecordsItsRequest)
+    monkeypatch.setattr(session, "production_dependencies", lambda *_arguments: None)
+    system = FakeSystem(paths)
+    main(["start", "--title", "Board call", "--audio-only"], system.dependencies())
+    _unit, command = system.started[0]
+    assert main(command[1:], system.dependencies()) == 0
+    (request,) = requests
+    assert request.title == "Board call" and request.mode == "audio"
+    assert not paths.session_request_file.exists()
+
+
+def test_a_title_that_cannot_be_written_is_reported_without_a_starting_mark(paths: RuntimePaths) -> None:
+    # A STARTING mark with no unit behind it would never be replaced.
+    paths.session_request_file.mkdir()
+    (paths.session_request_file / "blocker").write_text("", encoding="utf-8")
+    system = FakeSystem(paths)
+    assert main(["start", "--title", "Board call"], system.dependencies()) == 1
+    assert not system.started
+    assert not paths.status_file.exists()
+
+
+def no_launcher() -> Path:
+    raise LauncherNotFoundError("cannot find the duotape command")
+
+
+def test_commands_that_start_nothing_need_no_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, desktop_notifications: list[str]
+) -> None:
+    # As `python -m duotape status` with no duotape command beside Python or on PATH.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("duotape.cli.launcher_path", no_launcher)
+    # Not this machine's systemd: a CI container has none, and the test is about the launcher.
+    monkeypatch.setattr("duotape.cli.unit_active_state", lambda _unit: "inactive")
+    assert main(["status", "--json"]) == 0
+    assert desktop_notifications == []
+
+
+def test_a_start_without_a_launcher_is_reported_and_leaves_nothing_behind(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    system = FakeSystem(paths)
+    dependencies = system.dependencies()
+    dependencies.find_launcher = no_launcher
+    assert main(["start", "--title", "Board call"], dependencies) == 1
+    assert "cannot find the duotape command" in capsys.readouterr().err
+    assert system.notifications == ["duotape could not do that"]
+    assert system.started == []
+    assert not paths.status_file.exists()
+    assert take_session_title(paths) is None
+
+
+def test_start_while_recording_says_so_on_the_terminal(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    assert main(["start"], system.dependencies()) == 1
+    assert f"duotape: {ALREADY_RECORDING_MESSAGE}\n" in capsys.readouterr().err
+    assert system.notifications == ["Already recording"]
+
+
+def test_start_while_busy_says_so_on_the_terminal(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="activating")
+    assert main(["start"], system.dependencies()) == 1
+    assert f"duotape: {BUSY_MESSAGE}\n" in capsys.readouterr().err
+    assert system.notifications == ["duotape is still starting or saving"]
+
+
+def test_stop_wait_says_where_the_recording_was_saved(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    dependencies = system.dependencies()
+
+    def stop_unit_and_finish_saving(unit: str, *, wait: bool) -> None:
+        system.stop_unit(unit, wait=wait)
+        system.state = "inactive"
+        write_status(paths.status_file, SessionStatus(SessionPhase.SAVED, "audio", "2026-11-30T10:00", "/r/standup"))
+
+    dependencies.stop_unit = stop_unit_and_finish_saving
+    assert main(["stop", "--wait"], dependencies) == 0
+    assert capsys.readouterr().out.endswith("saved in /r/standup\n")
+
+
+KILLED_RECORDER_PROBLEM = "The audio recorder had to be killed; the end of the audio may be missing."
+NO_VIDEO_PROBLEM = "No video file was found; look in /r."
+DISCARD_ITEMS_LEFT = ["Could not delete /r/x/x.mka: Permission denied.", "Your other files in /r/x were kept."]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (SessionStatus(SessionPhase.SAVED, "audio", "t", "/r/x"), "duotape: saved in /r/x"),
+        (
+            SessionStatus(
+                SessionPhase.SAVED, "video", "t", "/r/x", warnings=[KILLED_RECORDER_PROBLEM, NO_VIDEO_PROBLEM]
+            ),
+            f"duotape: saved in /r/x; with problems: {KILLED_RECORDER_PROBLEM} {NO_VIDEO_PROBLEM}",
+        ),
+        (
+            SessionStatus(SessionPhase.FAILED, "audio", "t", ""),
+            "duotape: the recording failed; see 'journalctl --user -u duotape-session'",
+        ),
+        # The after-session step's report of a crash: the notification says what was recorded is in the folder.
+        (
+            SessionStatus(SessionPhase.FAILED, "audio", "t", "/r/x"),
+            "duotape: the recording failed; see 'journalctl --user -u duotape-session'; the meeting folder is /r/x",
+        ),
+        (SessionStatus(SessionPhase.CANCELLED, "audio", "t", ""), "duotape: cancelled; nothing was saved"),
+        (
+            SessionStatus(SessionPhase.CANCELLED, "audio", "t", "", is_discard_requested=True),
+            "duotape: discarded; nothing was saved",
+        ),
+        (
+            SessionStatus(
+                SessionPhase.CANCELLED, "audio", "t", "/r/x", warnings=DISCARD_ITEMS_LEFT, is_discard_requested=True
+            ),
+            f"duotape: discarded, with problems: {' '.join(DISCARD_ITEMS_LEFT)}",
+        ),
+        (None, "duotape: stopped"),
+    ],
+)
+def test_describe_saved_session_says_how_the_session_ended(status: SessionStatus | None, expected: str) -> None:
+    assert describe_saved_session(status) == expected
+
+
+def test_stop_wait_that_times_out_does_not_claim_a_save(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `duotape stop --wait && rsync …` must not go on while the files are still being written.
+    system = FakeSystem(paths, unit_state="deactivating")
+    write_status(paths.status_file, SessionStatus(SessionPhase.SAVED, "audio", "t", "/r/old"))
+    assert main(["stop", "--wait"], system.dependencies()) == 1
+    output = capsys.readouterr()
+    assert "still saving after" in output.err
+    assert "saved in" not in output.out + output.err
+
+
+def stop_unit_ending_in(system: FakeSystem, paths: RuntimePaths, final_status: SessionStatus) -> Callable[..., None]:
+    """Return a stop that leaves the unit inactive and the session's status at ``final_status``."""
+
+    def stop_unit_and_finish(unit: str, *, wait: bool) -> None:
+        system.stop_unit(unit, wait=wait)
+        system.state = "inactive"
+        write_status(paths.status_file, final_status)
+
+    return stop_unit_and_finish
+
+
+@pytest.mark.parametrize(
+    ("final_phase", "expected_exit_code"),
+    [(SessionPhase.SAVED, 0), (SessionPhase.CANCELLED, 0), (SessionPhase.FAILED, 1)],
+)
+def test_stop_wait_exits_1_only_after_a_failed_recording(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str], final_phase: SessionPhase, expected_exit_code: int
+) -> None:
+    system = FakeSystem(paths, unit_state="active")
+    dependencies = system.dependencies()
+    final_status = SessionStatus(final_phase, "audio", "2026-11-30T10:00", "/r/standup")
+    dependencies.stop_unit = stop_unit_ending_in(system, paths, final_status)
+    assert main(["stop", "--wait"], dependencies) == expected_exit_code
+    output = capsys.readouterr()
+    # A failure goes to stderr with its exit code of 1; a result to stdout.
+    failure_stream = output.err if final_phase is SessionPhase.FAILED else output.out
+    assert describe_saved_session(final_status) in failure_stream
+
+
+@pytest.mark.parametrize(
+    ("final_phase", "expected_exit_code"),
+    [(SessionPhase.SAVED, 0), (SessionPhase.FAILED, 1)],
+)
+def test_stop_wait_while_already_stopping_reports_the_save(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str], final_phase: SessionPhase, expected_exit_code: int
+) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    final_status = SessionStatus(final_phase, "audio", "2026-11-30T10:00", "/r/standup")
+    dependencies = system.dependencies()
+
+    def finish_saving(_seconds: float) -> None:
+        system.state = "inactive"
+        write_status(paths.status_file, final_status)
+
+    dependencies.sleep = finish_saving
+    assert main(["stop", "--wait"], dependencies) == expected_exit_code
+    output = capsys.readouterr()
+    assert describe_saved_session(final_status) in output.out + output.err
+    assert system.stopped == []
+
+
+def test_stop_while_a_discard_runs_says_discarding(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    discarding_status = SessionStatus(
+        SessionPhase.RECORDING, "audio", "2026-11-30T10:00", "/r/standup", is_discard_requested=True
+    )
+    write_status(paths.status_file, discarding_status)
+    assert main(["stop"], system.dependencies()) == 0
+    assert capsys.readouterr().out == "duotape: already stopping; discarding the recording\n"
+    assert system.stopped == []
+
+
+@pytest.mark.parametrize(
+    ("items_left", "expected_line", "expected_exit_code"),
+    [
+        ([], "duotape: discarded; nothing was saved", 0),
+        (DISCARD_ITEMS_LEFT, f"duotape: discarded, with problems: {' '.join(DISCARD_ITEMS_LEFT)}", 1),
+    ],
+    ids=["clean", "with-problems"],
+)
+def test_stop_wait_during_a_discard_reports_the_discard(
+    paths: RuntimePaths,
+    capsys: pytest.CaptureFixture[str],
+    items_left: list[str],
+    expected_line: str,
+    expected_exit_code: int,
+) -> None:
+    # A script's `duotape stop --wait && …` must not take a discard for a save, nor one that left files for a clean one.
+    system = FakeSystem(paths, unit_state="deactivating")
+    discarding_status = SessionStatus(
+        SessionPhase.RECORDING, "audio", "2026-11-30T10:00", "/r/standup", is_discard_requested=True
+    )
+    write_status(paths.status_file, discarding_status)
+    discarded_status = dataclasses.replace(
+        discarding_status, phase=SessionPhase.CANCELLED, folder="", warnings=items_left
+    )
+    dependencies = system.dependencies()
+
+    def finish_discarding(_seconds: float) -> None:
+        system.state = "inactive"
+        write_status(paths.status_file, discarded_status)
+
+    dependencies.sleep = finish_discarding
+    assert main(["stop", "--wait"], dependencies) == expected_exit_code
+    output = capsys.readouterr()
+    assert output.out.startswith("duotape: already stopping; discarding the recording\n")
+    # A discard that left something goes to stderr with its exit code of 1, as a failed recording does.
+    result_stream = output.err if expected_exit_code else output.out
+    assert expected_line in result_stream
+    assert "saving" not in output.out + output.err
+
+
+def test_stop_wait_that_times_out_during_a_discard_says_still_discarding(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    system = FakeSystem(paths, unit_state="deactivating")
+    discarding_status = SessionStatus(
+        SessionPhase.RECORDING, "audio", "2026-11-30T10:00", "/r/standup", is_discard_requested=True
+    )
+    write_status(paths.status_file, discarding_status)
+    assert main(["stop", "--wait"], system.dependencies()) == 1
+    output = capsys.readouterr()
+    assert "still discarding after" in output.err
+    assert "saving" not in output.out + output.err
+
+
+def test_stop_help_says_when_wait_exits_1(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["stop", "--help"], FakeSystem(paths).dependencies())
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "exit 1 if the recording failed or is still saving after 180 s" in help_text
+
+
+def test_toggle_while_busy_says_so_on_the_terminal(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    # The README offers `duotape toggle` as a terminal command; while busy it does nothing, as `start` does.
+    system = FakeSystem(paths, unit_state="deactivating")
+    assert main(["toggle"], system.dependencies()) == 1
+    assert capsys.readouterr().err == f"duotape: {BUSY_MESSAGE}\n"
+    assert system.notifications == ["duotape is still starting or saving"]
+
+
+@pytest.mark.parametrize(
+    ("command_line", "expected_level"),
+    [
+        (["doctor"], logging.WARNING),
+        (["status"], logging.WARNING),
+        (["transcribe", "x.mka"], logging.WARNING),
+        (["_session", "--mode=audio", "--language=en"], logging.INFO),
+        (["_after-session"], logging.INFO),
+        (["transcribe", "--job", "f"], logging.INFO),
+    ],
+)
+def test_terminal_commands_log_warnings_only(command_line: list[str], expected_level: int) -> None:
+    # The units' output goes to the journal, where INFO lines help; on a terminal they only add noise.
+    arguments: argparse.Namespace = build_parser().parse_args(command_line)
+    assert log_level_for(arguments) == expected_level
+
+
+def test_ctrl_c_stops_the_transcription_without_a_traceback(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+
+    def transcribe_until_interrupted(*_arguments: object, **_options: object) -> Path:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe_until_interrupted)
+    assert main(["transcribe", str(recording)], FakeSystem(paths).dependencies()) == 130
+    standard_error = capsys.readouterr().err
+    assert "transcription interrupted; no transcript was written" in standard_error
+    assert "Traceback" not in standard_error
+
+
+def test_a_terminal_transcription_prints_its_progress_on_stderr(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+
+    def transcribe_and_report(
+        recording_path: Path, *_arguments: object, report_progress: Callable[[str], None]
+    ) -> Path:
+        report_progress("writing the transcript…")
+        return recording_path.with_suffix(".md")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe_and_report)
+    assert main(["transcribe", str(recording)], FakeSystem(paths).dependencies()) == 0
+    assert "duotape: writing the transcript…" in capsys.readouterr().err
+
+
+def test_a_job_prints_no_progress(paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    options_received: list[dict[str, object]] = []
+
+    def transcribe(recording_path: Path, *_arguments: object, **options: object) -> Path:
+        options_received.append(options)
+        return recording_path.with_suffix(".md")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
+    assert main(["transcribe", "--job", str(job_file)], FakeSystem(paths).dependencies()) == 0
+    assert options_received == [{}]
+
+
+@pytest.mark.parametrize("command_line", [["setup-obs"], ["transcribe", "x.mka"]])
+def test_terminal_commands_do_not_notify_on_a_config_error(
+    paths: RuntimePaths,
+    desktop_notifications: list[str],
+    capsys: pytest.CaptureFixture[str],
+    command_line: list[str],
+) -> None:
+    system = FakeSystem(paths)
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(command_line, dependencies) == 1
+    assert "unknown config key audio.mircophone" in capsys.readouterr().err
+    assert system.notifications == []
+    assert desktop_notifications == []
+
+
+@pytest.mark.parametrize("command_line", [["start"], ["transcribe", "--job", "f", "--notify"]])
+def test_desktop_commands_still_notify_on_a_config_error(
+    paths: RuntimePaths,
+    desktop_notifications: list[str],
+    capsys: pytest.CaptureFixture[str],
+    command_line: list[str],
+) -> None:
+    system = FakeSystem(paths)
+    dependencies = system.dependencies()
+    dependencies.load_settings = raise_config_error
+    assert main(command_line, dependencies) == 1
+    assert "unknown config key audio.mircophone" in capsys.readouterr().err
+    assert system.notifications == ["duotape could not do that"]
+    assert desktop_notifications == []
+
+
+def raise_keyboard_interrupt(*_arguments: object, **_options: object) -> None:
+    raise KeyboardInterrupt
+
+
+def test_ctrl_c_while_waiting_for_the_call_to_end_prints_one_line(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    monkeypatch.setattr("duotape.cli._wait_for_call_end", raise_keyboard_interrupt)
+    command_line = ["transcribe", str(recording), "--wait-for-call-end"]
+    assert main(command_line, FakeSystem(paths).dependencies()) == INTERRUPTED_EXIT_CODE
+    assert capsys.readouterr().err == f"duotape: {TRANSCRIPTION_INTERRUPTED_MESSAGE}\n"
+
+
+def test_ctrl_c_during_stop_wait_says_the_save_goes_on(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+    # The stop is queued before the wait, so the session saves whether or not anyone waits for it.
+    system = FakeSystem(paths, unit_state="active")
+    dependencies = system.dependencies()
+    states = iter(["active", "deactivating"])
+    dependencies.unit_state = lambda _unit: next(states, "deactivating")
+    dependencies.sleep = raise_keyboard_interrupt
+    assert main(["stop", "--wait"], dependencies) == INTERRUPTED_EXIT_CODE
+    assert system.stopped == [(SESSION_UNIT, False)]
+    assert capsys.readouterr().err == f"duotape: {STOP_WAIT_INTERRUPTED_MESSAGE}\n"
+
+
+def test_ctrl_c_in_any_other_command_prints_interrupted(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("duotape.doctor.run_doctor", raise_keyboard_interrupt)
+    assert main(["doctor"], FakeSystem(paths).dependencies()) == INTERRUPTED_EXIT_CODE
+    assert capsys.readouterr().err == f"duotape: {INTERRUPTED_MESSAGE}\n"
+
+
+def test_a_stop_before_the_supervisor_starts_ends_without_a_traceback(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The session unit is stopped by SIGINT. Before the supervisor installs its handler the interrupt reaches main;
+    # it must end quietly with the interrupted exit code, which run_and_exit turns into a death by SIGINT (systemd
+    # counts that as a clean stop, and an exit code of 130 as a failure).
+    dependencies = FakeSystem(paths).dependencies()
+    dependencies.load_settings = raise_keyboard_interrupt
+    exit_code = main(["_session", "--mode=audio", "--language=en"], dependencies)
+    captured = capsys.readouterr()
+    assert exit_code == INTERRUPTED_EXIT_CODE
+    assert "Traceback" not in captured.err
+    assert "interrupted" not in captured.err
+
+
+@pytest.fixture
+def restore_sigint_handler() -> Iterator[None]:
+    """Put back pytest's SIGINT handler, which the entry function replaces with the default."""
+    sigint_handler = signal.getsignal(signal.SIGINT)
+    yield
+    signal.signal(signal.SIGINT, sigint_handler)
+
+
+@pytest.mark.usefixtures("restore_sigint_handler")
+def test_an_interrupted_run_ends_by_sigint() -> None:
+    # bash goes on to the next command of a loop after an exit code of 130, but stops it after a death by SIGINT.
+    signals_sent: list[tuple[int, int, object]] = []
+
+    def record_kill(process_id: int, signal_number: int) -> None:
+        signals_sent.append((process_id, signal_number, signal.getsignal(signal.SIGINT)))
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_and_exit(lambda: INTERRUPTED_EXIT_CODE, kill=record_kill)
+    assert signals_sent == [(os.getpid(), signal.SIGINT, signal.SIG_DFL)]
+    # Had the signal been blocked, the exit code would still say why the command ended.
+    assert exit_info.value.code == INTERRUPTED_EXIT_CODE
+
+
+def fail_if_called(*_arguments: object) -> None:
+    raise AssertionError("no signal may be sent")
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_a_run_that_was_not_interrupted_exits_with_its_code(exit_code: int) -> None:
+    run_command_line: Callable[[], int] = lambda: exit_code  # noqa: E731
+    with pytest.raises(SystemExit) as exit_info:
+        run_and_exit(run_command_line, kill=fail_if_called)
+    assert exit_info.value.code == exit_code
+
+
+def test_an_interrupted_process_dies_by_sigint_after_writing_out_its_output() -> None:
+    program = (
+        "from duotape.cli import INTERRUPTED_EXIT_CODE, run_and_exit\n"
+        "def interrupted_command():\n"
+        "    print('duotape: already stopping; saving the recording')\n"
+        "    return INTERRUPTED_EXIT_CODE\n"
+        "run_and_exit(interrupted_command)\n"
+    )
+    environment = {**os.environ, "PYTHONPATH": str(SOURCE_DIR)}
+    completed = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, env=environment, timeout=SUBPROCESS_TIMEOUT_S
+    )
+    assert completed.returncode == -signal.SIGINT
+    # Piped stdout is block-buffered; a death by signal would lose the line without an explicit flush.
+    assert completed.stdout == "duotape: already stopping; saving the recording\n"
+
+
+def test_a_missing_recording_is_reported_with_the_duotape_prefix(
+    paths: RuntimePaths, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    absent_recording = tmp_path / "absent.mka"
+    assert main(["transcribe", str(absent_recording)], FakeSystem(paths).dependencies()) == 1
+    assert capsys.readouterr().err == f"duotape: no such recording: {absent_recording}\n"
+
+
+def test_a_failed_transcription_is_reported_with_the_duotape_prefix(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Its progress lines start with "duotape: ", so its failure line does too.
+    from duotape.transcription import TranscriptionError
+
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    failure = "whisper.cpp failed (exit 1): out of memory"
+
+    def fail_to_transcribe(*_arguments: object, **_options: object) -> Path:
+        raise TranscriptionError(failure)
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", fail_to_transcribe)
+    assert main(["transcribe", str(recording)], FakeSystem(paths).dependencies()) == 1
+    assert capsys.readouterr().err == f"duotape: {failure}\n"
+
+
+EXEC_KEY_PREFIX = "Exec="
+EXEC_STOP_POST_PREFIX = "ExecStopPost="
+
+
+def without_the_launcher(command: list[str], launcher: Path) -> list[str]:
+    """Return a command's arguments after the launcher, checking that the launcher is what it runs."""
+    assert command[0] == str(launcher), command
+    return command[1:]
+
+
+def launcher_entry_command_lines() -> dict[str, list[str]]:
+    """Return each Exec= line of the launcher entry, with a language action, as the arguments it gives duotape."""
+    template_text = DESKTOP_ENTRY_TEMPLATE.read_text(encoding="utf-8")
+    entry_lines = render_desktop_entry(template_text, LAUNCHER, ["de"]).splitlines()
+    exec_values = [line.removeprefix(EXEC_KEY_PREFIX) for line in entry_lines if line.startswith(EXEC_KEY_PREFIX)]
+    return {f"launcher entry: {value}": without_the_launcher(shlex.split(value), LAUNCHER) for value in exec_values}
+
+
+def gnome_shortcut_command_line(trial_desktop: TrialDesktop, installed_launcher: Path) -> list[str]:
+    """Install the GNOME shortcut on the trial desktop, and return the arguments its key gives duotape."""
+    set_custom_list(trial_desktop.store, "@as []")
+    assert main(["gnome-shortcut", "install"]) == 0
+    shortcut_command = read_duotape_shortcut_key(trial_desktop.store, "command")
+    return without_the_launcher(shlex.split(shortcut_command), installed_launcher)
+
+
+def session_unit_command_lines() -> dict[str, list[str]]:
+    """Return the session unit's command, for the defaults and for every option, and its ExecStopPost command."""
+    every_option = argparse.Namespace(mode=VIDEO_MODE, language="de", no_transcribe=True)
+    (exec_stop_post,) = [
+        value.removeprefix(EXEC_STOP_POST_PREFIX)
+        for value in session_properties(LAUNCHER)
+        if value.startswith(EXEC_STOP_POST_PREFIX)
+    ]
+    return {
+        "session unit": without_the_launcher(_session_command(argparse.Namespace(), Settings(), LAUNCHER), LAUNCHER),
+        "session unit, every option": without_the_launcher(
+            _session_command(every_option, Settings(), LAUNCHER), LAUNCHER
+        ),
+        "session unit's ExecStopPost": without_the_launcher(shlex.split(exec_stop_post), LAUNCHER),
+    }
+
+
+def transcription_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list[str]:
+    """Return the arguments the transcription unit, started after a recording, gives duotape."""
+    unit_commands: list[list[str]] = []
+
+    def capture_unit_command(_unit: str, command: list[str], **_options: object) -> None:
+        unit_commands.append(command)
+
+    launch_transcription_unit(
+        tmp_path / "meeting.mka", "en", paths=paths, launcher=LAUNCHER, environment={}, start_unit=capture_unit_command
+    )
+    (unit_command,) = unit_commands
+    return without_the_launcher(unit_command, LAUNCHER)
+
+
+def listening_copy_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list[str]:
+    """Return the arguments the listening-copy unit, started after a recording, gives duotape."""
+    unit_commands: list[list[str]] = []
+
+    def capture_unit_command(_unit: str, command: list[str], **_options: object) -> None:
+        unit_commands.append(command)
+
+    launch_listening_copy_unit(
+        saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path),
+        paths=paths,
+        launcher=LAUNCHER,
+        environment={},
+        start_unit=capture_unit_command,
+    )
+    (unit_command,) = unit_commands
+    return without_the_launcher(unit_command, LAUNCHER)
+
+
+def test_every_command_the_desktop_runs_reports_its_errors_as_notifications(
+    paths: RuntimePaths, tmp_path: Path, trial_desktop: TrialDesktop, installed_launcher: Path
+) -> None:
+    # Nobody reads stderr when the key, the launcher entry or a unit runs duotape. Each line comes from the code that
+    # builds it for the desktop, so a new launcher action or unit command is held to this without a change here.
+    command_lines = {
+        **launcher_entry_command_lines(),
+        "GNOME shortcut": gnome_shortcut_command_line(trial_desktop, installed_launcher),
+        **session_unit_command_lines(),
+        "transcription unit": transcription_unit_command_line(paths, tmp_path),
+        "listening-copy unit": listening_copy_unit_command_line(paths, tmp_path),
+    }
+    assert ["toggle"] in command_lines.values() and ["_after-session"] in command_lines.values()
+    silent_command_lines = {
+        source: command_line
+        for source, command_line in command_lines.items()
+        if not notifies_on_error(build_parser().parse_args(command_line))
+    }
+    assert silent_command_lines == {}
+
+
+@pytest.mark.parametrize("command_line", [["doctor"], ["status"], ["setup-obs"], ["transcribe", "x.mka"]])
+def test_a_command_typed_in_a_terminal_reports_its_errors_there_only(command_line: list[str]) -> None:
+    assert not notifies_on_error(build_parser().parse_args(command_line))
+
+
+SAVED_BODY = "A problem.\n/home/user/Recordings/board-call"
+SAVED_NOTIFICATION_ID = 4242
+
+
+def saved_listening_copy_job(
+    recording: Path | None, folder: Path, replaces_id: int = SAVED_NOTIFICATION_ID
+) -> ListeningCopyJob:
+    """Return a job whose "Saved" notice is the one the supervisor showed under ``replaces_id``."""
+    saved_notice = ButtonNotice("Saved 00:42", SAVED_BODY, ICON_APP, Urgency.NORMAL, replaces_id=replaces_id)
+    return ListeningCopyJob(recording, folder, saved_notice)
+
+
+def write_listening_copy_job_file(paths: RuntimePaths, job: ListeningCopyJob) -> Path:
+    """Write ``job`` as the supervisor's launch does, and return the job file."""
+    job_file_names: list[Path] = []
+
+    def keep_job_file_name(_unit: str, command: list[str], **_options: object) -> None:
+        job_file_names.append(Path(command[3]))
+
+    launch_listening_copy_unit(job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=keep_job_file_name)
+    return job_file_names[0]
+
+
+def run_listening_copy_command(
+    paths: RuntimePaths,
+    recording: Path | None,
+    *,
+    system: FakeSystem | None = None,
+    replaces_id: int = SAVED_NOTIFICATION_ID,
+    folder: Path | None = None,
+) -> tuple[int, list[tuple[str, str, tuple[object, ...]]]]:
+    """Run ``_listening-copy`` on a job; return the exit code and the notifications shown.
+
+    The folder is the recording's, made on the spot, unless ``folder`` says otherwise.
+    """
+    if folder is None:
+        assert recording is not None
+        folder = recording.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    job_file = write_listening_copy_job_file(paths, saved_listening_copy_job(recording, folder, replaces_id))
+    shown: list[tuple[str, str, tuple[object, ...]]] = []
+    dependencies = (system or FakeSystem(paths)).dependencies()
+    dependencies.notify = lambda summary, body, *urgency, **_options: shown.append((summary, body, urgency))
+    return main(["_listening-copy", "--job", str(job_file)], dependencies), shown
+
+
+def test_listening_copy_command_writes_the_copy(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    copy_path = tmp_path / "meeting-listening.opus"
+    recordings_given: list[Path] = []
+
+    def write_copy(recording_given: Path, **_options: object) -> Path:
+        recordings_given.append(recording_given)
+        return copy_path
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy)
+    with caplog.at_level(logging.INFO, logger="duotape"):
+        exit_code, shown = run_listening_copy_command(paths, recording)
+    assert exit_code == 0
+    assert recordings_given == [recording]
+    assert shown == []
+    assert str(copy_path) in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["the disk is nearly full", "the disk is nearly full."])
+def test_a_failed_listening_copy_is_notified_normally(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    def fail_to_write(*_arguments: object, **_options: object) -> Path:
+        raise ListeningCopyError(reason)
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_to_write)
+    exit_code, shown = run_listening_copy_command(paths, tmp_path / "meeting.mka")
+    assert exit_code == 1
+    assert shown == [
+        ("No listening copy", "the disk is nearly full. The lossless recording is complete.", (Urgency.NORMAL,))
+    ]
+
+
+@pytest.mark.parametrize("job_text", [None, "not json"])
+def test_a_broken_listening_copy_job_is_notified_without_a_path(paths: RuntimePaths, job_text: str | None) -> None:
+    job_file = paths.root / "listening-copy-job-broken.json"
+    if job_text is not None:
+        job_file.write_text(job_text, encoding="utf-8")
+    dependencies = FakeSystem(paths).dependencies()
+    shown: list[tuple[str, str]] = []
+    dependencies.notify = lambda summary, body, *_urgency, **_options: shown.append((summary, body))
+    assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
+    ((summary, body),) = shown
+    assert summary == "No listening copy"
+    assert str(paths.root) not in body
+    assert body.endswith(". The lossless recording is complete.")
+
+
+def test_an_unexpected_listening_copy_failure_is_notified_without_a_path(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "board-call" / "meeting.mka"
+
+    def fail_unexpectedly(*_arguments: object, **_options: object) -> Path:
+        raise ValueError(f"bad value in {recording}")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_unexpectedly)
+    exit_code, shown = run_listening_copy_command(paths, recording)
+    assert exit_code == 1
+    ((summary, body, _urgency),) = shown
+    assert summary == "No listening copy"
+    assert "board-call" not in body and str(tmp_path) not in body
+
+
+def test_a_made_copy_brings_play_and_open_folder_to_saved(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "board-call"
+    folder.mkdir()
+    copy = folder / "board-call_mixed.opus"
+    copy.write_bytes(b"opus")
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", lambda _recording, **_options: copy)
+    system = FakeSystem(paths)
+    exit_code, shown = run_listening_copy_command(paths, folder / "board-call.mka", system=system)
+    assert exit_code == 0 and shown == []
+    notice, buttons = system.served[0]
+    assert notice.replaces_id == 4242 and (notice.summary, notice.body) == ("Saved 00:42", SAVED_BODY)
+    assert [(button.label, button.target) for button in buttons] == [("Play", copy), ("Open folder", folder)]
+
+
+def test_without_two_tracks_saved_gets_open_folder_only(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_if_called(*_arguments: object, **_options: object) -> Path:
+        raise AssertionError("no copy is made without a recording")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_if_called)
+    system = FakeSystem(paths)
+    exit_code, shown = run_listening_copy_command(paths, None, system=system, folder=tmp_path / "board-call")
+    assert exit_code == 0 and shown == []
+    ((notice, buttons),) = system.served
+    assert notice.replaces_id == 4242
+    assert [(button.label, button.target) for button in buttons] == [("Open folder", tmp_path / "board-call")]
+
+
+def test_a_failed_copy_still_brings_open_folder(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_to_write(*_arguments: object, **_options: object) -> Path:
+        raise ListeningCopyError("the disk is nearly full")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_to_write)
+    system = FakeSystem(paths)
+    exit_code, shown = run_listening_copy_command(paths, tmp_path / "board-call" / "board-call.mka", system=system)
+    assert exit_code == 1
+    assert [summary for summary, _body, _urgency in shown] == ["No listening copy"]
+    ((_notice, buttons),) = system.served
+    assert [button.label for button in buttons] == ["Open folder"]
+
+
+def test_an_unexpected_failure_still_brings_open_folder(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_unexpectedly(*_arguments: object, **_options: object) -> Path:
+        raise ValueError("a bug")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_unexpectedly)
+    system = FakeSystem(paths)
+    exit_code, _shown = run_listening_copy_command(paths, tmp_path / "board-call" / "board-call.mka", system=system)
+    assert exit_code == 1
+    ((_notice, buttons),) = system.served
+    assert [button.label for button in buttons] == ["Open folder"]
+
+
+def test_a_saved_notice_without_an_id_is_not_shown_again(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", lambda _recording, **_options: tmp_path / "x")
+    system = FakeSystem(paths)
+    exit_code, _shown = run_listening_copy_command(paths, tmp_path / "meeting.mka", system=system, replaces_id=0)
+    assert exit_code == 0
+    assert system.served == []
+
+
+def test_a_copy_gone_before_the_buttons_gets_open_folder_only(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The meeting folder was renamed while the copy was written, so the path write_listening_copy returned is stale.
+    folder = tmp_path / "board-call"
+    monkeypatch.setattr(
+        "duotape.listening_copy.write_listening_copy", lambda _recording, **_options: folder / "gone_mixed.opus"
+    )
+    system = FakeSystem(paths)
+    run_listening_copy_command(paths, folder / "board-call.mka", system=system)
+    ((_notice, buttons),) = system.served
+    assert [button.label for button in buttons] == ["Open folder"]
+
+
+def test_a_folder_renamed_before_the_buttons_serves_nothing(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "board-call"
+
+    def write_copy_while_the_folder_is_renamed(_recording: Path, **_options: object) -> Path:
+        folder.rename(tmp_path / "renamed")
+        return folder / "board-call_mixed.opus"
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy_while_the_folder_is_renamed)
+    system = FakeSystem(paths)
+    exit_code, _shown = run_listening_copy_command(paths, folder / "board-call.mka", system=system)
+    assert exit_code == 0
+    assert system.served == []
+
+
+def test_an_unreadable_job_serves_no_buttons(paths: RuntimePaths) -> None:
+    job_file = paths.root / "listening-copy-job-broken.json"
+    job_file.write_text("not json", encoding="utf-8")
+    system = FakeSystem(paths)
+    assert main(["_listening-copy", "--job", str(job_file)], system.dependencies()) == 1
+    assert system.served == []
+
+
+def test_the_no_listening_copy_notice_shows_the_warning_icon(paths: RuntimePaths, tmp_path: Path) -> None:
+    job_file = write_listening_copy_job_file(paths, saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path))
+    icons_shown: list[str] = []
+    dependencies = FakeSystem(paths).dependencies()
+    dependencies.notify = lambda _summary, _body, *_urgency, icon=ICON_APP: icons_shown.append(icon)
+    assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
+    assert icons_shown == [ICON_WARNING]
+
+
+def test_a_failed_transcription_shows_the_warning_icon(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+
+    def transcribe_with_a_bug(*_arguments: object, **_options: object) -> Path:
+        raise KeyError("an unexpected shape in whisper's output")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe_with_a_bug)
+    system = FakeSystem(paths)
+    assert main(["transcribe", str(recording), "--notify"], system.dependencies()) == 1
+    assert system.notification_icons == [ICON_WARNING]
+
+
+@pytest.mark.parametrize("unit_state", ["active", "activating"])
+def test_the_notices_that_are_not_failures_show_the_app_icon(paths: RuntimePaths, unit_state: str) -> None:
+    system = FakeSystem(paths, unit_state=unit_state)
+    assert main(["start"], system.dependencies()) == 1
+    assert system.notification_icons == [ICON_APP]
+
+
+class UnhandledStopSignalError(Exception):
+    """Raised by the test's own SIGTERM handler: the code under test did not handle the stop signal itself."""
+
+
+@pytest.fixture
+def previous_stop_signal_handler() -> Iterator[Callable[[int, object], None]]:
+    """Install a SIGTERM handler that fails the test rather than end pytest, and put the original one back after."""
+
+    def previous_handler(_signal_number: int, _frame: object) -> None:
+        raise UnhandledStopSignalError
+
+    original_handler = signal.signal(signal.SIGTERM, previous_handler)
+    yield previous_handler
+    signal.signal(signal.SIGTERM, original_handler)
+
+
+def test_a_stop_signal_during_the_listening_copy_leaves_no_part_file(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_stop_signal_handler: Callable[[int, object], None],
+) -> None:
+    # systemd stops the unit with SIGTERM at logout or shutdown. Python's default action ends the process at once,
+    # which used to leave a hidden, playable part of the meeting in its folder.
+    folder = tmp_path / "meeting"
+    folder.mkdir(mode=0o700)
+    recording = folder / "meeting.mka"
+    recording.write_bytes(b"not really matroska")
+    real_write_listening_copy = listening_copy.write_listening_copy
+
+    def stopped_mid_encode(_command: list[str], **options: object) -> None:
+        output_descriptor = options["pass_fds"][-1]  # type: ignore[index]
+        os.write(output_descriptor, b"half a copy")
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def write_copy_stopped_mid_encode(recording_given: Path) -> Path:
+        return real_write_listening_copy(recording_given, run=stopped_mid_encode, free_space_gb=lambda _folder: 100)
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy_stopped_mid_encode)
+    with pytest.raises(SystemExit) as exit_info:
+        run_listening_copy_command(paths, recording)
+    assert exit_info.value.code == 128 + signal.SIGTERM
+    assert [path.name for path in folder.iterdir()] == [recording.name]
+    assert signal.getsignal(signal.SIGTERM) is previous_stop_signal_handler
+
+
+def run_transcribe_command(
+    paths: RuntimePaths,
+    transcript: Path,
+    command_line: Sequence[str],
+    system: FakeSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> int:
+    """Run ``transcribe`` with a transcription that returns ``transcript``; the recording is made on the spot."""
+    recording = transcript.parent / "meeting.mka"
+    recording.parent.mkdir(parents=True, exist_ok=True)
+    recording.write_bytes(b"flac")
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", lambda *_arguments, **_options: transcript)
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    arguments = [argument.replace("JOB", str(job_file)) for argument in command_line]
+    return main(arguments, system.dependencies())
+
+
+def test_transcript_ready_offers_open_transcript_and_open_folder(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "board-call" / "board-call_transcript.md"
+    transcript.parent.mkdir()
+    transcript.write_text("# Transcript", encoding="utf-8")
+    system = FakeSystem(paths)
+    assert (
+        run_transcribe_command(paths, transcript, ["transcribe", "--job", "JOB", "--notify"], system, monkeypatch) == 0
+    )
+    ((notice, buttons),) = system.served
+    assert notice.summary == "Transcript ready" and notice.body == str(transcript)
+    assert (notice.icon, notice.urgency, notice.replaces_id) == (ICON_APP, Urgency.NORMAL, 0)
+    assert [(b.label, b.target) for b in buttons] == [
+        ("Open transcript", transcript),
+        ("Open folder", transcript.parent),
+    ]
+    assert system.notifications == []
+
+
+def test_transcript_ready_falls_back_without_buttons(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "board-call" / "board-call_transcript.md"
+    transcript.parent.mkdir()
+    transcript.write_text("# Transcript", encoding="utf-8")
+    system = FakeSystem(paths)
+    system.serve_buttons = lambda _notice, _buttons: False  # type: ignore[method-assign]
+    assert (
+        run_transcribe_command(paths, transcript, ["transcribe", "--job", "JOB", "--notify"], system, monkeypatch) == 0
+    )
+    assert system.notifications == ["Transcript ready"]
+
+
+def test_a_terminal_transcribe_with_notify_does_not_wait_for_a_click(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "board-call" / "board-call_transcript.md"
+    transcript.parent.mkdir()
+    transcript.write_text("# Transcript", encoding="utf-8")
+    recording = transcript.parent / "meeting.mka"
+    recording.write_bytes(b"flac")
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", lambda *_arguments, **_options: transcript)
+    system = FakeSystem(paths)
+    assert main(["transcribe", str(recording), "--notify"], system.dependencies()) == 0
+    assert system.served == [] and system.notifications == ["Transcript ready"]
+
+
+def test_a_transcript_gone_before_the_buttons_gets_the_plain_notification(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "board-call" / "board-call_transcript.md"  # never written: moved or deleted
+    system = FakeSystem(paths)
+    assert (
+        run_transcribe_command(paths, transcript, ["transcribe", "--job", "JOB", "--notify"], system, monkeypatch) == 0
+    )
+    assert system.served == []
+    assert system.notifications == ["Transcript ready"]
+
+
+def record_phases_while_transcribing(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, transcribe_outcome: Callable[[], Path]
+) -> list[list[TranscriptionProgress]]:
+    """Patch the wait and the transcription to read the phase files as they stand, and return what they saw."""
+    seen: list[list[TranscriptionProgress]] = []
+
+    def read_now() -> list[TranscriptionProgress]:
+        return read_live_phases(paths, lambda _pid: True)
+
+    def wait_for_call_end(_settings: Settings) -> None:
+        seen.append(read_now())
+
+    def transcribe(*_arguments: object, **_options: object) -> Path:
+        seen.append(read_now())
+        return transcribe_outcome()
+
+    monkeypatch.setattr("duotape.cli._wait_for_call_end", wait_for_call_end)
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
+    return seen
+
+
+def test_the_unit_transcription_writes_waiting_then_making_and_removes_it(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "2026-12-02_0936_meeting" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    seen = record_phases_while_transcribing(paths, monkeypatch, lambda: recording.with_suffix(".md"))
+    command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
+    assert main(command_line, FakeSystem(paths).dependencies()) == 0
+    assert seen == [
+        [TranscriptionProgress(TranscriptionPhase.WAITING, "09:36")],
+        [TranscriptionProgress(TranscriptionPhase.MAKING, "09:36")],
+    ]
+    assert list(paths.root.glob("transcription-phase-*")) == []
+
+
+def test_a_unit_transcription_without_waiting_writes_only_making(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "renamed-folder" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    seen = record_phases_while_transcribing(paths, monkeypatch, lambda: recording.with_suffix(".md"))
+    assert main(["transcribe", "--job", str(job_file)], FakeSystem(paths).dependencies()) == 0
+    assert seen == [[TranscriptionProgress(TranscriptionPhase.MAKING, "")]]
+
+
+@pytest.mark.parametrize("failure", [TranscriptionError("no model"), RuntimeError("boom"), KeyboardInterrupt()])
+def test_a_failed_unit_transcription_leaves_no_phase_file(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    recording = tmp_path / "2026-12-02_0936_meeting" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+
+    def fail() -> Path:
+        raise failure
+
+    record_phases_while_transcribing(paths, monkeypatch, fail)
+    # main turns a Ctrl-C into an exit code, after the phase file's removal.
+    assert main(["transcribe", "--job", str(job_file)], FakeSystem(paths).dependencies()) != 0
+    assert list(paths.root.glob("transcription-phase-*")) == []
+
+
+def test_a_terminal_transcription_writes_no_phase(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "2026-12-02_0936_meeting" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    seen = record_phases_while_transcribing(paths, monkeypatch, lambda: recording.with_suffix(".md"))
+    command_line = ["transcribe", str(recording), "--wait-for-call-end"]
+    assert main(command_line, FakeSystem(paths).dependencies()) == 0
+    assert seen == [[], []]
+
+
+@pytest.mark.parametrize("stopped_during", ["the wait", "the transcription"])
+def test_a_stopped_unit_transcription_removes_its_phase_file(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_during: str
+) -> None:
+    recording = tmp_path / "2026-12-02_0936_meeting" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+
+    def receive_sigterm(*_arguments: object, **_options: object) -> Path:
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the stop signal did not end the transcription")
+
+    if stopped_during == "the wait":
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", receive_sigterm)
+        monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
+    else:
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda _settings: None)
+        monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
+    command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as stop:
+        main(command_line, FakeSystem(paths).dependencies())
+    assert stop.value.code == 128 + signal.SIGTERM
+    assert list(paths.root.glob("transcription-phase-*")) == []
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+
+
+def test_a_phase_file_that_cannot_be_removed_does_not_change_the_result(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "2026-12-02_0936_meeting" / "meeting.mka"
+    recording.parent.mkdir()
+    recording.write_bytes(b"flac")
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    record_phases_while_transcribing(paths, monkeypatch, lambda: recording.with_suffix(".md"))
+
+    def fail_to_remove(_paths: RuntimePaths, _pid: int) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr("duotape.cli.remove_phase", fail_to_remove)
+    assert main(["transcribe", "--job", str(job_file)], FakeSystem(paths).dependencies()) == 0
+
+
+def started_units(system: FakeSystem) -> list[str]:
+    return [unit for unit, _command in system.started]
+
+
+def test_a_launcher_start_also_starts_the_resident(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+    assert (
+        main(["start", "--from-launcher", "--audio-only"], system.dependencies(Settings(launcher_stay_in_tray=True)))
+        == 0
+    )
+    assert started_units(system) == [SESSION_UNIT, TRAY_UNIT]
+    assert system.started[1][1] == [str(LAUNCHER), "_tray"]
+    assert system.launch_notices == []
+
+
+def test_stay_in_tray_false_leaves_no_resident(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+    assert main(["start", "--from-launcher"], system.dependencies(Settings(launcher_stay_in_tray=False))) == 0
+    assert started_units(system) == [SESSION_UNIT]
+
+
+def test_the_key_and_a_terminal_start_never_start_the_resident(paths: RuntimePaths) -> None:
+    key = FakeSystem(paths)
+    assert main(["toggle"], key.dependencies(Settings(launcher_stay_in_tray=True))) == 0
+    assert started_units(key) == [SESSION_UNIT]
+    terminal = FakeSystem(paths)
+    assert main(["start"], terminal.dependencies(Settings(launcher_stay_in_tray=True))) == 0
+    assert started_units(terminal) == [SESSION_UNIT]
+
+
+@pytest.mark.parametrize("state", ["active", "activating", "deactivating"])
+def test_a_refused_launcher_start_leaves_no_resident(paths: RuntimePaths, state: str) -> None:
+    system = FakeSystem(paths, unit_state=state)
+    assert main(["start", "--from-launcher"], system.dependencies()) == 1
+    assert started_units(system) == []
+
+
+def test_a_failed_launcher_start_leaves_no_resident(paths: RuntimePaths) -> None:
+    system = FakeSystem(paths)
+    attempted_units: list[str] = []
+
+    def refuse_only_the_session(unit: str, command: list[str], **options: object) -> None:
+        attempted_units.append(unit)
+        if unit == SESSION_UNIT:
+            raise UnitError("could not start duotape-session: refused")
+        system.start_unit(unit, command, **options)
+
+    dependencies = dataclasses.replace(system.dependencies(), start_unit=refuse_only_the_session)
+    assert main(["start", "--from-launcher"], dependencies) == 1
+    assert attempted_units == [SESSION_UNIT]
+    assert system.tray_state == "inactive"
+
+
+def test_the_resident_command_runs_the_resident(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    from duotape import resident_runtime
+
+    calls: list[tuple[object, ...]] = []
+
+    def fake_run_resident(settings_path: object, runtime_paths: RuntimePaths, launcher: Path) -> int:
+        calls.append((settings_path, runtime_paths, launcher))
+        return 7
+
+    monkeypatch.setattr(resident_runtime, "run_resident", fake_run_resident)
+    assert main(["_tray"], FakeSystem(paths).dependencies()) == 7
+    assert calls == [(None, paths, LAUNCHER)]
+
+
+def test_tray_commands_are_desktop_commands_and_the_resident_logs_at_info() -> None:
+    assert notifies_on_error(build_parser().parse_args(["tray"]))
+    assert notifies_on_error(build_parser().parse_args(["_tray"]))
+    assert log_level_for(build_parser().parse_args(["_tray"])) == logging.INFO

@@ -1,0 +1,355 @@
+"""Fakes for the supervisor's dependencies; each records what it was asked to do in a shared event list."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+
+from duotape.audio_recorder import AudioRecordingPlan
+from duotape.listening_copy_job import ListeningCopyJob
+from duotape.obs_backend import ObsScriptState, ObsUnavailableError
+from duotape.package_data import ICON_RECORDING
+from duotape.pipewire_graph import PipeWireGraph
+from duotape.session import SessionDependencies
+from duotape.tray_menu import FIRST_WARNING_ITEM_ID, MenuItem
+
+FIXED_NOW = datetime(2026, 11, 24, 15, 0)
+# The server's id of any notification the fake notifier has shown.
+FAKE_NOTIFICATION_ID = 4242
+
+
+class FakeClock:
+    """A monotonic clock that only moves when something sleeps."""
+
+    def __init__(self) -> None:
+        self.now_s = 0.0
+        self.sleep_count = 0
+
+    def monotonic(self) -> float:
+        return self.now_s
+
+    def sleep(self, seconds: float) -> None:
+        self.sleep_count += 1
+        self.now_s += seconds
+
+
+FAKE_RECORDER_LOG_TAIL = "pulse: No such device"
+
+
+class FakeRecorder:
+    def __init__(
+        self,
+        events: list[str],
+        plan: AudioRecordingPlan,
+        log_file: Path,
+        clock: FakeClock,
+        exit_delay_s: float,
+        *,
+        survives_start: bool = True,
+    ) -> None:
+        self.events = events
+        self.plan = plan
+        self.log_file = log_file
+        self.clock = clock
+        self.exit_delay_s = exit_delay_s
+        self.survives_start = survives_start
+        self.alive = False
+        self.exits_at_s: float | None = None
+        self.exit_code = 255  # what ffmpeg returns after finishing its file on SIGINT
+        self.pid = 5151
+
+    def start(self) -> None:
+        self.events.append("recorder.start")
+        self.log_file.touch()  # the real recorder opens its log before it launches ffmpeg
+        if not self.survives_start:  # like an ffmpeg that cannot open its device: it exits before writing anything
+            self.exit_code = 1
+            return
+        self.alive = True
+        self.plan.output_file.write_bytes(b"flac")
+
+    def log_tail(self) -> str:
+        return "" if self.survives_start else FAKE_RECORDER_LOG_TAIL
+
+    def is_alive(self) -> bool:
+        if self.exits_at_s is not None and self.clock.now_s >= self.exits_at_s:
+            self.alive = False
+        return self.alive
+
+    @property
+    def returncode(self) -> int | None:
+        return None if self.is_alive() else self.exit_code
+
+    def interrupt(self) -> None:
+        self.events.append("recorder.interrupt")
+        self.exits_at_s = self.clock.now_s + self.exit_delay_s
+        self.is_alive()
+
+    def wait(self, timeout_s: float) -> int | None:
+        raise AssertionError("the supervisor must not block in recorder.wait(); it polls through its sleep")
+
+    def kill(self) -> None:
+        self.events.append("recorder.kill")
+        self.alive = False
+
+
+class FakeObs:
+    def __init__(
+        self,
+        events: list[str],
+        recording_file: Path,
+        sleep: Callable[[float], None],
+        *,
+        fail_with: str = "",
+        leftover_closes: bool = True,
+    ) -> None:
+        self.events = events
+        # The sleep the supervisor gave the backend for its waits; a test calls it to model one poll of OBS.
+        self.sleep = sleep
+        self.recording_file = recording_file
+        self.fail_with = fail_with
+        self.leftover_closes = leftover_closes
+        self.state: ObsScriptState | None = None
+
+    def close_leftover(self) -> bool:
+        self.events.append("obs.close_leftover")
+        return self.leftover_closes
+
+    def launch(self) -> None:
+        self.events.append("obs.launch")
+        if self.fail_with:
+            raise ObsUnavailableError(self.fail_with)
+
+    def wait_until_ready(self) -> None:
+        self.events.append("obs.ready")
+
+    def start_recording(self, desktop_device: str, mic_device: str) -> None:
+        self.events.append(f"obs.start:{desktop_device}|{mic_device}")
+        written_at = int(FIXED_NOW.timestamp())
+        self.state = ObsScriptState(True, 1, True, True, "", "", written_at)
+
+    def write_heartbeat(self) -> None:
+        self.events.append("obs.heartbeat")
+
+    def read_state(self) -> ObsScriptState | None:
+        return self.state
+
+    def stop_recording(self) -> Path | None:
+        self.events.append("obs.stop")
+        self.recording_file.write_bytes(b"mp4")
+        return self.recording_file
+
+    def shutdown(self) -> bool:
+        self.events.append("obs.shutdown")
+        return True
+
+
+class FakeNotifier:
+    def __init__(self, events: list[str], *, can_show_buttons: bool = True) -> None:
+        self.events = events
+        self._can_show_buttons = can_show_buttons
+        self.shown: list[dict] = []
+        # What is still on screen: a shown notification stays until it is closed, and a later one with its key
+        # replaces it.
+        self.showing: dict[str, dict] = {}
+
+    def show(self, key: str, summary: str, body: str, **options: object) -> None:
+        self.events.append(f"notify:{key}:{summary}")
+        notification = {"key": key, "summary": summary, "body": body, **options}
+        self.shown.append(notification)
+        self.showing[key] = notification
+
+    def can_show_buttons(self) -> bool:
+        """Return whether this fake server shows buttons (set at construction)."""
+        return self._can_show_buttons
+
+    def notification_id(self, key: str) -> int:
+        """Return ``FAKE_NOTIFICATION_ID`` for a key that has been shown, and 0 for any other."""
+        return FAKE_NOTIFICATION_ID if any(shown["key"] == key for shown in self.shown) else 0
+
+    def close(self, key: str) -> None:
+        self.events.append(f"notify.close:{key}")
+        self.showing.pop(key, None)
+
+
+class FakeTray:
+    def __init__(
+        self,
+        events: list[str],
+        on_menu_item: Callable[[int], None],
+        on_host_lost: Callable[[], None],
+        on_host_returned: Callable[[], None],
+        refresh_menu: Callable[[], Sequence[MenuItem]] | None = None,
+        *,
+        available: bool = True,
+    ) -> None:
+        self.events = events
+        self.refresh_menu = refresh_menu
+        self.on_menu_item = on_menu_item
+        self.on_host_lost = on_host_lost
+        self.on_host_returned = on_host_returned
+        self.available = available
+        # The look a show() exports: the last one drawn, or ``tray.TrayIcon``'s before its first ``set_state``.
+        self.icon_name = ICON_RECORDING
+        self.exported_icons: list[str] = []
+        self.states: list[str] = []
+        self.tooltips: list[str] = []
+        self.status_lines: list[str] = []
+        self.menus: list[tuple[str, tuple[str, ...]]] = []
+        self.menu_ids: list[list[int]] = []
+        self.menu_labels: list[list[str]] = []
+
+    def show(self) -> bool:
+        """Record the show, and the icon it exports; return whether a tray shows it (set by ``available``)."""
+        self.events.append("tray.show")
+        self.exported_icons.append(self.icon_name)
+        return self.available
+
+    def set_state(self, icon_name: str, tooltip: str, menu: Sequence[MenuItem]) -> None:
+        """Record the icon, the tooltip, the menu's labels, and the menu's first line as the status line.
+
+        Parameters
+        ----------
+        icon_name
+            The icon shown.
+        tooltip
+            The icon's tooltip.
+        menu
+            The menu's items; the first is the status line, and the items from ``FIRST_WARNING_ITEM_ID`` are warnings.
+        """
+        self.icon_name = icon_name
+        self.states.append(icon_name)
+        self.tooltips.append(tooltip)
+        self.status_lines.append(menu[0].label)
+        warning_labels = tuple(item.label for item in menu if item.item_id >= FIRST_WARNING_ITEM_ID)
+        self.menus.append((menu[0].label, warning_labels))
+        self.menu_ids.append([item.item_id for item in menu])
+        self.menu_labels.append([item.label for item in menu])
+
+    def hide(self) -> None:
+        self.events.append("tray.hide")
+
+    def is_shown(self) -> bool:
+        """Return whether the tray was shown and not hidden since: the last of the two events decides."""
+        shows_and_hides = [event for event in self.events if event in ("tray.show", "tray.hide")]
+        return bool(shows_and_hides) and shows_and_hides[-1] == "tray.show"
+
+
+class FakeSessionControl:
+    """Stands in for the session's D-Bus control: it keeps the discard handler it serves, and whether it was closed."""
+
+    def __init__(self, on_discard_request: Callable[[str], str]) -> None:
+        self.on_discard_request = on_discard_request
+        self.is_closed = False
+
+    def close(self) -> None:
+        self.is_closed = True
+
+
+def make_dependencies(
+    events: list[str],
+    graph: PipeWireGraph,
+    obs_recording_file: Path,
+    *,
+    obs_failure: str = "",
+    tray_available: bool = True,
+    missing_tools: list[str] | None = None,
+    free_space_gb: int = 500,
+    recorder_exit_delay_s: float = 0.0,
+    recorder_survives_start: bool = True,
+    read_graph: Callable[[], PipeWireGraph] | None = None,
+    wireplumber_version: tuple[int, int, int] | None = (0, 5, 13),
+    leftover_obs_closes: bool = True,
+    transcriber_ready: bool = True,
+    notifier_shows_buttons: bool = True,
+    invocation_id: str = "",
+) -> SessionDependencies:
+    clock = FakeClock()
+    recorders: list[FakeRecorder] = []
+    trays: list[FakeTray] = []
+    backends: list[FakeObs] = []
+    session_controls: list[FakeSessionControl] = []
+
+    def make_recorder(plan: AudioRecordingPlan, log_file: Path) -> FakeRecorder:
+        recorder = FakeRecorder(
+            events, plan, log_file, clock, recorder_exit_delay_s, survives_start=recorder_survives_start
+        )
+        recorders.append(recorder)
+        return recorder
+
+    def make_tray(
+        on_menu_item: Callable[[int], None], on_host_lost: Callable[[], None], on_host_returned: Callable[[], None]
+    ) -> FakeTray:
+        tray = FakeTray(events, on_menu_item, on_host_lost, on_host_returned, available=tray_available)
+        trays.append(tray)
+        return tray
+
+    def make_obs_backend(sleep: Callable[[float], None]) -> FakeObs:
+        backend = FakeObs(events, obs_recording_file, sleep, fail_with=obs_failure, leftover_closes=leftover_obs_closes)
+        backends.append(backend)
+        return backend
+
+    def serve_control(on_discard_request: Callable[[str], str]) -> FakeSessionControl:
+        session_control = FakeSessionControl(on_discard_request)
+        session_controls.append(session_control)
+        return session_control
+
+    listening_copy_jobs: list[ListeningCopyJob] = []
+
+    def launch_listening_copy(job: ListeningCopyJob) -> None:
+        recording_kind = job.recording.suffix if job.recording is not None else "none"
+        events.append(f"listening-copy:{recording_kind}:{job.saved_notice.replaces_id}")
+        listening_copy_jobs.append(job)
+
+    dependencies = SessionDependencies(
+        read_graph=read_graph or (lambda: graph),
+        make_recorder=make_recorder,
+        make_obs_backend=make_obs_backend,
+        notifier=FakeNotifier(events, can_show_buttons=notifier_shows_buttons),
+        make_tray=make_tray,
+        launch_transcription=lambda recording, language: events.append(f"transcribe:{recording.suffix}:{language}"),
+        launch_listening_copy=launch_listening_copy,
+        request_stop=lambda: events.append("request_stop"),
+        open_folder=lambda folder: events.append(f"open:{folder.name}"),
+        probe_audio_stream_count=lambda _recording: 2,
+        check_missing_tools=lambda: list(missing_tools or []),
+        free_space_gb=lambda _path: free_space_gb,
+        now=lambda: FIXED_NOW,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+        read_wireplumber_version=lambda: wireplumber_version,
+        is_transcriber_ready=lambda _language: transcriber_ready,
+        serve_control=serve_control,
+        invocation_id=invocation_id,
+    )
+    dependencies.listening_copy_jobs = listening_copy_jobs  # type: ignore[attr-defined]
+    dependencies.recorders = recorders  # type: ignore[attr-defined]
+    dependencies.trays = trays  # type: ignore[attr-defined]
+    dependencies.backends = backends  # type: ignore[attr-defined]
+    dependencies.session_controls = session_controls  # type: ignore[attr-defined]
+    dependencies.clock = clock  # type: ignore[attr-defined]
+    return dependencies
+
+
+class FakeScheduler:
+    """Stands in for the main loop's timers: ``call_later`` records ``(delay_s, callback)``; a test fires them."""
+
+    def __init__(self) -> None:
+        self.pending: list[tuple[float, Callable[[], None]]] = []
+
+    def call_later(self, delay_s: float, callback: Callable[[], None]) -> None:
+        """Record a timer to fire ``callback`` after ``delay_s`` seconds; it fires only when a test says so."""
+        self.pending.append((delay_s, callback))
+
+    def delays(self) -> list[float]:
+        """Return the delays of the timers not fired yet, in the order they were set."""
+        return [delay_s for delay_s, _callback in self.pending]
+
+    def fire(self, delay_s: float) -> None:
+        """Fire (and remove) the oldest pending timer set for ``delay_s``."""
+        for position, (pending_delay_s, callback) in enumerate(self.pending):
+            if pending_delay_s == delay_s:
+                del self.pending[position]
+                callback()
+                return
+        raise AssertionError(f"no timer pending for {delay_s} s: {self.delays()}")

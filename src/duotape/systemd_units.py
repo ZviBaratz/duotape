@@ -1,0 +1,268 @@
+"""Transient systemd user units: the session, OBS, the transcription jobs and the listening copies."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from duotape.tool_versions import read_systemd_version, too_old_systemd_message
+
+LOGGER = logging.getLogger(__name__)
+SESSION_UNIT = "duotape-session"
+# The ActiveState values of the session unit that mean a session owns the tray: the resident stays hidden meanwhile.
+SESSION_PRESENT_STATES = ("activating", "active", "deactivating")
+# The resident's unit, and the ActiveState values that mean the resident is running (or on its way up).
+TRAY_UNIT = "duotape-tray"
+RESIDENT_RUNNING_STATES = ("activating", "active", "reloading")
+# The systemd target that is active for as long as the desktop session is; units that end with the login are part of it.
+GRAPHICAL_SESSION_TARGET = "graphical-session.target"
+# Crash restarts; a Quit and "no tray" exit cleanly and are not restarted.
+TRAY_RESTART_DELAY_S = 2
+TRAY_START_LIMIT_BURST = 3
+TRAY_START_LIMIT_INTERVAL_S = 60
+OBS_UNIT = "duotape-obs"
+TRANSCRIBE_UNIT_PREFIX = "duotape-transcribe-"
+LISTENING_COPY_UNIT_PREFIX = "duotape-listening-copy-"
+# The transcription and the listening copy are background jobs; a call or the user's own work comes first.
+BACKGROUND_JOB_NICENESS = 10
+# The desktop session variables a unit needs to show windows, notifications and a tray icon, and the variables that
+# say where duotape's and OBS's config and data are, so a unit reads the same files as the command that started it.
+# The systemd user manager does not always have them, so they are passed explicitly.
+PASSTHROUGH_ENV = (
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "PATH",
+    "DUOTAPE_CONFIG",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+)
+# How long systemd lets the supervisor's stop sequence run before killing it. It must cover the sum of the steps' own
+# timeouts (OBS's stop and exit, two waits for the recorder, the audio check), which a test keeps true. A long timeout
+# costs nothing: ffmpeg stops on the unit's first signal, and OBS stops itself once the heartbeat goes stale.
+SESSION_STOP_TIMEOUT_S = 120
+SYSTEMCTL_TIMEOUT_S = 15
+# Every unit creates its files owner-only. A unit's first process is started by the systemd user manager, so it does
+# not inherit the umask duotape sets for itself; OBS, which is not duotape's code, relies on this property alone.
+PRIVATE_UMASK_PROPERTY = "UMask=0077"
+ACTIVE_STATE = "active"
+LOADED_STATE = "loaded"
+# systemd-run before 254 rejects this option, which every unit is started with.
+EXPAND_ENVIRONMENT_OPTION = "--expand-environment"
+
+
+class UnitError(RuntimeError):
+    """Raised when systemd refuses to start or stop a unit."""
+
+
+class SystemctlMissingError(UnitError):
+    """Raised when ``systemctl`` or ``systemd-run`` is not installed, so no unit can be running either."""
+
+
+def _quote_unit_argument(argument: str) -> str:
+    """Quote an argument for a unit's command line when it contains whitespace."""
+    return f'"{argument}"' if any(character.isspace() for character in argument) else argument
+
+
+def session_properties(launcher: Path) -> list[str]:
+    """Return the session unit's properties.
+
+    Every stop is a SIGINT to every process in the unit at once: ffmpeg finishes its file and the supervisor runs its
+    stop sequence. ``ExecStopPost`` then reports a crash, even if the supervisor died.
+
+    The unit is part of the desktop session: a logout, or a crash of the desktop, stops the graphical session target,
+    which stops the recording the same way, with SIGINT, so it saves. Neither line requires the target, so a recording
+    started where it is not active (an SSH login, a TTY) starts as before.
+    """
+    return [
+        f"PartOf={GRAPHICAL_SESSION_TARGET}",
+        f"After={GRAPHICAL_SESSION_TARGET}",
+        "KillMode=control-group",
+        "KillSignal=SIGINT",
+        f"TimeoutStopSec={SESSION_STOP_TIMEOUT_S}",
+        f"ExecStopPost={_quote_unit_argument(str(launcher))} _after-session",
+    ]
+
+
+def tray_unit_properties() -> list[str]:
+    """Return the resident's unit properties.
+
+    It ends with the login it was started in (so it never hands a stale ``XAUTHORITY`` to a recording) and restarts
+    after a crash, at most ``TRAY_START_LIMIT_BURST`` starts in ``TRAY_START_LIMIT_INTERVAL_S`` seconds.
+    """
+    return [
+        f"PartOf={GRAPHICAL_SESSION_TARGET}",
+        f"After={GRAPHICAL_SESSION_TARGET}",
+        "Restart=on-failure",
+        f"RestartSec={TRAY_RESTART_DELAY_S}",
+        f"StartLimitBurst={TRAY_START_LIMIT_BURST}",
+        f"StartLimitIntervalSec={TRAY_START_LIMIT_INTERVAL_S}",
+    ]
+
+
+def build_systemd_run_command(
+    unit: str,
+    command: Sequence[str],
+    *,
+    properties: Sequence[str],
+    environment: Mapping[str, str],
+    description: str,
+) -> list[str]:
+    """Build the ``systemd-run --user`` argv that starts a transient unit.
+
+    Parameters
+    ----------
+    unit
+        The unit name (without ``.service``).
+    command
+        The command the unit runs.
+    properties
+        ``KEY=VALUE`` unit properties, added to the owner-only umask every unit gets.
+    environment
+        The caller's environment; the ``PASSTHROUGH_ENV`` variables set in it, and not empty, are passed on.
+    description
+        The unit's description, shown by ``systemctl`` and the journal.
+
+    Returns
+    -------
+    list[str]
+        The argv.
+    """
+    unit_properties = [PRIVATE_UMASK_PROPERTY, *properties]
+    property_arguments = [argument for unit_property in unit_properties for argument in ("-p", unit_property)]
+    # An empty value is not passed on: OBS takes an empty XDG_CONFIG_HOME as a folder named "".
+    environment_arguments = [
+        f"--setenv={name}={environment[name]}" for name in PASSTHROUGH_ENV if environment.get(name)
+    ]
+    return [
+        "systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
+        # Arguments reach the unit as typed: no $VARIABLE expansion (a meeting title may contain a "$").
+        f"{EXPAND_ENVIRONMENT_OPTION}=no", f"--description={description}",
+        *property_arguments, *environment_arguments, "--", *command,
+    ]  # fmt: skip
+
+
+def _run_systemctl(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``systemctl`` or ``systemd-run`` and return how it ended.
+
+    Raises
+    ------
+    SystemctlMissingError
+        If the program is not installed.
+    UnitError
+        If the program does not answer within ``SYSTEMCTL_TIMEOUT_S``. The message names the
+        program only: the whole command line is long, and can name a job file and every variable passed on.
+    """
+    program = arguments[0]
+    try:
+        return subprocess.run(list(arguments), capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_S)
+    except FileNotFoundError as err:
+        raise SystemctlMissingError(f"{program} is not installed") from err
+    except subprocess.TimeoutExpired as err:
+        LOGGER.warning("%s did not answer within %s s", " ".join(arguments), SYSTEMCTL_TIMEOUT_S)
+        raise UnitError(f"{program} did not answer within {SYSTEMCTL_TIMEOUT_S} s") from err
+
+
+def start_transient_unit(
+    unit: str,
+    command: Sequence[str],
+    *,
+    properties: Sequence[str],
+    environment: Mapping[str, str],
+    description: str,
+    read_systemd_version: Callable[[], int | None] = read_systemd_version,
+) -> None:
+    """Start a transient user unit (the other parameters as for ``build_systemd_run_command``).
+
+    Parameters
+    ----------
+    read_systemd_version
+        Names the installed systemd when it is too old for duotape; tests pass a stand-in.
+
+    Raises
+    ------
+    UnitError
+        If systemd refuses, e.g. because a unit of that name is still running or systemd is too old.
+    """
+    run_command = build_systemd_run_command(
+        unit, command, properties=properties, environment=environment, description=description
+    )
+    try:
+        completed = _run_systemctl(run_command)
+    except UnitError as err:
+        # Its message names the program alone; say which unit it was starting.
+        raise UnitError(f"could not start {unit}: {err}") from err
+    if completed.returncode == 0:
+        return
+    refusal = completed.stderr.strip()
+    if EXPAND_ENVIRONMENT_OPTION in refusal:
+        refusal = too_old_systemd_message(read_systemd_version())
+    raise UnitError(f"could not start {unit}: {refusal}")
+
+
+def unit_active_state(unit: str) -> str:
+    """Return a unit's ``ActiveState``: ``active``, ``activating``, ``deactivating``, ``inactive`` or ``failed``."""
+    completed = _run_systemctl(["systemctl", "--user", "show", "--property=ActiveState", "--value", f"{unit}.service"])
+    return completed.stdout.strip() or "inactive"
+
+
+def unit_invocation_id(unit: str) -> str | None:
+    """Return the ``InvocationID`` of a unit's current run, which names that one recording; None when it has none.
+
+    A new run of the same unit has a new ID, so an ID read earlier no longer matches once the run has ended.
+    """
+    completed = _run_systemctl(["systemctl", "--user", "show", "--property=InvocationID", "--value", f"{unit}.service"])
+    return completed.stdout.strip() or None
+
+
+def is_unit_loaded(unit: str) -> bool:
+    """Return whether systemd still holds a unit: running, stopping, or failed with processes left in it.
+
+    A unit started with ``--collect`` is unloaded once it has stopped and nothing runs in it, which frees its name.
+    """
+    completed = _run_systemctl(["systemctl", "--user", "show", "--property=LoadState", "--value", f"{unit}.service"])
+    return completed.stdout.strip() == LOADED_STATE
+
+
+def parse_main_pid(systemctl_output: str) -> int | None:
+    """Parse ``systemctl show --property=MainPID --value``; None when the unit has no main process (``0``)."""
+    try:
+        main_pid = int(systemctl_output.strip())
+    except ValueError:
+        return None
+    return main_pid or None
+
+
+def unit_main_pid(unit: str) -> int | None:
+    """Return the process ID of a unit's main process, or None when it is not running."""
+    completed = _run_systemctl(["systemctl", "--user", "show", "--property=MainPID", "--value", f"{unit}.service"])
+    return parse_main_pid(completed.stdout)
+
+
+def is_unit_active(unit: str) -> bool:
+    """Return whether a unit is running."""
+    return unit_active_state(unit) == ACTIVE_STATE
+
+
+def stop_unit_command(unit: str, *, wait: bool) -> list[str]:
+    """Build the ``systemctl --user stop`` argv; without ``wait`` it returns as soon as the stop is queued."""
+    no_block = [] if wait else ["--no-block"]
+    return ["systemctl", "--user", "stop", *no_block, unit]
+
+
+def stop_unit(unit: str, *, wait: bool) -> None:
+    """Stop a unit.
+
+    Raises
+    ------
+    UnitError
+        If systemd refuses.
+    """
+    completed = _run_systemctl(stop_unit_command(unit, wait=wait))
+    if completed.returncode != 0:
+        raise UnitError(f"could not stop {unit}: {completed.stderr.strip()}")

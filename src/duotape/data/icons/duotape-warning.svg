@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <defs>
+    <mask id="duotape-warning-badge-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="#fff"/>
+      <path d="M12.5 7.2 17.8 16.7H7.2Z" fill="#000"/>
+    </mask>
+  </defs>
+  <g mask="url(#duotape-warning-badge-cut)">
+    <path d="M7.25 2.75A5.25 5.25 0 0 0 7.25 13.25Z" fill="none" stroke="#7b8597" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M8.75 2.75A5.25 5.25 0 0 1 8.75 13.25Z" fill="none" stroke="#7b8597" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+  <path d="M12.5 9 16 15.3H9Z" fill="#f6d32d" stroke="#1c1f26" stroke-width=".75" stroke-linejoin="round"/>
+  <rect x="12.05" y="10.6" width=".9" height="2.6" rx=".45" fill="#1c1f26"/>
+  <circle cx="12.5" cy="14.2" r=".5" fill="#1c1f26"/>
+</svg>

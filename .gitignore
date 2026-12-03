@@ -1,0 +1,13 @@
+.superpowers/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+# What updpkgsums and makepkg leave in the AUR package's folder
+/packaging/aur/*.tar.gz
+/packaging/aur/src/
+/packaging/aur/pkg/
+/packaging/aur/*.pkg.tar.*

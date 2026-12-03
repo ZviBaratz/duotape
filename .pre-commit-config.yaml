@@ -1,0 +1,25 @@
+# All hooks run tools already on the machine; nothing is downloaded.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format --check
+        entry: ruff format --check
+        language: system
+        types: [python]
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck
+        language: system
+        types: [shell]
+      - id: pytest
+        name: pytest
+        entry: uv run --offline --no-project --python /usr/bin/python3 --with pytest pytest -q
+        language: system
+        pass_filenames: false
+        always_run: true

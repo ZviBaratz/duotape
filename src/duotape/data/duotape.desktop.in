@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=duotape
+GenericName=Meeting recorder
+Comment=Record calls locally, with you and the other side on separate tracks
+Exec=@LAUNCHER@ tray
+Icon=duotape
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Audio;Recorder;
+Keywords=record;recorder;meeting;call;transcribe;
+Actions=start;@AUDIO_ONLY_ACTION_ID@@LANGUAGE_ACTION_IDS@
+
+[Desktop Action start]
+Name=Start recording
+Exec=@LAUNCHER@ start --from-launcher
+
+@AUDIO_ONLY_ACTION@
+@LANGUAGE_ACTIONS@

@@ -1,0 +1,827 @@
+"""The tray icon serves the menu and the Id it is given, over a private bus with a fake tray watcher."""
+
+from __future__ import annotations
+
+import gc
+import os
+import shutil
+import subprocess
+import sys
+import time
+import weakref
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from duotape.config import Settings
+from duotape.package_data import ICON_IDLE
+from duotape.tray_menu import MenuItem
+from duotape.tray_protocol import (
+    MENU_INTERFACE,
+    MENU_OBJECT_PATH,
+    RESIDENT_ITEM_ID,
+    SESSION_ITEM_ID,
+    SNI_BUS_NAME_PREFIX,
+    SNI_INTERFACE,
+    SNI_OBJECT_PATH,
+    WATCHER_BUS_NAME,
+    WATCHER_OBJECT_PATH,
+)
+from duotape.tray_resident import ResidentDependencies, TrayResident
+from fakes import FakeNotifier
+from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
+from system_requirements import needs_gi
+
+# PyGObject's own asyncio support warns on Python 3.14 each time the test runs a main-context iteration.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
+    # Gio's register_object is deprecated in favour of a variant that PyGObject does not expose yet.
+    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
+    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
+    pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed"),
+    needs_gi,
+]
+# The fake watcher owns the watcher's name, prints "registered <service>" for each item that registers, answers
+# "is a host registered" from its second argument ("1" or "0"), and on the stdin line "host" gains a host. An optional
+# fifth argument is how many registrations it refuses first, with a D-Bus error, printing "refused <service>".
+FAKE_WATCHER_SCRIPT = """
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+bus_address, watcher_name, watcher_path, has_host_argument = sys.argv[1:5]
+is_host_registered = has_host_argument == "1"
+registrations_to_refuse = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+introspection = (
+    f'<node><interface name="{watcher_name}">'
+    '<method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>'
+    '<property name="IsStatusNotifierHostRegistered" type="b" access="read"/>'
+    '<signal name="StatusNotifierHostRegistered"/>'
+    "</interface></node>"
+)
+flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+connection = Gio.DBusConnection.new_for_address_sync(bus_address, flags, None, None)
+interface = Gio.DBusNodeInfo.new_for_xml(introspection).interfaces[0]
+
+
+def on_method_call(_connection, _sender, _path, _interface, _method, parameters, invocation):
+    global registrations_to_refuse
+    if registrations_to_refuse > 0:
+        registrations_to_refuse -= 1
+        print(f"refused {parameters.unpack()[0]}", flush=True)
+        invocation.return_dbus_error("org.example.Error.NotReady", "the shell is still starting")
+        return
+    print(f"registered {parameters.unpack()[0]}", flush=True)
+    invocation.return_value(None)
+
+
+def on_get_property(_connection, _sender, _path, _interface, _property):
+    return GLib.Variant("b", is_host_registered)
+
+
+def on_stdin_line(stream, _condition):
+    global is_host_registered
+    if stream.readline().strip() == "host":
+        is_host_registered = True
+        connection.emit_signal(None, watcher_path, watcher_name, "StatusNotifierHostRegistered", None)
+    return True
+
+
+connection.register_object(watcher_path, interface, on_method_call, on_get_property, None)
+connection.call_sync(
+    "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+    GLib.Variant("(su)", (watcher_name, 0)), None, Gio.DBusCallFlags.NONE, -1, None,
+)
+GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, on_stdin_line)
+print("ready", flush=True)
+GLib.MainLoop().run()
+"""
+REPLY_TIMEOUT_S = 5
+# How long a test waits to be sure that nothing more happens.
+QUIET_PERIOD_S = 0.3
+BUS_DAEMON_NAME = "org.freedesktop.DBus"
+BUS_DAEMON_PATH = "/org/freedesktop/DBus"
+FIRST_MENU = [MenuItem(1, "Not recording"), MenuItem(2, "Start recording")]
+SECOND_MENU = [MenuItem(1, "Making the transcript"), MenuItem(3, "Quit")]
+ICON_THEME_PATH = Path("/nonexistent/icons")
+
+
+def serve_main_loop(until: Callable[[], bool], timeout_s: float = REPLY_TIMEOUT_S) -> None:
+    """Run the default main context, where the tray and the answers arrive, until ``until`` holds or time runs out."""
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + timeout_s
+    while not until() and time.monotonic() < deadline:
+        context.iteration(False)
+        time.sleep(0.01)
+
+
+def start_watcher(bus_address: str, *, has_host: bool, registrations_to_refuse: int = 0) -> subprocess.Popen[str]:
+    arguments = [bus_address, WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, "1" if has_host else "0"]
+    arguments.append(str(registrations_to_refuse))
+    watcher = subprocess.Popen(
+        [sys.executable, "-c", FAKE_WATCHER_SCRIPT, *arguments],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert read_line_within(watcher.stdout, PROCESS_START_TIMEOUT_S) == READY_LINE
+    return watcher
+
+
+def stop_watcher(watcher: subprocess.Popen[str]) -> None:
+    if watcher.stdin is not None:
+        watcher.stdin.close()
+    stop_process(watcher)
+
+
+@pytest.fixture
+def fake_watcher(private_bus_address: str) -> Iterator[subprocess.Popen[str]]:
+    watcher = start_watcher(private_bus_address, has_host=True)
+    yield watcher
+    stop_watcher(watcher)
+
+
+@pytest.fixture
+def client_connection(private_bus_address: str) -> Any:
+    """A connection of the test's own, apart from the tray's, to call the tray as a host would."""
+    from gi.repository import Gio
+
+    from duotape.session_bus import connect
+
+    connection = connect(Gio, private_bus_address)
+    yield connection
+    connection.close_sync(None)
+
+
+def call(connection: Any, bus_name: str, object_path: str, interface: str, method: str, arguments: Any = None) -> Any:
+    """Call a method while serving the main loop; return the unpacked reply, or the ``GLib.Error`` it failed with."""
+    from gi.repository import Gio, GLib
+
+    outcomes: list[Any] = []
+
+    def on_reply(source: Any, task: Any) -> None:
+        try:
+            outcomes.append(source.call_finish(task).unpack())
+        except GLib.Error as err:
+            outcomes.append(err)
+
+    connection.call(
+        bus_name, object_path, interface, method, arguments, None, Gio.DBusCallFlags.NONE, REPLY_TIMEOUT_S * 1000,
+        None, on_reply,
+    )  # fmt: skip
+    serve_main_loop(until=lambda: bool(outcomes))
+    assert outcomes, f"no reply to {method}"
+    return outcomes[0]
+
+
+def get_item_id(connection: Any, owner: str) -> Any:
+    from gi.repository import GLib
+
+    arguments = GLib.Variant("(ss)", (SNI_INTERFACE, "Id"))
+    reply = call(connection, owner, SNI_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get", arguments)
+    return reply[0]
+
+
+def served_children(connection: Any, owner: str) -> list[tuple[int, str]]:
+    from gi.repository import GLib
+
+    arguments = GLib.Variant("(iias)", (0, -1, []))
+    _revision, (_root_id, _root_properties, children) = call(
+        connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetLayout", arguments
+    )
+    return [(item_id, properties["label"]) for item_id, properties, _grandchildren in children]
+
+
+def make_tray(
+    bus_address: str,
+    item_id: str,
+    on_menu_item: Callable[[int], None] = lambda _item: None,
+    on_host_lost: Callable[[], None] | None = None,
+    on_host_returned: Callable[[], None] | None = None,
+    register_retry_interval_s: float | None = None,
+    **extra_keywords: Any,
+) -> Any:
+    from duotape.tray import TrayIcon
+
+    retry_keywords = (
+        {} if register_retry_interval_s is None else {"register_retry_interval_s": register_retry_interval_s}
+    )
+    return TrayIcon(
+        ICON_THEME_PATH,
+        item_id=item_id,
+        on_menu_item=on_menu_item,
+        on_host_lost=on_host_lost,
+        on_host_returned=on_host_returned,
+        bus_address=bus_address,
+        **retry_keywords,
+        **extra_keywords,
+    )
+
+
+def has_owner(connection: Any, bus_name: str) -> bool:
+    from gi.repository import GLib
+
+    reply = call(connection, BUS_DAEMON_NAME, BUS_DAEMON_PATH, BUS_DAEMON_NAME, "NameHasOwner",
+                 GLib.Variant("(s)", (bus_name,)))  # fmt: skip
+    return reply[0]
+
+
+def test_the_icon_registers_under_a_numbered_name(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str]
+) -> None:
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-recording", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        expected_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-1"
+        assert read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S) == f"registered {expected_name}"
+    finally:
+        tray.hide()
+
+
+def test_the_item_id_is_the_one_given(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert get_item_id(client_connection, owner) == RESIDENT_ITEM_ID
+    finally:
+        tray.hide()
+
+
+def test_the_menu_served_is_the_one_given(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert served_children(client_connection, owner) == [(1, "Not recording"), (2, "Start recording")]
+        tray.set_state("duotape-working", "duotape", SECOND_MENU)
+        assert served_children(client_connection, owner) == [(1, "Making the transcript"), (3, "Quit")]
+    finally:
+        tray.hide()
+
+
+def test_layout_updated_only_when_the_menu_changes(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import Gio
+
+    layout_updates: list[int] = []
+    client_connection.signal_subscribe(
+        None, MENU_INTERFACE, "LayoutUpdated", MENU_OBJECT_PATH, None, Gio.DBusSignalFlags.NONE,
+        lambda _connection, _sender, _path, _interface, _signal, parameters: layout_updates.append(
+            parameters.unpack()[0]
+        ),
+    )  # fmt: skip
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        tray.set_state("duotape-idle", "duotape", list(FIRST_MENU))
+        serve_main_loop(until=lambda: bool(layout_updates), timeout_s=QUIET_PERIOD_S)
+        assert layout_updates == []
+        tray.set_state("duotape-working", "duotape", SECOND_MENU)
+        serve_main_loop(until=lambda: bool(layout_updates))
+        tray.set_state("duotape-working", "duotape", list(SECOND_MENU))
+        serve_main_loop(until=lambda: len(layout_updates) > 1, timeout_s=QUIET_PERIOD_S)
+        assert len(layout_updates) == 1
+    finally:
+        tray.hide()
+
+
+def test_clicks_on_the_icon_itself_do_nothing(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    clicked_items: list[int] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_menu_item=clicked_items.append)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        position = GLib.Variant("(ii)", (0, 0))
+        for method, arguments in (
+            ("Activate", position),
+            ("SecondaryActivate", position),
+            ("Scroll", GLib.Variant("(is)", (1, "vertical"))),
+        ):
+            call(client_connection, owner, SNI_OBJECT_PATH, SNI_INTERFACE, method, arguments)
+        serve_main_loop(until=lambda: bool(clicked_items), timeout_s=QUIET_PERIOD_S)
+        assert clicked_items == []
+    finally:
+        tray.hide()
+
+
+def test_hide_releases_the_name_and_the_objects(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    assert tray.show() is True
+    bus_name = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+    owner = call(client_connection, BUS_DAEMON_NAME, BUS_DAEMON_PATH, BUS_DAEMON_NAME, "GetNameOwner",
+                 GLib.Variant("(s)", (bus_name,)))[0]  # fmt: skip
+    assert has_owner(client_connection, bus_name) is True
+    tray.hide()
+    serve_main_loop(until=lambda: not has_owner(client_connection, bus_name))
+    assert has_owner(client_connection, bus_name) is False
+    reply = call(
+        client_connection, owner, SNI_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get",
+        GLib.Variant("(ss)", (SNI_INTERFACE, "Id")),
+    )  # fmt: skip
+    assert isinstance(reply, GLib.Error)
+
+
+def test_a_vanished_watcher_takes_the_icon_off_the_bus(private_bus_address: str, client_connection: Any) -> None:
+    from gi.repository import GLib
+
+    watcher = start_watcher(private_bus_address, has_host=True)
+    host_lost_calls: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_lost=lambda: host_lost_calls.append("lost"))
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        bus_name = read_line_within(watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        owner = call(client_connection, BUS_DAEMON_NAME, BUS_DAEMON_PATH, BUS_DAEMON_NAME, "GetNameOwner",
+                     GLib.Variant("(s)", (bus_name,)))[0]  # fmt: skip
+        stop_watcher(watcher)
+        serve_main_loop(until=lambda: bool(host_lost_calls))
+        assert host_lost_calls == ["lost"]
+        serve_main_loop(until=lambda: not has_owner(client_connection, bus_name))
+        assert has_owner(client_connection, bus_name) is False
+        reply = call(
+            client_connection, owner, SNI_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (SNI_INTERFACE, "Id")),
+        )  # fmt: skip
+        assert isinstance(reply, GLib.Error)
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+def test_a_returning_watcher_gets_the_icon_under_a_fresh_name(private_bus_address: str) -> None:
+    watcher = start_watcher(private_bus_address, has_host=True)
+    events: list[str] = []
+    tray = make_tray(
+        private_bus_address,
+        SESSION_ITEM_ID,
+        on_host_lost=lambda: events.append("lost"),
+        on_host_returned=lambda: events.append("returned"),
+    )
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    returned_watcher = None
+    try:
+        assert tray.show() is True
+        stop_watcher(watcher)
+        serve_main_loop(until=lambda: events == ["lost"])
+        assert events == ["lost"]
+        returned_watcher = start_watcher(private_bus_address, has_host=True)
+        serve_main_loop(until=lambda: "returned" in events)
+        assert events == ["lost", "returned"]
+        expected_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-2"
+        assert read_line_within(returned_watcher.stdout, REPLY_TIMEOUT_S) == f"registered {expected_name}"
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+        if returned_watcher is not None:
+            stop_watcher(returned_watcher)
+
+
+def test_a_host_registered_later_brings_the_icon(private_bus_address: str) -> None:
+    watcher = start_watcher(private_bus_address, has_host=False)
+    returned_calls: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_returned=lambda: returned_calls.append("back"))
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is False
+        first_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-1"
+        assert read_line_within(watcher.stdout, REPLY_TIMEOUT_S) == f"registered {first_name}"
+        serve_main_loop(until=lambda: bool(returned_calls), timeout_s=QUIET_PERIOD_S)
+        assert returned_calls == []
+        # The watcher that is already there registers nothing more until a host arrives.
+        assert read_line_within(watcher.stdout, QUIET_PERIOD_S) == ""
+        assert watcher.stdin is not None
+        watcher.stdin.write("host\n")
+        watcher.stdin.flush()
+        serve_main_loop(until=lambda: bool(returned_calls))
+        assert returned_calls == ["back"]
+        second_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-2"
+        assert read_line_within(watcher.stdout, REPLY_TIMEOUT_S) == f"registered {second_name}"
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+def test_hide_stops_watching_for_the_tray(private_bus_address: str) -> None:
+    watcher = start_watcher(private_bus_address, has_host=True)
+    events: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_lost=lambda: events.append("lost"),
+                     on_host_returned=lambda: events.append("returned"))  # fmt: skip
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    returned_watcher = None
+    try:
+        assert tray.show() is True
+        tray.hide()
+        tray.hide()  # hiding twice is harmless
+        stop_watcher(watcher)
+        returned_watcher = start_watcher(private_bus_address, has_host=True)
+        serve_main_loop(until=lambda: bool(events), timeout_s=QUIET_PERIOD_S)
+        assert events == []
+        assert read_line_within(returned_watcher.stdout, QUIET_PERIOD_S) == ""
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+        if returned_watcher is not None:
+            stop_watcher(returned_watcher)
+
+
+def test_hide_lets_go_of_the_watching_callbacks(private_bus_address: str, fake_watcher: subprocess.Popen[str]) -> None:
+    """The bus holds the tray's callbacks until the name watch and the signal subscription are dropped."""
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    assert tray.show() is True
+    serve_main_loop(until=lambda: False, timeout_s=QUIET_PERIOD_S)
+    tray.hide()
+    serve_main_loop(until=lambda: False, timeout_s=QUIET_PERIOD_S)
+    tray_reference = weakref.ref(tray)
+    del tray
+    gc.collect()
+    assert tray_reference() is None
+
+
+def test_a_host_registering_on_the_watcher_that_shows_the_icon_changes_nothing(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str]
+) -> None:
+    returned_calls: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_returned=lambda: returned_calls.append("back"))
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        first_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-1"
+        assert read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S) == f"registered {first_name}"
+        assert fake_watcher.stdin is not None
+        fake_watcher.stdin.write("host\n")
+        fake_watcher.stdin.flush()
+        serve_main_loop(until=lambda: bool(returned_calls), timeout_s=QUIET_PERIOD_S)
+        assert returned_calls == []
+        assert read_line_within(fake_watcher.stdout, QUIET_PERIOD_S) == ""
+    finally:
+        tray.hide()
+
+
+def test_a_watcher_that_appears_after_show_found_none_brings_the_icon(private_bus_address: str) -> None:
+    events: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_lost=lambda: events.append("lost"),
+                     on_host_returned=lambda: events.append("returned"))  # fmt: skip
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    watcher = None
+    try:
+        assert tray.show() is False
+        serve_main_loop(until=lambda: bool(events), timeout_s=QUIET_PERIOD_S)
+        assert events == []  # no watcher is not a watcher lost
+        watcher = start_watcher(private_bus_address, has_host=True)
+        serve_main_loop(until=lambda: bool(events))
+        assert events == ["returned"]
+        expected_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-2"
+        assert read_line_within(watcher.stdout, REPLY_TIMEOUT_S) == f"registered {expected_name}"
+    finally:
+        tray.hide()
+        if watcher is not None:
+            stop_watcher(watcher)
+
+
+# A watcher that is asked whether a host is registered answers no, and gains a host right after the answer.
+RACE_WATCHER_SCRIPT = FAKE_WATCHER_SCRIPT.replace(
+    "def on_get_property(_connection, _sender, _path, _interface, _property):\n"
+    '    return GLib.Variant("b", is_host_registered)',
+    """def gain_host():
+    global is_host_registered
+    is_host_registered = True
+    connection.emit_signal(None, watcher_path, watcher_name, "StatusNotifierHostRegistered", None)
+    return False
+
+
+def on_get_property(_connection, _sender, _path, _interface, _property):
+    answer = is_host_registered
+    if not answer:
+        GLib.idle_add(gain_host)
+    return GLib.Variant("b", answer)""",
+)
+
+
+def test_a_host_registering_just_after_the_first_check_brings_the_icon(private_bus_address: str) -> None:
+    assert "gain_host" in RACE_WATCHER_SCRIPT
+    arguments = [private_bus_address, WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, "0"]
+    watcher = subprocess.Popen(
+        [sys.executable, "-c", RACE_WATCHER_SCRIPT, *arguments],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert read_line_within(watcher.stdout, PROCESS_START_TIMEOUT_S) == READY_LINE
+    returned_calls: list[str] = []
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID, on_host_returned=lambda: returned_calls.append("back"))
+    try:
+        assert tray.show() is False
+        serve_main_loop(until=lambda: bool(returned_calls))
+        assert returned_calls == ["back"]
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+# A short retry interval, so the tests do not wait for the production one.
+TEST_RETRY_INTERVAL_S = 0.1
+
+
+def read_lines_until(watcher: subprocess.Popen[str], last_line_prefix: str) -> list[str]:
+    """Read the fake watcher's lines up to and including the first that starts with ``last_line_prefix``.
+
+    The lines are already written when this is called, so reading blocks only briefly (and never when they are
+    buffered, which a timed read would miss).
+    """
+    assert watcher.stdout is not None
+    lines: list[str] = []
+    while not lines or not lines[-1].startswith(last_line_prefix):
+        line = watcher.stdout.readline().strip()
+        assert line, f"no line starting with {last_line_prefix!r}; got {lines}"
+        lines.append(line)
+    return lines
+
+
+def test_a_registration_the_watcher_refuses_is_retried_until_it_takes_the_icon(private_bus_address: str) -> None:
+    # GNOME's watcher may hold its reply until the shell has started: nothing else would bring the icon then.
+    watcher = start_watcher(private_bus_address, has_host=True, registrations_to_refuse=2)
+    returned_calls: list[str] = []
+    tray = make_tray(
+        private_bus_address,
+        SESSION_ITEM_ID,
+        on_host_returned=lambda: returned_calls.append("back"),
+        register_retry_interval_s=TEST_RETRY_INTERVAL_S,
+    )
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is False
+        serve_main_loop(until=lambda: bool(returned_calls))
+        assert returned_calls == ["back"]
+        lines = read_lines_until(watcher, "registered")
+        assert [line.split()[0] for line in lines] == ["refused", "refused", "registered"]
+        registered_number = int(lines[-1].rsplit("-", 1)[1])
+        assert registered_number == len(lines)  # each attempt took the next numbered name
+        assert read_line_within(watcher.stdout, QUIET_PERIOD_S) == ""  # and the icon is exported once
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+def test_hide_cancels_a_pending_registration_retry(private_bus_address: str) -> None:
+    watcher = start_watcher(private_bus_address, has_host=True, registrations_to_refuse=1)
+    returned_calls: list[str] = []
+    tray = make_tray(
+        private_bus_address,
+        SESSION_ITEM_ID,
+        on_host_returned=lambda: returned_calls.append("back"),
+        register_retry_interval_s=TEST_RETRY_INTERVAL_S,
+    )
+    try:
+        assert tray.show() is False
+        assert read_line_within(watcher.stdout, REPLY_TIMEOUT_S).startswith("refused")
+        tray.hide()
+        serve_main_loop(until=lambda: bool(returned_calls), timeout_s=TEST_RETRY_INTERVAL_S * 5)
+        assert returned_calls == []
+        assert read_line_within(watcher.stdout, QUIET_PERIOD_S) == ""
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+def test_a_hide_while_a_show_waits_for_a_host_leaves_the_icon_hidden(private_bus_address: str) -> None:
+    # The resident hides and shows one icon at every hand-over: a show that did not find a host must not come back
+    # on its own after the hide.
+    watcher = start_watcher(private_bus_address, has_host=False)
+    returned_calls: list[str] = []
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, on_host_returned=lambda: returned_calls.append("back"))
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is False
+        assert read_line_within(watcher.stdout, REPLY_TIMEOUT_S).startswith("registered")
+        tray.hide()
+        assert watcher.stdin is not None
+        watcher.stdin.write("host\n")
+        watcher.stdin.flush()
+        serve_main_loop(until=lambda: bool(returned_calls), timeout_s=QUIET_PERIOD_S * 3)
+        assert returned_calls == []
+        assert read_line_within(watcher.stdout, QUIET_PERIOD_S) == ""
+    finally:
+        tray.hide()
+        stop_watcher(watcher)
+
+
+def test_a_hide_while_no_watcher_is_there_leaves_the_icon_hidden(private_bus_address: str) -> None:
+    returned_calls: list[str] = []
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, on_host_returned=lambda: returned_calls.append("back"))
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    watcher = None
+    try:
+        assert tray.show() is False
+        tray.hide()
+        watcher = start_watcher(private_bus_address, has_host=True)
+        serve_main_loop(until=lambda: bool(returned_calls), timeout_s=QUIET_PERIOD_S * 3)
+        assert returned_calls == []
+        assert read_line_within(watcher.stdout, QUIET_PERIOD_S) == ""
+    finally:
+        tray.hide()
+        if watcher is not None:
+            stop_watcher(watcher)
+
+
+def test_the_first_export_takes_the_number_given(private_bus_address: str, fake_watcher: subprocess.Popen[str]) -> None:
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, first_export_number=4)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        expected_name = f"{SNI_BUS_NAME_PREFIX}-{os.getpid()}-4"
+        assert read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S) == f"registered {expected_name}"
+        assert tray.next_export_number == 5
+    finally:
+        tray.hide()
+
+
+def about_to_show(connection: Any, owner: str, item_id: int) -> bool:
+    from gi.repository import GLib
+
+    return call(connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "AboutToShow", GLib.Variant("(i)", (item_id,)))[0]
+
+
+def test_about_to_show_rebuilds_a_changed_menu(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import Gio
+
+    layout_updates: list[int] = []
+    client_connection.signal_subscribe(
+        None, MENU_INTERFACE, "LayoutUpdated", MENU_OBJECT_PATH, None, Gio.DBusSignalFlags.NONE,
+        lambda _connection, _sender, _path, _interface, _signal, parameters: layout_updates.append(
+            parameters.unpack()[0]
+        ),
+    )  # fmt: skip
+    current_menu = [FIRST_MENU]
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, refresh_menu=lambda: current_menu[0])
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert about_to_show(client_connection, owner, 0) is False
+        serve_main_loop(until=lambda: bool(layout_updates), timeout_s=QUIET_PERIOD_S)
+        assert layout_updates == []
+        current_menu[0] = SECOND_MENU
+        assert about_to_show(client_connection, owner, 0) is True
+        serve_main_loop(until=lambda: bool(layout_updates))
+        assert layout_updates == [2]
+        assert served_children(client_connection, owner) == [(1, "Making the transcript"), (3, "Quit")]
+        assert about_to_show(client_connection, owner, 0) is False
+        current_menu[0] = FIRST_MENU
+        layout_updates.clear()
+        assert about_to_show(client_connection, owner, 3) is False  # only the root asks for a rebuild
+        serve_main_loop(until=lambda: bool(layout_updates), timeout_s=QUIET_PERIOD_S)
+        assert layout_updates == []
+        assert served_children(client_connection, owner) == [(1, "Making the transcript"), (3, "Quit")]
+    finally:
+        tray.hide()
+
+
+def test_about_to_show_group_lists_the_root_when_its_menu_changed(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    current_menu = [FIRST_MENU]
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, refresh_menu=lambda: current_menu[0])
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        arguments = GLib.Variant("(ai)", ([0, 3],))
+        args = (client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "AboutToShowGroup", arguments)
+        assert call(*args) == ([], [])
+        current_menu[0] = SECOND_MENU
+        assert call(*args) == ([0], [])
+        assert call(*args) == ([], [])
+        current_menu[0] = FIRST_MENU
+        other_ids = GLib.Variant("(ai)", ([3],))
+        assert call(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "AboutToShowGroup", other_ids) == (
+            [],
+            [],
+        )
+        assert served_children(client_connection, owner) == [(1, "Making the transcript"), (3, "Quit")]
+    finally:
+        tray.hide()
+
+
+def test_about_to_show_without_a_refresh_answers_false(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert about_to_show(client_connection, owner, 0) is False
+    finally:
+        tray.hide()
+
+
+def test_about_to_show_answers_false_when_the_menu_cannot_be_read(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    # A refresh that raises must not leave the host's call unanswered (it would wait for its timeout).
+    def unreadable_menu() -> list[MenuItem]:
+        raise OSError("OBS's config is unreadable")
+
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID, refresh_menu=unreadable_menu)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert about_to_show(client_connection, owner, 0) is False
+        assert served_children(client_connection, owner) == [(1, "Not recording"), (2, "Start recording")]
+    finally:
+        tray.hide()
+
+
+def get_icon_name(connection: Any, owner: str) -> str:
+    from gi.repository import GLib
+
+    arguments = GLib.Variant("(ss)", (SNI_INTERFACE, "IconName"))
+    reply = call(connection, owner, SNI_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get", arguments)
+    return reply[0]
+
+
+def test_a_resident_whose_obs_check_raises_shows_the_idle_icon_on_the_bus(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any, tmp_path: Path
+) -> None:
+    # The scene collection has another shape: the OBS check raises. The icon a host sees must be the idle one, with a
+    # menu, and never the recording look the tray icon starts with.
+    from gi.repository import GLib
+
+    def raise_for_an_odd_collection(_settings: Settings) -> bool:
+        raise AttributeError("'list' object has no attribute 'get'")
+
+    trays: list[Any] = []
+
+    def make_resident_tray(on_menu_item, on_host_lost, on_host_returned, refresh_menu) -> Any:
+        tray = make_tray(
+            private_bus_address, RESIDENT_ITEM_ID, on_menu_item, on_host_lost, on_host_returned,
+            refresh_menu=refresh_menu,
+        )  # fmt: skip
+        trays.append(tray)
+        return tray
+
+    resident = TrayResident(
+        ResidentDependencies(
+            load_settings=lambda: Settings(recordings_dir=tmp_path / "recordings", default_mode="video"),
+            read_status=lambda: None,
+            is_obs_set_up=raise_for_an_odd_collection,
+            make_tray=make_resident_tray,
+            notifier=FakeNotifier([], can_show_buttons=False),
+            start_recording=lambda _mode: None,
+            open_folder=lambda _folder: None,
+            make_private_folder=lambda _folder: None,
+            read_transcriptions=lambda: [],
+            installation_fingerprint=lambda: (1, 1),
+            re_execute=lambda: None,
+            quit=lambda _exit_code: None,
+            call_later=lambda _delay_s, _callback: None,
+        )
+    )
+    try:
+        resident.start("active")  # hidden while a session runs
+        resident.on_session_state("inactive")  # the session ended: show
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        assert get_icon_name(client_connection, owner) == ICON_IDLE
+        layout_arguments = GLib.Variant("(iias)", (0, -1, []))
+        _revision, (_root_id, _root_properties, children) = call(
+            client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetLayout", layout_arguments
+        )
+        labels = [properties.get("label", "") for _item_id, properties, _grandchildren in children]
+        assert "Start recording (audio only)" in labels
+        assert "Start recording (video + audio)" not in labels
+    finally:
+        for tray in trays:
+            tray.hide()
