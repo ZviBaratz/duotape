@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from duotape.config import AUDIO_MODE, VIDEO_MODE, ConfigError, Settings
-from duotape.package_data import ICON_IDLE, ICON_WORKING
+from duotape.package_data import ICON_IDLE, ICON_WARNING, ICON_WORKING
 from duotape.session_state import SessionStatus
 from duotape.systemd_units import SESSION_PRESENT_STATES
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress
@@ -49,6 +49,8 @@ START_RECORDING_BUTTON_LABEL = "Start recording"
 UNINSTALLED_NOTICE_KEY = "tray-uninstalled"
 UNINSTALLED_SUMMARY = "duotape was uninstalled"
 UNINSTALLED_BODY = "Its tray icon is closing."
+RECORDINGS_FOLDER_NOTICE_KEY = "recordings-folder"
+RECORDINGS_FOLDER_FAILED_SUMMARY = "Cannot open the recordings folder"
 
 IDLE_STATUS_LINE = "Not recording"
 IDLE_TOOLTIP = "duotape: not recording"
@@ -251,8 +253,8 @@ class TrayResident:
         """Make the recordings folder (owner-only) if needed and open it.
 
         A folder that cannot be made private, such as one on a FAT drive that refuses the chmod, is logged and still
-        opened when it is there; one that cannot be made at all is only logged. The click arrives in a main-loop
-        callback, where a raised error would reach nobody.
+        opened when it is there; one that cannot be made at all is named in a notice, with the system's reason. The
+        click arrives in a main-loop callback, where a raised error would reach nobody.
         """
         recordings_dir = self._settings_or_defaults().recordings_dir
         try:
@@ -261,8 +263,24 @@ class TrayResident:
             LOGGER.warning("cannot create the recordings folder %s or make it private: %s", recordings_dir, err)
             # os.path rather than Path: a folder that cannot be looked at reads as absent, not as another error.
             if not os.path.isdir(recordings_dir):
+                self._say_the_recordings_folder_cannot_be_made(recordings_dir, err)
                 return
         self._deps.open_folder(recordings_dir)
+
+    def _say_the_recordings_folder_cannot_be_made(self, recordings_dir: Path, error: OSError) -> None:
+        """Show that the recordings folder could not be created, and the system's reason, such as "Permission denied".
+
+        Parameters
+        ----------
+        recordings_dir
+            The folder that is not there.
+        error
+            Why creating it failed.
+        """
+        reason = error.strerror or str(error)
+        body = f"Could not create {recordings_dir}: {reason}."
+        notifier = self._deps.notifier
+        notifier.show(RECORDINGS_FOLDER_NOTICE_KEY, RECORDINGS_FOLDER_FAILED_SUMMARY, body, icon=ICON_WARNING)
 
     def check_installation(self) -> None:
         """Compare the installation with the one at start: re-execute when changed and idle; read a gone launcher again.

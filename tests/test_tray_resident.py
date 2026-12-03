@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from duotape.config import ConfigError, Settings
-from duotape.package_data import ICON_IDLE, ICON_RECORDING, ICON_WORKING
+from duotape.notifications import Urgency
+from duotape.package_data import ICON_IDLE, ICON_RECORDING, ICON_WARNING, ICON_WORKING
 from duotape.session_state import SessionPhase, SessionStatus
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress
 from duotape.tray_menu import (
@@ -382,6 +383,31 @@ def test_a_recordings_folder_that_cannot_be_made_private_is_logged_and_opened_wh
     assert harness.opened == ([recordings_dir] if does_folder_exist else [])
     assert [record for record in caplog.records if str(recordings_dir) in record.getMessage()]
     assert harness.quits == []
+
+
+def test_a_recordings_folder_that_cannot_be_made_is_named_in_a_notice(harness: Harness) -> None:
+    recordings_dir = harness.settings.recordings_dir
+    harness.make_folder_error = PermissionError(13, "Permission denied", str(recordings_dir))
+    harness.resident.start("inactive")
+    harness.tray.on_menu_item(OPEN_RECORDINGS_ITEM_ID)
+    notice = harness.notifier.shown[-1]
+    assert (notice["summary"], notice["body"]) == (
+        "Cannot open the recordings folder",
+        f"Could not create {recordings_dir}: Permission denied.",
+    )
+    assert notice["icon"] == ICON_WARNING
+    assert notice.get("urgency", Urgency.NORMAL) is Urgency.NORMAL
+
+
+def test_a_recordings_folder_that_is_there_but_not_private_gets_no_notice(harness: Harness) -> None:
+    # A FAT drive refuses the chmod, but the folder opens: that is for the log, not for a notice.
+    recordings_dir = harness.settings.recordings_dir
+    recordings_dir.mkdir()
+    harness.make_folder_error = PermissionError(1, "Operation not permitted", str(recordings_dir))
+    harness.resident.start("inactive")
+    harness.tray.on_menu_item(OPEN_RECORDINGS_ITEM_ID)
+    assert harness.opened == [recordings_dir]
+    assert harness.notifier.shown == []
 
 
 def test_open_the_last_recording_opens_the_status_folder(harness: Harness, tmp_path: Path) -> None:
