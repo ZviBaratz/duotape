@@ -100,7 +100,8 @@ DISCARDING_VERB = "discarding"
 # What `duotape status` calls a discarded last session; its `--json` phase stays "cancelled".
 DISCARDED_SESSION_WORD = "discarded"
 # Phases a session writes at its end. Its unit runs a moment longer (it starts the listening copy's and the
-# transcript's units, or exits after a discard), and `duotape status` already says how it ended.
+# transcript's units, says how a discard ended, or closes what a failed start had started), and `duotape status`
+# already says how it ended.
 ENDED_PHASES = frozenset({SessionPhase.SAVED, SessionPhase.FAILED, SessionPhase.CANCELLED})
 CALL_END_WAIT_LIMIT_S = 2 * 3600
 USAGE_EXIT_CODE = 2
