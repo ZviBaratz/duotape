@@ -180,8 +180,8 @@ class CrashedVideo:
 
             An audio-only session's report may be an OBS's the user opened by hand, so nothing is stopped and no file
             is named, even when the session asked OBS to record before it gave OBS up (a crash lost the report read as
-            that OBS exited). The report says only whether someone else's recording runs now, in an OBS still
-            refreshing it, which is not the session's to report.
+            the start closed that OBS, whether or not it exited). The report says only whether someone else's
+            recording runs now, in an OBS still refreshing it, which is not the session's to report.
         """
         if not status.folder:
             return LocatedVideo()

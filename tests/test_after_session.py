@@ -594,8 +594,8 @@ def test_a_crashed_audio_discard_never_deletes_or_names_the_video_obs_reports(
     paths, discarded_meeting, is_obs_asked_to_record: bool, expected_notice: tuple[str, str]
 ) -> None:
     # In an audio session OBS's report may be from an OBS the user opened by hand on duotape's scene collection, and
-    # the crash lost the report read as the given-up OBS exited: the video it names now, even one written during the
-    # session, is never taken for this recording's.
+    # the crash lost the report read as the start closed the given-up OBS: the video it names now, even one written
+    # during the session, is never taken for this recording's.
     reported_video = an_obs_video(discarded_meeting, seconds_from_start=SECONDS_INTO_THE_DISCARDED_SESSION)
     crashed_video = real_crashed_video(paths, last_recording=str(reported_video), is_recording=False)
     notice = discard_with_real_video(

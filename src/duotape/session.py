@@ -1577,8 +1577,9 @@ class SessionSupervisor:
         start closed it is collected (``obs_stop.close_a_given_up_obs``): a later report may name a recording the user
         made by hand. An OBS that exited then writes nothing more, so its video is moved like any video. An OBS that
         did not exit may still hold its file, so its video is only renamed into the meeting folder (safe while OBS has
-        it open), never copied, and the end names that OBS (``_name_the_given_up_obs_left_open``). A video that cannot
-        be moved is named where it is. Nothing of OBS's is collected when it named nothing of this recording's.
+        it open), never copied, and the end names that OBS unless someone records in it by hand
+        (``_name_the_given_up_obs_left_open``). A video that cannot be moved is named where it is. Nothing of OBS's is
+        collected when it named nothing of this recording's.
 
         The video collected holds only the seconds OBS recorded late, so it is never taken for the recording (it is not
         ``_video_file``): it is never transcribed, and never makes an end without audio a save.

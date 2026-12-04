@@ -3213,7 +3213,12 @@ OBS_MAY_BE_RECORDING_SENTENCE = "OBS may still be recording. Close it now."
                 f"{CRASHED_DISCARD_SENTENCE}\n{OBS_MAY_BE_RECORDING_SENTENCE}\n{NO_VIDEO_FILE_AFTER_A_CRASH_SENTENCE}",
             ),
         ),
-        (obs_that_refuses_to_record, True, ("Recording discarded", "Nothing was saved.")),
+        # The recording OBS was already making has ended, so closing OBS is not refused, and no OBS is left.
+        (
+            obs_that_refuses_to_record_and_whose_recording_by_hand_ends,
+            True,
+            ("Recording discarded", "Nothing was saved."),
+        ),
         # Someone still records by hand in the OBS that refreshes the report, which may be their own: it is not named.
         (obs_that_refuses_to_record, False, ("Recording discarded", "Nothing was saved.")),
         (
