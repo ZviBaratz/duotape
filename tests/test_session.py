@@ -3297,6 +3297,23 @@ def test_the_save_collects_the_video_a_given_up_obs_named_as_it_exited(paths, se
     assert final_notification(dependencies)["summary"] == "Saved 00:01"
 
 
+def test_a_late_video_is_never_taken_for_the_recording(paths, settings, laptop_graph, tmp_path) -> None:
+    # The audio file is missing, and the late video holds only the seconds OBS recorded after the start gave it up: it
+    # is not the meeting. The end says the recording failed, and the video stays in the meeting folder, untranscribed.
+    supervisor, events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
+    supervisor.start()
+    folder = supervisor._folder
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.FAILED
+    notification = final_notification(dependencies)
+    assert (notification["summary"], notification["body"]) == ("Recording failed: no audio was saved", str(folder))
+    assert meeting_video_of(folder).read_bytes() == b"mp4"
+    assert not any(event.startswith("transcribe:") for event in events)
+
+
 def test_the_save_names_a_late_video_it_cannot_move(paths, settings, laptop_graph, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(session_module, "move_video_into_meeting_folder", lambda _video_file, _folder: None)
     status, dependencies = save_after_a_late_obs_start(

@@ -1580,6 +1580,9 @@ class SessionSupervisor:
         it open), never copied, and the end names that OBS (``_name_the_given_up_obs_left_open``). A video that cannot
         be moved is named where it is. Nothing of OBS's is collected when it named nothing of this recording's.
 
+        The video collected holds only the seconds OBS recorded late, so it is never taken for the recording (it is not
+        ``_video_file``): it is never transcribed, and never makes an end without audio a save.
+
         Parameters
         ----------
         given_up_obs
@@ -1590,13 +1593,14 @@ class SessionSupervisor:
         video_at_close = given_up_obs.video_at_close
         # Gone since the start closed OBS (the user deleted it, say): there is nothing left to collect or to name.
         late_video = video_at_close if video_at_close is not None and video_at_close.exists() else None
+        collected_video: Path | None = None
         if late_video is not None and given_up_obs.has_exited:
-            self._video_file = self._move_into_meeting_folder(late_video)
+            collected_video = self._move_into_meeting_folder(late_video)
         elif late_video is not None:
-            self._video_file = rename_video_into_meeting_folder(late_video, self._folder)
+            collected_video = rename_video_into_meeting_folder(late_video, self._folder)
         if not given_up_obs.has_exited:
             self._name_the_given_up_obs_left_open(given_up_obs)
-        if late_video is not None and self._video_file is None:
+        if late_video is not None and collected_video is None:
             self._stop_problems.append(video_not_moved_problem(late_video))
 
     def _name_the_given_up_obs_left_open(self, given_up_obs: GivenUpObs) -> None:
