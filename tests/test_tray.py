@@ -17,8 +17,9 @@ import pytest
 
 from duotape.config import Settings
 from duotape.package_data import ICON_IDLE
-from duotape.tray_menu import MenuItem
+from duotape.tray_menu import ALL_LEVELS_DEPTH, ROOT_ITEM_ID, MenuItem
 from duotape.tray_protocol import (
+    CLICKED_EVENT,
     MENU_INTERFACE,
     MENU_OBJECT_PATH,
     RESIDENT_ITEM_ID,
@@ -109,6 +110,21 @@ BUS_DAEMON_PATH = "/org/freedesktop/DBus"
 FIRST_MENU = [MenuItem(1, "Not recording"), MenuItem(2, "Start recording")]
 SECOND_MENU = [MenuItem(1, "Making the transcript"), MenuItem(3, "Quit")]
 ICON_THEME_PATH = Path("/nonexistent/icons")
+# A menu two levels deep: "Recent recordings" ▸ a meeting ▸ its two actions.
+RECENT_ITEM_ID = 10
+MEETING_ITEM_ID = 11
+PLAY_ITEM_ID = 12
+OPEN_MEETING_FOLDER_ITEM_ID = 13
+UNKNOWN_ITEM_ID = 999
+MEETING_ACTIONS = (MenuItem(PLAY_ITEM_ID, "Play"), MenuItem(OPEN_MEETING_FOLDER_ITEM_ID, "Open folder"))
+NESTED_MENU = [
+    MenuItem(1, "Not recording"),
+    MenuItem(
+        RECENT_ITEM_ID,
+        "Recent recordings",
+        children=(MenuItem(MEETING_ITEM_ID, "Tue 2 Dec, 09:36", children=MEETING_ACTIONS),),
+    ),
+]
 
 
 def serve_main_loop(until: Callable[[], bool], timeout_s: float = REPLY_TIMEOUT_S) -> None:
@@ -761,6 +777,201 @@ def test_about_to_show_answers_false_when_the_menu_cannot_be_read(
         owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
         assert about_to_show(client_connection, owner, 0) is False
         assert served_children(client_connection, owner) == [(1, "Not recording"), (2, "Start recording")]
+    finally:
+        tray.hide()
+
+
+def get_layout(connection: Any, owner: str, parent_id: int, recursion_depth: int) -> Any:
+    """Return GetLayout's reply for ``parent_id``, ``recursion_depth`` levels deep, or the ``GLib.Error`` it gave."""
+    from gi.repository import GLib
+
+    arguments = GLib.Variant("(iias)", (parent_id, recursion_depth, []))
+    return call(connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetLayout", arguments)
+
+
+def node_ids_by_level(node: Any) -> list[list[int]]:
+    """Return the ids of a layout's nodes, one list per level, the given node's own level first."""
+    levels: list[list[int]] = []
+    current_level = [node]
+    while current_level:
+        levels.append([each[0] for each in current_level])
+        current_level = [child for each in current_level for child in each[2]]
+    return levels
+
+
+def show_nested_menu(bus_address: str, watcher: subprocess.Popen[str], **tray_keywords: Any) -> tuple[Any, str]:
+    """Show a tray serving ``NESTED_MENU``; return the tray and its bus name."""
+    tray = make_tray(bus_address, RESIDENT_ITEM_ID, **tray_keywords)
+    tray.set_state("duotape-idle", "duotape", NESTED_MENU)
+    assert tray.show() is True
+    owner = read_line_within(watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+    return tray, owner
+
+
+def test_a_nested_menu_is_served_whole(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        _revision, root = get_layout(client_connection, owner, ROOT_ITEM_ID, ALL_LEVELS_DEPTH)
+        assert node_ids_by_level(root) == [
+            [ROOT_ITEM_ID],
+            [1, RECENT_ITEM_ID],
+            [MEETING_ITEM_ID],
+            [PLAY_ITEM_ID, OPEN_MEETING_FOLDER_ITEM_ID],
+        ]
+        recent = root[2][1]
+        assert recent[1]["children-display"] == "submenu"
+        meeting = recent[2][0]
+        assert meeting[1]["label"] == "Tue 2 Dec, 09:36"
+        assert [action[1]["label"] for action in meeting[2]] == ["Play", "Open folder"]
+    finally:
+        tray.hide()
+
+
+def test_get_layout_of_a_submenu_returns_its_children(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        _revision, recent = get_layout(client_connection, owner, RECENT_ITEM_ID, ALL_LEVELS_DEPTH)
+        assert node_ids_by_level(recent) == [
+            [RECENT_ITEM_ID],
+            [MEETING_ITEM_ID],
+            [PLAY_ITEM_ID, OPEN_MEETING_FOLDER_ITEM_ID],
+        ]
+        _revision, meeting = get_layout(client_connection, owner, MEETING_ITEM_ID, ALL_LEVELS_DEPTH)
+        assert node_ids_by_level(meeting) == [[MEETING_ITEM_ID], [PLAY_ITEM_ID, OPEN_MEETING_FOLDER_ITEM_ID]]
+    finally:
+        tray.hide()
+
+
+def test_get_layout_of_an_unknown_item_is_refused(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import Gio, GLib
+
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        reply = get_layout(client_connection, owner, UNKNOWN_ITEM_ID, ALL_LEVELS_DEPTH)
+        assert isinstance(reply, GLib.Error)
+        assert Gio.DBusError.get_remote_error(reply) == "org.freedesktop.DBus.Error.InvalidArgs"
+    finally:
+        tray.hide()
+
+
+def test_get_layout_honors_the_recursion_depth(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        _revision, root_alone = get_layout(client_connection, owner, 0, 0)
+        assert node_ids_by_level(root_alone) == [[0]]
+        _revision, one_level = get_layout(client_connection, owner, 0, 1)
+        assert node_ids_by_level(one_level) == [[0], [1, RECENT_ITEM_ID]]
+        assert one_level[2][1][1]["children-display"] == "submenu"  # a cut submenu still says it has children
+        _revision, two_levels = get_layout(client_connection, owner, RECENT_ITEM_ID, 1)
+        assert node_ids_by_level(two_levels) == [[RECENT_ITEM_ID], [MEETING_ITEM_ID]]
+    finally:
+        tray.hide()
+
+
+def test_group_properties_include_nested_items(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        requested = GLib.Variant("(aias)", ([PLAY_ITEM_ID, OPEN_MEETING_FOLDER_ITEM_ID], []))
+        (group,) = call(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetGroupProperties", requested)
+        assert {item_id: properties["label"] for item_id, properties in group} == {
+            PLAY_ITEM_ID: "Play",
+            OPEN_MEETING_FOLDER_ITEM_ID: "Open folder",
+        }
+        every_item = GLib.Variant("(aias)", ([], []))
+        (whole_group,) = call(
+            client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetGroupProperties", every_item
+        )
+        assert [item_id for item_id, _properties in whole_group] == [
+            1,
+            RECENT_ITEM_ID,
+            MEETING_ITEM_ID,
+            PLAY_ITEM_ID,
+            OPEN_MEETING_FOLDER_ITEM_ID,
+        ]
+        label_of_play = GLib.Variant("(is)", (PLAY_ITEM_ID, "label"))
+        (label,) = call(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetProperty", label_of_play)
+        assert label == "Play"
+    finally:
+        tray.hide()
+
+
+def test_a_change_inside_a_submenu_tells_the_host_to_fetch_each_submenu_again(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    # KDE Plasma fetches only the parent a LayoutUpdated names, and never fetches an opened submenu again on its own.
+    from gi.repository import Gio
+
+    updated_parents: list[tuple[int, int]] = []
+    client_connection.signal_subscribe(
+        None, MENU_INTERFACE, "LayoutUpdated", MENU_OBJECT_PATH, None, Gio.DBusSignalFlags.NONE,
+        lambda _connection, _sender, _path, _interface, _signal, parameters: updated_parents.append(
+            parameters.unpack()
+        ),
+    )  # fmt: skip
+    tray, _owner = show_nested_menu(private_bus_address, fake_watcher)
+    expected_parents = [ROOT_ITEM_ID, RECENT_ITEM_ID, MEETING_ITEM_ID]
+    try:
+        with_a_transcript = (*MEETING_ACTIONS, MenuItem(14, "Open the transcript"))
+        meeting = MenuItem(MEETING_ITEM_ID, "Tue 2 Dec, 09:36", children=with_a_transcript)
+        changed_menu = [NESTED_MENU[0], MenuItem(RECENT_ITEM_ID, "Recent recordings", children=(meeting,))]
+        tray.set_state("duotape-idle", "duotape", changed_menu)
+        serve_main_loop(until=lambda: len(updated_parents) >= len(expected_parents))
+        serve_main_loop(until=lambda: len(updated_parents) > len(expected_parents), timeout_s=QUIET_PERIOD_S)
+        assert sorted(parent for _revision, parent in updated_parents) == sorted(expected_parents)
+        assert len({revision for revision, _parent in updated_parents}) == 1
+    finally:
+        tray.hide()
+
+
+def test_a_submenu_new_to_the_menu_is_not_named_in_a_layout_update(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    # A host has no submenu yet for an id it has not seen; the root's update brings it.
+    from gi.repository import Gio
+
+    updated_parents: list[int] = []
+    client_connection.signal_subscribe(
+        None, MENU_INTERFACE, "LayoutUpdated", MENU_OBJECT_PATH, None, Gio.DBusSignalFlags.NONE,
+        lambda _connection, _sender, _path, _interface, _signal, parameters: updated_parents.append(
+            parameters.unpack()[1]
+        ),
+    )  # fmt: skip
+    tray = make_tray(private_bus_address, RESIDENT_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    try:
+        assert tray.show() is True
+        tray.set_state("duotape-idle", "duotape", NESTED_MENU)
+        serve_main_loop(until=lambda: bool(updated_parents))
+        serve_main_loop(until=lambda: len(updated_parents) > 1, timeout_s=QUIET_PERIOD_S)
+        assert updated_parents == [ROOT_ITEM_ID]
+    finally:
+        tray.hide()
+
+
+def test_a_click_on_a_nested_item_reaches_the_callback(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    clicked_items: list[int] = []
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher, on_menu_item=clicked_items.append)
+    try:
+        click = GLib.Variant("(isvu)", (PLAY_ITEM_ID, CLICKED_EVENT, GLib.Variant("i", 0), 0))
+        call(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "Event", click)
+        serve_main_loop(until=lambda: bool(clicked_items))
+        assert clicked_items == [PLAY_ITEM_ID]
     finally:
         tray.hide()
 

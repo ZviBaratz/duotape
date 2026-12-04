@@ -19,12 +19,32 @@ from duotape.tray_menu import (
     STATUS_SEPARATOR_ITEM_ID,
     STOP_AND_SAVE_ITEM_ID,
     STOP_WITHOUT_TRANSCRIPT_ITEM_ID,
+    MenuItem,
     build_layout,
+    find_menu_node,
     idle_menu,
+    menu_nodes,
     recording_menu,
     start_label,
     stopping_menu,
+    submenu_item_ids,
+    trim_layout_depth,
 )
+
+# A two-level menu: an outer item whose submenu holds an inner item with its own submenu of two leaves.
+OUTER_ITEM_ID = 40
+INNER_ITEM_ID = 41
+FIRST_LEAF_ITEM_ID = 42
+SECOND_LEAF_ITEM_ID = 43
+TOP_LEVEL_ITEM_ID = 44
+UNKNOWN_ITEM_ID = 999
+
+
+def nested_menu() -> list[MenuItem]:
+    """Return a top-level item, then an outer submenu holding an inner submenu of two leaves."""
+    leaves = (MenuItem(FIRST_LEAF_ITEM_ID, "First leaf"), MenuItem(SECOND_LEAF_ITEM_ID, "Second leaf"))
+    inner = MenuItem(INNER_ITEM_ID, "Inner", children=leaves)
+    return [MenuItem(TOP_LEVEL_ITEM_ID, "Top level"), MenuItem(OUTER_ITEM_ID, "Outer", children=(inner,))]
 
 
 def test_layout_shape() -> None:
@@ -141,3 +161,64 @@ def test_the_idle_menu_offers_the_last_recording_only_when_there_is_one() -> Non
     assert OPEN_LAST_RECORDING_ITEM_ID in [item.item_id for item in with_last]
     assert OPEN_LAST_RECORDING_ITEM_ID not in [item.item_id for item in without_last]
     assert OPEN_RECORDINGS_ITEM_ID in [item.item_id for item in without_last]
+
+
+def test_a_submenu_is_served_with_its_children() -> None:
+    _revision, (_root_id, _root_properties, children) = build_layout(nested_menu(), revision=3)
+    top_level, outer = children
+    assert "children-display" not in top_level[1]
+    assert top_level[2] == []
+    outer_id, outer_properties, outer_children = outer
+    assert outer_id == OUTER_ITEM_ID
+    assert outer_properties["children-display"] == "submenu"
+    assert outer_properties["label"] == "Outer"
+    (inner,) = outer_children
+    assert inner[0] == INNER_ITEM_ID
+    assert inner[1]["children-display"] == "submenu"
+    assert [leaf[0] for leaf in inner[2]] == [FIRST_LEAF_ITEM_ID, SECOND_LEAF_ITEM_ID]
+    assert [leaf[1]["label"] for leaf in inner[2]] == ["First leaf", "Second leaf"]
+
+
+def test_menu_nodes_lists_nested_items() -> None:
+    assert [node[0] for node in menu_nodes(nested_menu())] == [
+        TOP_LEVEL_ITEM_ID,
+        OUTER_ITEM_ID,
+        INNER_ITEM_ID,
+        FIRST_LEAF_ITEM_ID,
+        SECOND_LEAF_ITEM_ID,
+    ]
+
+
+def test_find_menu_node_finds_a_nested_item_and_none_for_an_unknown_id() -> None:
+    _revision, root = build_layout(nested_menu(), revision=1)
+    found = find_menu_node(root, SECOND_LEAF_ITEM_ID)
+    assert found is not None
+    assert found[1]["label"] == "Second leaf"
+    assert find_menu_node(root, 0) is root
+    assert find_menu_node(root, UNKNOWN_ITEM_ID) is None
+
+
+def test_trim_layout_depth_keeps_the_levels_asked() -> None:
+    _revision, root = build_layout(nested_menu(), revision=1)
+
+    def node_ids_by_depth(node: tuple) -> list[list[int]]:
+        levels: list[list[int]] = []
+        current = [node]
+        while current:
+            levels.append([each[0] for each in current])
+            current = [child for each in current for child in each[2]]
+        return levels
+
+    everything = [[0], [TOP_LEVEL_ITEM_ID, OUTER_ITEM_ID], [INNER_ITEM_ID], [FIRST_LEAF_ITEM_ID, SECOND_LEAF_ITEM_ID]]
+    assert node_ids_by_depth(trim_layout_depth(root, -1)) == everything
+    assert node_ids_by_depth(trim_layout_depth(root, 0)) == everything[:1]
+    assert node_ids_by_depth(trim_layout_depth(root, 1)) == everything[:2]
+    assert node_ids_by_depth(trim_layout_depth(root, 2)) == everything[:3]
+    trimmed_root = trim_layout_depth(root, 1)
+    outer = trimmed_root[2][1]
+    assert outer[1]["children-display"] == "submenu"
+
+
+def test_submenu_item_ids_names_every_item_with_children_at_any_depth() -> None:
+    assert submenu_item_ids(nested_menu()) == {OUTER_ITEM_ID, INNER_ITEM_ID}
+    assert submenu_item_ids([MenuItem(TOP_LEVEL_ITEM_ID, "Top level")]) == set()
