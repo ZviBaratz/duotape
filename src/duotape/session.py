@@ -701,7 +701,7 @@ class SessionSupervisor:
         return str(reason)
 
     def _close_unused_obs(self) -> None:
-        """Close the OBS of a video start that was given up, and forget it, so the stop has no video to finish.
+        """Close the OBS of a video start that was given up, and keep only what the end needs to know of it.
 
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
         given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end

@@ -28,14 +28,15 @@ command line or the configuration, and says so here.
   it says how the session ended at once, instead of "cancelled · audio only" or "saved · audio only" for a moment.
 - "Open recordings folder" in the tray says why when the folder cannot be created ("Cannot open the recordings
   folder"), instead of doing nothing.
-- A discard after OBS refused to record says "Recording discarded", instead of "No video file was found" or "OBS may
-  still be recording": OBS recorded nothing for the meeting, and a video its report names, someone else's, is no
-  longer deleted or named. When OBS began recording too late, once the recording had gone on audio only, saving moves
-  that short video into the meeting folder instead of leaving it where OBS wrote it, unmentioned; and a discard that a
-  crash interrupted no longer says "Recording discarded" while the video may be left: it says where to look. Once a
-  recording has gone on audio only, an OBS duotape started that does not close is now named when the recording is
-  saved or discarded ("OBS could not be closed", or first "OBS may still be recording"), even one that recorded
-  nothing for the meeting (it refused, or the stop came while it loaded), since it keeps the microphone in use.
+- After OBS refused to record (it was already recording), a discard says "Recording discarded", or only that OBS could
+  not be closed. It no longer deletes, or tells you to delete, a recording you had made in that OBS yourself.
+- When OBS starts recording only after duotape has gone on with audio only, saving moves that short video into the
+  meeting folder. Before, it stayed in OBS's folder and was never mentioned.
+- If duotape stops in the middle of discarding such a recording, the notice no longer says "Recording discarded": it
+  says where to look for the video.
+- When a recording that went on audio only ends, an OBS that duotape started and could not close is named ("OBS could
+  not be closed", or first "OBS may still be recording"), even one that recorded nothing for the meeting: it keeps the
+  microphone in use. A save does not name it while a recording you started in it yourself is running.
 
 ## [0.1.0] - 2026-12-03
 
