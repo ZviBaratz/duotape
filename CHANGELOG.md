@@ -24,6 +24,8 @@ command line or the configuration, and says so here.
   cannot be opened, or on a network folder whose connection dropped (Python 3.11 to 3.13).
 - The tray app's idle icon no longer shows beside the recording's red one for up to 30 s when systemd was slow to
   answer as the tray app started and its user manager restarts later (an upgrade of systemd, for example).
+- The tray app no longer takes a recording as ended, and shows its idle icon beside the red one, when systemd is slow
+  to answer a few of its checks but has said in between that the recording goes on.
 - `duotape status` says "Discarding…" during a discard, as the tray does, instead of "Saving…". As a recording ends,
   it says how the session ended at once, instead of "cancelled · audio only" or "saved · audio only" for a moment.
 - "Open recordings folder" in the tray says why when the folder cannot be created ("Cannot open the recordings

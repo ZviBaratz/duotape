@@ -53,12 +53,12 @@ def _check_language_code(dotted_key: str, value: str) -> None:
 
 
 def xdg_config_home() -> Path:
-    """Return ``$XDG_CONFIG_HOME``, or ``~/.config`` when it is unset."""
+    """Return ``$XDG_CONFIG_HOME``, or ``~/.config`` when it is unset or empty."""
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 
 
 def xdg_data_home() -> Path:
-    """Return ``$XDG_DATA_HOME``, or ``~/.local/share`` when it is unset."""
+    """Return ``$XDG_DATA_HOME``, or ``~/.local/share`` when it is unset or empty."""
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
 
 
@@ -91,7 +91,7 @@ def default_recordings_dir() -> Path:
 
 
 def default_config_path() -> Path:
-    """Return the config file path: ``$DUOTAPE_CONFIG`` if set, else ``$XDG_CONFIG_HOME/duotape/config.toml``."""
+    """Return the config file path: a non-empty ``$DUOTAPE_CONFIG``, else ``$XDG_CONFIG_HOME/duotape/config.toml``."""
     override = os.environ.get(CONFIG_ENV_VAR)
     return Path(override).expanduser() if override else xdg_config_home() / "duotape" / CONFIG_FILE_NAME
 

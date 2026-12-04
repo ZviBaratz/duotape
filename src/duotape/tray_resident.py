@@ -181,9 +181,6 @@ class TrayResident:
 
     def __init__(self, dependencies: ResidentDependencies) -> None:
         self._deps = dependencies
-        self._tray: ResidentTray = dependencies.make_tray(
-            self.on_menu_item, self.on_host_lost, self.on_host_returned, self.menu
-        )
         self._is_shown = False
         self._is_host_showing = False
         # Bumped at every hide and every new wait, so an old timer sees it is stale and does nothing.
@@ -198,6 +195,11 @@ class TrayResident:
         # so a click on an older layout still opens the meeting it showed, while that meeting is still listed.
         self._meeting_item_ids = MeetingItemIds()
         self._recent_targets: dict[int, RecentTarget] = {}
+        # Built last: a tray may call back as soon as it exists (a host asking for the menu), and the callbacks read
+        # every field above.
+        self._tray: ResidentTray = dependencies.make_tray(
+            self.on_menu_item, self.on_host_lost, self.on_host_returned, self.menu
+        )
 
     def start(self, session_state: str) -> None:
         """Take the first fingerprint, schedule the installation checks, then show unless a session exists.
