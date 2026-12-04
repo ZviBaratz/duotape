@@ -704,14 +704,17 @@ class SessionSupervisor:
         """Close the OBS of a video start that was given up, and forget it, so the stop has no video to finish.
 
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
-        given-up OBS, with whether it exited and, if it did, the video its last report named, so that the end can
-        still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
+        given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end
+        can still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
         (``_collect_the_late_video``).
 
         An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
         start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
-        names it, saved or discarded, with ``OBS_STILL_OPEN_PROBLEM``: the next start closes it. Only an OBS this start
-        launched in duotape's unit is closed here (``ObsBackend.shutdown``); an OBS of the user's own is never touched.
+        names it, saved or discarded, with ``OBS_STILL_OPEN_PROBLEM``: the next start closes it. It is not named while
+        a fresh report says someone records by hand, as when the script refused because OBS was already recording: the
+        OBS that refreshes the report may be the user's own, as the after-session step also holds. Only an OBS this
+        start launched in duotape's unit is closed here (``ObsBackend.shutdown``); an OBS of the user's own is never
+        touched.
         """
         if self._obs is None:
             return
@@ -719,7 +722,9 @@ class SessionSupervisor:
         if status is not None and status.is_obs_asked_to_record:
             self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
         elif not self._obs.shutdown():
-            self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
+            is_recording_by_hand = is_a_recording_started_by_hand(self._obs.read_state(), self._dependencies.now())
+            if not is_recording_by_hand:
+                self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
         self._obs = None
 
     @contextmanager
