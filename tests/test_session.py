@@ -11,9 +11,11 @@ import pytest
 
 import duotape.session as session_module
 from conftest import act_like_a_fat_drive
+from duotape.after_session import run_after_session
 from duotape.audio_recorder import FFPROBE_TIMEOUT_S, ME_TRACK, METER_WINDOW_SAMPLES, THEM_TRACK
 from duotape.call_guard import GuardAction, SoftCapAutoStop
 from duotape.config import Settings
+from duotape.crash_recovery import CrashedVideo
 from duotape.listening_copy_job import ListeningCopyJob
 from duotape.notifications import Urgency
 from duotape.obs_backend import (
@@ -3102,6 +3104,128 @@ def test_an_obs_that_will_not_close_after_a_stop_while_it_loaded_is_named(
     status = read_status(paths.status_file)
     assert status is not None and status.warnings == [OBS_STILL_OPEN_SENTENCE]
     assert final_notification(dependencies)["summary"] == expected_summary
+
+
+def leave_obs_as_it_is(_supervisor, _dependencies) -> None:
+    """Change nothing: OBS loads and records as asked (or, in audio mode, is never started)."""
+
+
+def give_obs_up_after_it_began_too_late(_supervisor, dependencies) -> None:
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
+
+
+def have_obs_refuse_to_record(_supervisor, dependencies) -> None:
+    obs_that_refuses_to_record(dependencies, exits=True)
+
+
+def stop_by_key_once_obs_has_loaded(supervisor, dependencies) -> None:
+    run_while_obs_loads(dependencies, lambda: stop_by_key_while_obs_loads(supervisor, dependencies))
+
+
+@pytest.mark.parametrize(
+    ("mode", "prepare_the_start", "expected_is_obs_asked_to_record"),
+    [
+        ("video", leave_obs_as_it_is, True),
+        ("video", give_obs_up_after_it_began_too_late, True),
+        ("video", have_obs_refuse_to_record, False),
+        ("video", stop_by_key_once_obs_has_loaded, False),
+        ("audio", leave_obs_as_it_is, False),
+    ],
+    ids=["video", "given-up-after-a-late-start", "refused", "stopped-while-obs-loaded", "audio-only"],
+)
+def test_the_status_says_whether_obs_was_asked_to_record(
+    paths, settings, laptop_graph, tmp_path, mode, prepare_the_start, expected_is_obs_asked_to_record
+) -> None:
+    # Once the start gives the video up the status says audio, yet OBS may have begun late: after a crash, the
+    # after-session step learns only from this that it must look at OBS.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode=mode)
+    prepare_the_start(supervisor, dependencies)
+    supervisor.start()
+    status = read_status(paths.status_file)
+    assert status is not None and status.is_obs_asked_to_record is expected_is_obs_asked_to_record
+
+
+def test_the_status_says_obs_is_asked_to_record_before_it_is(paths, settings, laptop_graph, tmp_path) -> None:
+    # A crash while OBS starts recording must already find it on disk.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    make_obs_backend = dependencies.make_obs_backend
+    flags_on_disk_at_the_ask: list[bool] = []
+
+    def make_obs_backend_reading_the_status_at_the_ask(sleep):
+        obs = make_obs_backend(sleep)
+        start_recording = obs.start_recording
+
+        def start_recording_after_reading_the_status(desktop_device: str, mic_device: str) -> None:
+            status = read_status(paths.status_file)
+            assert status is not None
+            flags_on_disk_at_the_ask.append(status.is_obs_asked_to_record)
+            start_recording(desktop_device, mic_device)
+
+        obs.start_recording = start_recording_after_reading_the_status
+        return obs
+
+    dependencies.make_obs_backend = make_obs_backend_reading_the_status_at_the_ask
+    supervisor.start()
+    assert flags_on_disk_at_the_ask == [True]
+
+
+def obs_that_names_the_video_it_began_too_late(dependencies, *, exits: bool) -> None:
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=exits)
+
+
+CRASHED_DISCARD_SENTENCE = "duotape stopped in the middle of the discard."
+NO_VIDEO_FILE_AFTER_A_CRASH_SENTENCE = "No video file was found; look in the folder OBS records to."
+OBS_MAY_BE_RECORDING_SENTENCE = "OBS may still be recording. Close it now."
+
+
+@pytest.mark.parametrize(
+    ("make_obs_fail", "is_obs_gone_after_closing", "expected_notice"),
+    [
+        (
+            obs_that_names_the_video_it_began_too_late,
+            True,
+            ("Discarded, with problems", f"{CRASHED_DISCARD_SENTENCE}\n{NO_VIDEO_FILE_AFTER_A_CRASH_SENTENCE}"),
+        ),
+        (
+            obs_that_names_the_video_it_began_too_late,
+            False,
+            (
+                "Discarded, with problems",
+                f"{CRASHED_DISCARD_SENTENCE}\n{OBS_MAY_BE_RECORDING_SENTENCE}\n{NO_VIDEO_FILE_AFTER_A_CRASH_SENTENCE}",
+            ),
+        ),
+        (obs_that_refuses_to_record, True, ("Recording discarded", "Nothing was saved.")),
+        (
+            obs_that_refuses_to_record,
+            False,
+            ("Discarded, with problems", f"{CRASHED_DISCARD_SENTENCE}\n{OBS_STILL_OPEN_SENTENCE}"),
+        ),
+    ],
+    ids=["late-start-obs-gone", "late-start-obs-left", "refused-obs-gone", "refused-obs-left"],
+)
+def test_a_discard_that_crashed_after_the_video_was_given_up_is_finished_by_its_status(
+    paths, settings, laptop_graph, tmp_path, make_obs_fail, is_obs_gone_after_closing, expected_notice
+) -> None:
+    # The supervisor dies once the discard is written, before its stop. The after-session step knows the session only
+    # by its status, which says audio once the start has given the video up; OBS's report may be someone else's.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    make_obs_fail(dependencies, exits=is_obs_gone_after_closing)
+    supervisor.start()
+    folder = supervisor._folder
+    discard_from_the_tray(supervisor, dependencies)
+    files_obs_wrote = sorted(path.name for path in settings.recordings_dir.iterdir() if path.is_file())
+    notices: list[tuple[str, str]] = []
+
+    def notify(summary: str, body: str, *_urgency: object, **_options: object) -> None:
+        notices.append((summary, body))
+
+    crashed_video = CrashedVideo(paths, close_obs=lambda: is_obs_gone_after_closing, wall_clock=FIXED_NOW.timestamp)
+    run_after_session(paths, environment={}, crashed_video=crashed_video, notify=notify)
+    assert notices == [expected_notice]
+    assert not folder.exists()
+    # Neither the late video, which no trusted report named, nor someone else's recording is deleted.
+    assert sorted(path.name for path in settings.recordings_dir.iterdir() if path.is_file()) == files_obs_wrote
+    assert files_obs_wrote
 
 
 def test_a_video_obs_names_only_as_it_closes_is_deleted(paths, settings, laptop_graph, tmp_path) -> None:

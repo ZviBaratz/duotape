@@ -316,9 +316,7 @@ class SessionSupervisor:
         self._devices: ResolvedDevices | None = None
         self._recorder: Any = None
         self._obs: Any = None
-        # Set just before OBS is asked to record: from then on a video may appear, even after the start gives up. A
-        # refusal of the control script sets it back, since the script never asked OBS to record.
-        self._was_obs_asked_to_record = False
+        # Whether OBS was asked to record is kept in the status (``is_obs_asked_to_record``), where a crash leaves it.
         # An OBS asked to record, then given up and closed by the start: a discard still looks for its video.
         self._given_up_obs: GivenUpObs | None = None
         self._is_video_active = False
@@ -649,18 +647,34 @@ class SessionSupervisor:
                 self._show_the_stopping_state()
                 self._close_unused_obs()
                 return ""
-            self._was_obs_asked_to_record = True
+            self._note_whether_obs_was_asked_to_record(True)
             obs.start_recording(desktop_device, mic_device)
         except ObsRefusedError as err:
             # The control script refused without asking OBS to record, so OBS holds nothing of this recording: it is
             # closed as an OBS never asked to record, and its report, which names someone else's recording, is never
             # read for this one.
-            self._was_obs_asked_to_record = False
+            self._note_whether_obs_was_asked_to_record(False)
             return self._give_the_video_up(err)
         except ObsUnavailableError as err:
             return self._give_the_video_up(err)
         self._is_video_active = True
         return ""
+
+    def _note_whether_obs_was_asked_to_record(self, is_asked: bool) -> None:
+        """Write to the status whether OBS was asked to record: before it is asked, or back once the script refused.
+
+        From the ask on, a video may appear even after the start gives up, while the mode says audio. Written before
+        the ask, so that after a crash the after-session step looks at OBS before it calls a discard clean.
+
+        Parameters
+        ----------
+        is_asked
+            True just before OBS is asked to record; False when the control script refused without asking it.
+        """
+        if self._status is None:
+            return
+        self._status.is_obs_asked_to_record = is_asked
+        self._write_status()
 
     def _give_the_video_up(self, reason: ObsUnavailableError) -> str:
         """Close the OBS of a video start that failed, and return why the video is unavailable.
@@ -697,7 +711,7 @@ class SessionSupervisor:
         if self._obs is None:
             return
         status = self._status
-        if self._was_obs_asked_to_record and status is not None:
+        if status is not None and status.is_obs_asked_to_record:
             self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
         elif not self._obs.shutdown():
             self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)

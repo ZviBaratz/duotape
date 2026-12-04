@@ -9,10 +9,11 @@ heartbeat stale (15 s), its video stays where OBS wrote it under OBS's own name,
 next start closes it (live check, 2026-11-30).
 
 Like the rest of the after-session step it reads no settings: what it needs is in OBS's ``state.json`` and in the
-session's status. Only a video session's OBS is examined: a video start deletes the earlier ``state.json`` before
-it launches OBS, and its status says video as soon as OBS records, so the report is this session's. Any OBS opened
-on duotape's scene collection runs the control script, so in an audio-only session the report can be from an OBS
-someone opened by hand. A report OBS no longer refreshes is from an OBS that is gone, and is not waited for.
+session's status. Only a video session's OBS is stopped and its video located: a video start deletes the earlier
+``state.json`` before it launches OBS, and its status says video as soon as OBS records, so the report is this
+session's. Any OBS opened on duotape's scene collection runs the control script, so in an audio-only session the
+report can be from an OBS someone opened by hand: it is read only to tell that such an OBS records now. A report OBS
+no longer refreshes is from an OBS that is gone, and is not waited for.
 """
 
 from __future__ import annotations
@@ -176,12 +177,23 @@ class CrashedVideo:
             audio-only session, for a session without a meeting folder, for a recording someone started by hand that
             is still running (``is_recording_started_by_hand``), and for a file not written since the session started.
             Nothing is confirmed unless a report OBS still refreshes says the recording stopped.
+
+            An audio-only session's report may be an OBS's the user opened by hand, so nothing is stopped and no file
+            is named, even when the session asked OBS to record before it gave OBS up (a crash lost the report read as
+            that OBS exited). The report says only whether someone else's recording runs now, in an OBS still
+            refreshing it, which is not the session's to report.
         """
-        if status.mode != VIDEO_MODE or not status.folder:
+        if not status.folder:
             return LocatedVideo()
         state = read_script_state(self._paths.obs_state_file)
         if state is None:
             return LocatedVideo()
+        if status.mode != VIDEO_MODE:
+            is_recording_started_by_hand = state.recording and not state.started_by_duotape and self._is_live(state)
+            return LocatedVideo(
+                is_stop_confirmed=is_recording_started_by_hand,
+                is_recording_started_by_hand=is_recording_started_by_hand,
+            )
         is_recording_reported = False
         is_stop_confirmed = self._is_live(state)
         if state.recording:

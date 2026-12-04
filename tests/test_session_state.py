@@ -61,6 +61,29 @@ def test_a_status_file_without_the_discard_flag_reads_as_not_requested(tmp_path:
     assert loaded.is_discard_requested is False
 
 
+def test_whether_obs_was_asked_to_record_survives_a_status_round_trip(tmp_path: Path) -> None:
+    status_file = tmp_path / "status.json"
+    status = make_status()
+    assert status.is_obs_asked_to_record is False
+    status.is_obs_asked_to_record = True
+    write_status(status_file, status)
+    loaded = read_status(status_file)
+    assert loaded is not None
+    assert loaded.is_obs_asked_to_record is True
+
+
+def test_a_status_file_without_the_obs_flag_reads_as_never_asked(tmp_path: Path) -> None:
+    # Written by a duotape from before the flag: it still reads, as a session whose OBS was never asked to record.
+    status_file = tmp_path / "status.json"
+    status_file.write_text(
+        '{"phase": "stopping", "mode": "audio", "started_at": "t", "folder": "/r", "is_discard_requested": true}',
+        encoding="utf-8",
+    )
+    loaded = read_status(status_file)
+    assert loaded is not None
+    assert loaded.is_obs_asked_to_record is False
+
+
 def test_read_status_malformed_returns_none(tmp_path: Path) -> None:
     status_file = tmp_path / "status.json"
     assert read_status(status_file) is None

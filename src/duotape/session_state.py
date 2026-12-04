@@ -117,6 +117,11 @@ class SessionStatus:
     is_discard_requested
         Whether the recording is being discarded (confirmed by a person), so the stop that follows deletes it.
         False in a status file written before discarding existed.
+    is_obs_asked_to_record
+        Whether OBS was asked to record this recording: written before it is asked, and back to False when the control
+        script refused the start without asking OBS. Once a start gives OBS up the mode says audio, yet OBS may have
+        begun late, so after a crash this is what tells the after-session step to look at OBS. False in a status file
+        written before it existed.
     """
 
     phase: SessionPhase
@@ -131,6 +136,7 @@ class SessionStatus:
     video_note: str = ""
     updated_at: str = ""
     is_discard_requested: bool = False
+    is_obs_asked_to_record: bool = False
 
 
 def write_status(path: Path, status: SessionStatus) -> None:
