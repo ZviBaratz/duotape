@@ -1,7 +1,8 @@
 """The recent meetings the tray lists: the newest meeting folders, the files each has, and each one's label.
 
 Only the recordings folder's top level is read. A meeting is a real folder (never a link) whose name begins with
-duotape's start timestamp; anything else there, such as the user's own notes, is ignored. A meeting's files are noted
+duotape's start timestamp, and that is valid UTF-8 as every name duotape makes is; anything else there, such as
+the user's own notes, is ignored. A meeting's files are noted
 only when they are regular files, never links, so nothing outside the meeting folder is reached through one.
 """
 
@@ -87,7 +88,7 @@ def _meeting_folder_starts(recordings_dir: Path) -> dict[str, datetime]:
     meeting_starts: dict[str, datetime] = {}
     with os.scandir(recordings_dir) as entries:
         for entry in entries:
-            if not _is_real_folder(entry):
+            if not _is_real_folder(entry) or not _is_utf8_name(entry.name):
                 continue
             started_at = folder_started_at(Path(entry.name))
             if started_at is not None and _has_title_slug_or_none(entry.name):
@@ -101,6 +102,19 @@ def _is_real_folder(entry: os.DirEntry[str]) -> bool:
         return entry.is_dir(follow_symlinks=False)
     except OSError:
         return False
+
+
+def _is_utf8_name(name: str) -> bool:
+    """Return whether ``name`` is valid UTF-8 on disk.
+
+    A name that is not (one copied from an old Latin-1 drive) reads back with lone surrogates, which D-Bus cannot
+    send: as a label it would leave every request for the tray's menu unanswered.
+    """
+    try:
+        name.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _has_title_slug_or_none(folder_name: str) -> bool:

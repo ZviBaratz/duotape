@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime
 from pathlib import Path
 
@@ -141,3 +142,11 @@ def test_label_with_a_title() -> None:
     assert (
         meeting_label(a_meeting(datetime(2026, 12, 1, 14, 0), "weekly sync"), TODAY) == "Tue 1 Dec, 14:00 · weekly sync"
     )
+
+
+def test_a_folder_name_that_is_not_utf8_is_ignored(tmp_path: Path) -> None:
+    # A Latin-1 name copied from an old drive reads back with lone surrogates, which D-Bus cannot send: listed, its
+    # label would leave every menu request unanswered.
+    make_meeting_folder(tmp_path, "2026-12-02_0936_meeting")
+    os.mkdir(os.fsencode(tmp_path) + b"/2026-12-03_0900_r\xe9union")
+    assert [meeting.folder.name for meeting in list_recent_meetings(tmp_path)] == ["2026-12-02_0936_meeting"]
