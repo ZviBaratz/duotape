@@ -20,7 +20,15 @@ from gi.repository import Gio, GLib  # noqa: E402  (versions must be required fi
 
 from duotape.package_data import ICON_RECORDING  # noqa: E402
 from duotape.session_bus import connect  # noqa: E402
-from duotape.tray_menu import MenuItem, MenuNode, build_layout  # noqa: E402
+from duotape.tray_menu import (  # noqa: E402
+    MenuItem,
+    MenuNode,
+    build_layout,
+    find_menu_node,
+    menu_nodes,
+    submenu_item_ids,
+    trim_layout_depth,
+)
 from duotape.tray_protocol import (  # noqa: E402
     CLICKED_EVENT,
     DBUSMENU_VERSION,
@@ -47,6 +55,7 @@ HOST_REGISTERED_SIGNAL = "StatusNotifierHostRegistered"
 REGISTER_RETRY_INTERVAL_S = 5.0
 REGISTER_RETRY_LIMIT = 6
 ROOT_MENU_ID = 0
+INVALID_ARGS_ERROR = "org.freedesktop.DBus.Error.InvalidArgs"
 
 INTROSPECTION_XML = f"""
 <node>
@@ -410,6 +419,11 @@ class TrayIcon:
     def _serve_menu(self, menu: Sequence[MenuItem]) -> bool:
         """Serve ``menu``; when it differs from the last one, raise the revision and emit ``LayoutUpdated``.
 
+        ``LayoutUpdated`` names the root, then each submenu that both the old and the new menu have. KDE Plasma
+        fetches only the parent a ``LayoutUpdated`` names, one level deep, and never fetches a submenu it has opened
+        again on its own, so a change inside a submenu would otherwise stay unseen there. A submenu new to the menu
+        comes with the root's fetch. Hosts that fetch the whole tree (GNOME, libdbusmenu) fetch it once more at most.
+
         Returns
         -------
         bool
@@ -417,10 +431,13 @@ class TrayIcon:
         """
         menu = list(menu)
         is_menu_changed = menu != self._menu
+        shared_submenu_ids = submenu_item_ids(self._menu) & submenu_item_ids(menu)
         self._menu = menu
         if is_menu_changed:
             self._revision += 1
-            self._emit(MENU_OBJECT_PATH, MENU_INTERFACE, "LayoutUpdated", GLib.Variant("(ui)", (self._revision, 0)))
+            for parent_id in (ROOT_MENU_ID, *sorted(shared_submenu_ids)):
+                layout_update = GLib.Variant("(ui)", (self._revision, parent_id))
+                self._emit(MENU_OBJECT_PATH, MENU_INTERFACE, "LayoutUpdated", layout_update)
         return is_menu_changed
 
     def _refresh_root_menu(self) -> bool:
@@ -492,10 +509,6 @@ class TrayIcon:
             return self._sni_property(property_name)
         return self._menu_property(property_name)
 
-    def _menu_children(self) -> list[MenuNode]:
-        _revision, (_root_id, _root_properties, children) = build_layout(self._menu, 0)
-        return children
-
     def _handle_method_call(
         self, _connection, _sender, _object_path, interface_name, method_name, parameters, invocation
     ) -> None:
@@ -504,19 +517,19 @@ class TrayIcon:
             invocation.return_value(None)
             return
         if method_name == "GetLayout":
-            revision, root = build_layout(self._menu, self._revision)
-            invocation.return_value(GLib.Variant("(u(ia{sv}av))", (revision, _layout_variant_tuple(root))))
+            self._return_layout(parameters, invocation)
         elif method_name == "GetGroupProperties":
+            # The ids may be at any depth; none asked means every item (the root aside).
             requested_ids = set(parameters.unpack()[0])
             group = [
                 (node_id, _properties_variant_dict(properties))
-                for node_id, properties, _children in self._menu_children()
+                for node_id, properties, _children in menu_nodes(self._menu)
                 if not requested_ids or node_id in requested_ids
             ]
             invocation.return_value(GLib.Variant("(a(ia{sv}))", (group,)))
         elif method_name == "GetProperty":
             item_id, property_name = parameters.unpack()
-            properties = next((props for node_id, props, _ in self._menu_children() if node_id == item_id), {})
+            properties = next((props for node_id, props, _ in menu_nodes(self._menu) if node_id == item_id), {})
             invocation.return_value(GLib.Variant("(v)", (_to_variant(properties.get(property_name, "")),)))
         elif method_name == "Event":
             item_id, event_id, _data, _timestamp = parameters.unpack()
@@ -538,6 +551,22 @@ class TrayIcon:
             invocation.return_value(GLib.Variant("(aiai)", (updates_needed, [])))
         else:
             invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method_name)
+
+    def _return_layout(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``GetLayout``: the subtree under ``parentId``, cut to ``recursionDepth`` levels below it.
+
+        A click on a submenu's item names that item's id; a host may ask for any submenu's layout by its id. An id
+        that is not in the menu is refused with ``InvalidArgs``, as libdbusmenu does. ``propertyNames`` is ignored:
+        every property is sent.
+        """
+        parent_id, recursion_depth, _property_names = parameters.unpack()
+        revision, root = build_layout(self._menu, self._revision)
+        parent = find_menu_node(root, parent_id)
+        if parent is None:
+            invocation.return_dbus_error(INVALID_ARGS_ERROR, f"no menu item has the id {parent_id}")
+            return
+        layout = _layout_variant_tuple(trim_layout_depth(parent, recursion_depth))
+        invocation.return_value(GLib.Variant("(u(ia{sv}av))", (revision, layout)))
 
     def _dispatch_click(self, item_id: int) -> bool:
         self._on_menu_item(item_id)

@@ -27,6 +27,7 @@ from duotape.tray_menu import (
     recording_menu,
     start_label,
     stopping_menu,
+    submenu_item_ids,
     trim_layout_depth,
 )
 
@@ -216,3 +217,8 @@ def test_trim_layout_depth_keeps_the_levels_asked() -> None:
     trimmed_root = trim_layout_depth(root, 1)
     outer = trimmed_root[2][1]
     assert outer[1]["children-display"] == "submenu"
+
+
+def test_submenu_item_ids_names_every_item_with_children_at_any_depth() -> None:
+    assert submenu_item_ids(nested_menu()) == {OUTER_ITEM_ID, INNER_ITEM_ID}
+    assert submenu_item_ids([MenuItem(TOP_LEVEL_ITEM_ID, "Top level")]) == set()

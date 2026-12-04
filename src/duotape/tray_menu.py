@@ -206,6 +206,11 @@ def menu_nodes(items: Sequence[MenuItem]) -> list[MenuNode]:
     return nodes
 
 
+def submenu_item_ids(items: Sequence[MenuItem]) -> set[int]:
+    """Return the ids of the items, at any depth, that open a submenu (the root is not counted)."""
+    return {node_id for node_id, _properties, children in menu_nodes(items) if children}
+
+
 def find_menu_node(root: MenuNode, item_id: int) -> MenuNode | None:
     """Return the node with ``item_id`` in the tree under ``root`` (``root`` itself included), or None."""
     node_id, _properties, children = root
