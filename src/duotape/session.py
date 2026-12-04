@@ -73,9 +73,9 @@ from duotape.obs_stop import (
     close_a_given_up_obs,
     find_the_video_of_a_given_up_obs,
     has_obs_confirmed_the_stop,
+    is_a_recording_started_by_hand,
     no_video_file_problem,
     stop_obs_for_a_discard,
-    this_recordings_video,
     video_not_moved_problem,
 )
 from duotape.package_data import (
@@ -1323,9 +1323,7 @@ class SessionSupervisor:
                 self._obs, started_at=started_at, recordings_dir=recordings_dir, now=self._dependencies.now
             )
         if self._given_up_obs is not None:
-            return find_the_video_of_a_given_up_obs(
-                self._given_up_obs, started_at=started_at, recordings_dir=recordings_dir
-            )
+            return find_the_video_of_a_given_up_obs(self._given_up_obs, recordings_dir=recordings_dir)
         return VideoToDiscard()
 
     def _delete_the_recordings_files(self, video_to_discard: VideoToDiscard) -> DiscardOutcome:
@@ -1570,37 +1568,52 @@ class SessionSupervisor:
         """Collect the video an OBS began after the start gave it up, and say what is left of that OBS.
 
         The video is a short clip: once the start gave up no heartbeat came, so the control script stopped the
-        recording within 15 s, unless OBS's exit ended it sooner. An OBS that exited when the start closed it writes
-        nothing more, so the video it named as it exited is moved like any video. An OBS that did not exit may still
-        hold its file: the video its report names now, if written since the recording began, is only renamed into the
-        meeting folder (safe while OBS has it open), never copied, and the end says that OBS could not be closed, or
-        first that it may still be recording when no fresh report confirms the stop. A video that cannot be moved is
-        named where it is. Nothing of OBS's is collected when it named nothing of this recording's.
+        recording within 15 s, unless OBS's exit ended it sooner. Only the video OBS's report named just after the
+        start closed it is collected (``obs_stop.close_a_given_up_obs``): a later report may name a recording the user
+        made by hand. An OBS that exited then writes nothing more, so its video is moved like any video. An OBS that
+        did not exit may still hold its file, so its video is only renamed into the meeting folder (safe while OBS has
+        it open), never copied, and the end names that OBS (``_name_the_given_up_obs_left_open``). A video that cannot
+        be moved is named where it is. Nothing of OBS's is collected when it named nothing of this recording's.
 
         Parameters
         ----------
         given_up_obs
             The OBS the start asked to record, then gave up on and closed.
         """
-        if self._status is None or self._folder is None:
+        if self._folder is None:
             return
-        if given_up_obs.has_exited:
-            video_at_exit = given_up_obs.video_at_exit
-            # Gone since OBS exited (the user deleted it, say): there is nothing left to collect or to name.
-            late_video = video_at_exit if video_at_exit is not None and video_at_exit.exists() else None
-            if late_video is not None:
-                self._video_file = self._move_into_meeting_folder(late_video)
-        else:
-            state = given_up_obs.report.read_state()
-            late_video = this_recordings_video(state, self._status.started_at)
-            if late_video is not None:
-                self._video_file = rename_video_into_meeting_folder(late_video, self._folder)
-            if has_obs_confirmed_the_stop(state, self._dependencies.now()):
-                self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
-            else:
-                self._stop_problems.insert(0, OBS_MAY_BE_RECORDING_PROBLEM)
+        video_at_close = given_up_obs.video_at_close
+        # Gone since the start closed OBS (the user deleted it, say): there is nothing left to collect or to name.
+        late_video = video_at_close if video_at_close is not None and video_at_close.exists() else None
+        if late_video is not None and given_up_obs.has_exited:
+            self._video_file = self._move_into_meeting_folder(late_video)
+        elif late_video is not None:
+            self._video_file = rename_video_into_meeting_folder(late_video, self._folder)
+        if not given_up_obs.has_exited:
+            self._name_the_given_up_obs_left_open(given_up_obs)
         if late_video is not None and self._video_file is None:
             self._stop_problems.append(video_not_moved_problem(late_video))
+
+    def _name_the_given_up_obs_left_open(self, given_up_obs: GivenUpObs) -> None:
+        """Say that the given-up OBS, which did not exit, could not be closed, or first that it may still be recording.
+
+        Its report is read now only to choose between the two: it may still be recording unless a fresh report
+        confirms the stop. Neither is said while a fresh report says someone records by hand: the OBS that refreshes
+        it may be the user's own.
+
+        Parameters
+        ----------
+        given_up_obs
+            The OBS the start asked to record, then gave up on and closed, and that did not exit.
+        """
+        state = given_up_obs.report.read_state()
+        now = self._dependencies.now()
+        if is_a_recording_started_by_hand(state, now):
+            return
+        if has_obs_confirmed_the_stop(state, now):
+            self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
+        else:
+            self._stop_problems.insert(0, OBS_MAY_BE_RECORDING_PROBLEM)
 
     def _has_obs_confirmed_the_stop(self) -> bool:
         """Return whether OBS itself reports, in a fresh report, that it is no longer recording."""

@@ -3389,6 +3389,69 @@ def test_the_save_never_collects_a_recording_reported_after_the_given_up_obs_exi
     assert not meeting_video_of(Path(status.folder)).exists()
 
 
+USERS_OWN_RECORDING_CONTENT = b"mkv"
+
+
+def report_a_recording_made_by_hand(dependencies, *, is_running: bool) -> Path:
+    """Make OBS's shared report name a screen recording the user made by hand since this one began; return its path.
+
+    Parameters
+    ----------
+    dependencies
+        The session's fake dependencies, whose first OBS backend holds the report.
+    is_running
+        Whether that recording still runs, or has ended.
+    """
+    obs = dependencies.backends[0]
+    users_own_recording = obs.recording_file.with_name("my own screen recording.mkv")
+    users_own_recording.write_bytes(USERS_OWN_RECORDING_CONTENT)
+    obs.state = dataclasses.replace(
+        obs.state, recording=is_running, started_by_duotape=False, last_recording=str(users_own_recording)
+    )
+    return users_own_recording
+
+
+@pytest.mark.parametrize(
+    ("is_running", "expected_problems"),
+    [(True, []), (False, [OBS_STILL_OPEN_SENTENCE])],
+    ids=["recording-by-hand-running", "recording-by-hand-finished"],
+)
+def test_the_save_never_collects_a_recording_by_hand_reported_after_a_given_up_obs_stayed_open(
+    paths, settings, laptop_graph, tmp_path, is_running, expected_problems
+) -> None:
+    # The given-up OBS did not exit and named nothing as the start closed it. Told the video is unavailable, the user
+    # records the screen by hand, and the shared report then names that recording: it is theirs, so the save neither
+    # moves nor names it. While it runs, no OBS is named either: the OBS recording it may be the user's own.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=False, exits=False)
+    supervisor.start()
+    users_own_recording = report_a_recording_made_by_hand(dependencies, is_running=is_running)
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.SAVED
+    assert status.warnings == expected_problems
+    assert users_own_recording.read_bytes() == USERS_OWN_RECORDING_CONTENT
+    assert not meeting_video_of(Path(status.folder)).exists()
+
+
+@pytest.mark.parametrize("is_running", [True, False], ids=["recording-by-hand-running", "recording-by-hand-finished"])
+def test_a_discard_never_names_a_recording_by_hand_reported_after_a_given_up_obs_stayed_open(
+    paths, settings, laptop_graph, tmp_path, is_running
+) -> None:
+    # As for the save: only what the given-up OBS named as the start closed it is this recording's, and it named
+    # nothing. That OBS did not exit, so it may have recorded: the end says so, and where to look, but names no file.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=False, exits=False)
+    supervisor.start()
+    users_own_recording = report_a_recording_made_by_hand(dependencies, is_running=is_running)
+    discard_from_the_tray(supervisor, dependencies)
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    no_video_sentence = f"No video file was found; look in {settings.recordings_dir}."
+    assert status is not None and status.warnings == [OBS_MAY_BE_RECORDING_SENTENCE, no_video_sentence]
+    assert users_own_recording.read_bytes() == USERS_OWN_RECORDING_CONTENT
+
+
 def test_a_video_obs_names_only_as_it_closes_is_deleted(paths, settings, laptop_graph, tmp_path) -> None:
     # OBS's report may name its file only once the recording stops, which closing OBS does.
     supervisor, _events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
