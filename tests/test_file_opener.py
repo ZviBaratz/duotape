@@ -202,6 +202,27 @@ def test_a_file_gone_before_the_click_is_logged_not_raised(tmp_path: Path, caplo
     assert "cannot open" in caplog.text
 
 
+def test_open_file_refuses_a_link(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # A link planted in a meeting folder must not open what it points to. The bus is unreachable on purpose: if the
+    # link were followed, the fallback would get it, and no real portal is ever asked.
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("outside the meeting folder")
+    link = tmp_path / "meeting_mixed.opus"
+    link.symlink_to(target)
+    fallback_files: list[Path] = []
+    done_calls: list[bool] = []
+    with caplog.at_level(logging.WARNING):
+        open_file(
+            link,
+            bus_address="unix:abstract=duotape-test-no-such-bus",
+            open_in_scope=fallback_files.append,
+            on_done=lambda: done_calls.append(True),
+        )
+    assert fallback_files == []
+    assert done_calls == [True]
+    assert "cannot open" in caplog.text
+
+
 def count_open_descriptors() -> int:
     return len(os.listdir("/proc/self/fd"))
 

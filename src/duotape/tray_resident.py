@@ -11,11 +11,13 @@ import logging
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Protocol
 
 from duotape.config import AUDIO_MODE, VIDEO_MODE, ConfigError, Settings
 from duotape.package_data import ICON_IDLE, ICON_WARNING, ICON_WORKING
+from duotape.recent_recordings import list_recent_meetings
 from duotape.session_state import SessionStatus
 from duotape.systemd_units import SESSION_PRESENT_STATES
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress
@@ -25,8 +27,11 @@ from duotape.tray_menu import (
     QUIT_ITEM_ID,
     START_CONFIGURED_ITEM_ID,
     START_OTHER_ITEM_ID,
+    MeetingItemIds,
     MenuItem,
+    RecentTarget,
     idle_menu,
+    recent_recordings_item,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -97,6 +102,8 @@ class ResidentDependencies:
     returns None when the launcher is gone (the resident reads it again before it believes that).
     ``call_later(delay_s, callback)`` has no cancel: callbacks check state.
     ``is_obs_set_up`` may raise one of ``OBS_CHECK_ERRORS``; OBS then counts as not set up.
+    ``open_file`` opens a meeting's file with its default application (``file_opener.open_file``), and logs one it
+    cannot open.
     """
 
     load_settings: Callable[[], Settings]
@@ -108,6 +115,7 @@ class ResidentDependencies:
     notifier: ResidentNotifier
     start_recording: Callable[[str], None]
     open_folder: Callable[[Path], None]
+    open_file: Callable[[Path], None]
     make_private_folder: Callable[[Path], None]
     read_transcriptions: Callable[[], list[TranscriptionProgress]]
     installation_fingerprint: Callable[[], tuple[int, int] | None]
@@ -174,6 +182,11 @@ class TrayResident:
         self._is_installation_changed = False
         self._last_config_error_text = ""
         self._last_obs_check_error_text = ""
+        self._last_recent_recordings_error_text = ""
+        # Each meeting keeps its menu ids for the resident's life, and the targets are those of the menu built last,
+        # so a click on an older layout still opens the meeting it showed, while that meeting is still listed.
+        self._meeting_item_ids = MeetingItemIds()
+        self._recent_targets: dict[int, RecentTarget] = {}
 
     def start(self, session_state: str) -> None:
         """Take the first fingerprint, schedule the installation checks, then show unless a session exists.
@@ -248,6 +261,25 @@ class TrayResident:
             self._open_recordings_folder()
         elif item_id == QUIT_ITEM_ID:
             self._deps.quit(0)
+        elif item_id in self._recent_targets:
+            self._open_recent_target(self._recent_targets[item_id])
+
+    def _open_recent_target(self, target: RecentTarget) -> None:
+        """Open a meeting's file or folder from "Recent recordings"; one deleted since the menu was built is logged.
+
+        Parameters
+        ----------
+        target
+            The file or folder the clicked item names.
+        """
+        if not target.is_folder:
+            self._deps.open_file(target.path)  # logs a file it cannot open, a link included
+            return
+        # os.path rather than Path: a folder that cannot be looked at reads as absent, not as an error.
+        if not os.path.isdir(target.path):
+            LOGGER.warning("the meeting folder %s is gone; nothing to open", target.path)
+            return
+        self._deps.open_folder(target.path)
 
     def _open_recordings_folder(self) -> None:
         """Make the recordings folder (owner-only) if needed and open it.
@@ -416,9 +448,40 @@ class TrayResident:
         self._tray.set_state(look.icon_name, look.tooltip, self._build_menu(look))
 
     def _build_menu(self, look: _Look) -> list[MenuItem]:
-        """Return the idle menu under ``look``'s status line."""
-        modes = self._start_modes(self._settings_or_defaults())
-        return idle_menu(look.status_line, modes, has_last_recording=self._last_recording_folder() is not None)
+        """Return the idle menu under ``look``'s status line, and keep what its "Recent recordings" items open."""
+        settings = self._settings_or_defaults()
+        modes = self._start_modes(settings)
+        recent_recordings = self._recent_recordings_item(settings.recordings_dir)
+        return idle_menu(
+            look.status_line,
+            modes,
+            has_last_recording=self._last_recording_folder() is not None,
+            recent_recordings=recent_recordings,
+        )
+
+    def _recent_recordings_item(self, recordings_dir: Path) -> MenuItem | None:
+        """Return the "Recent recordings" submenu, or None when there is no meeting or the folder cannot be read.
+
+        A recordings folder that cannot be listed (a file in its place, a dropped network folder) leaves the item out,
+        and each distinct error is logged once: this runs on every draw, and must never keep the idle icon hidden.
+
+        Parameters
+        ----------
+        recordings_dir
+            The configured recordings folder.
+        """
+        try:
+            meetings = list_recent_meetings(recordings_dir)
+        except OSError as err:
+            error_text = f"{type(err).__name__}: {err}"
+            if error_text != self._last_recent_recordings_error_text:
+                LOGGER.warning("cannot list the recent recordings in %s: %s", recordings_dir, error_text)
+                self._last_recent_recordings_error_text = error_text
+            self._recent_targets = {}
+            return None
+        self._last_recent_recordings_error_text = ""
+        recent_recordings, self._recent_targets = recent_recordings_item(meetings, self._meeting_item_ids, date.today())
+        return recent_recordings
 
     def _current_look(self) -> _Look:
         """Return the status line, icon and tooltip for the transcriptions in progress."""

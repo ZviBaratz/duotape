@@ -290,7 +290,7 @@ def run_resident(settings_path: Path | None, paths: RuntimePaths, launcher: Path
     """
     from gi.repository import GLib
 
-    from duotape import config, file_manager, fs_utils, obs_setup, session_state
+    from duotape import config, file_manager, file_opener, fs_utils, obs_setup, session_state
     from duotape.notifications import Notifier
     from duotape.transcription_phase import is_process_alive, read_live_phases
     from duotape.tray import TrayIcon
@@ -338,6 +338,8 @@ def run_resident(settings_path: Path | None, paths: RuntimePaths, launcher: Path
         notifier=Notifier(),
         start_recording=make_start_recording(launcher, coordinator, GLib),
         open_folder=file_manager.open_folder,
+        # A menu click carries no activation token, so the application opens without one.
+        open_file=lambda file: file_opener.open_file(file, activation_token=None),
         make_private_folder=fs_utils.ensure_private_dir,
         read_transcriptions=lambda: read_live_phases(paths, is_process_alive),
         installation_fingerprint=make_installation_fingerprint_reader(Path(duotape.__file__), launcher),

@@ -78,9 +78,10 @@ def open_file(
     """Ask the desktop portal to open ``file`` with its default application; fall back to ``open_in_scope``.
 
     The call does not block: its answer arrives in the default main context, which the supervisor's main loop serves.
-    A file that cannot be opened is logged, and nothing else runs (``on_done`` still does). The portal's own failure
-    (``Response`` code 2) is logged and does not run the fallback: the portal already tried, and ``xdg-open`` would
-    show the same failure. A ``Response`` that never comes is bounded by the caller (``ButtonWait``'s time limit).
+    A file that cannot be opened, or that is a link, is logged, and nothing else runs (``on_done`` still does). The
+    portal's own failure (``Response`` code 2) is logged and does not run the fallback: the portal already tried, and
+    ``xdg-open`` would show the same failure. A ``Response`` that never comes is bounded by the caller
+    (``ButtonWait``'s time limit).
 
     Parameters
     ----------
@@ -97,7 +98,8 @@ def open_file(
         file could not be opened.
     """
     try:
-        file_descriptor = os.open(file, os.O_RDONLY | os.O_CLOEXEC)
+        # O_NOFOLLOW: a link, such as one planted in a meeting folder, is refused like a missing file.
+        file_descriptor = os.open(file, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as err:
         LOGGER.warning("cannot open %s: %s", file, err)
         on_done()
