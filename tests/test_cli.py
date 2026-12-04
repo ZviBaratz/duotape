@@ -75,6 +75,9 @@ OLD_JSON_KEYS = {
     "unit_state",
 }
 
+# What a discard that left items behind reports, as its status's warnings.
+DISCARD_ITEMS_LEFT = ["Could not delete /r/x/x.mka: Permission denied.", "Your other files in /r/x were kept."]
+
 
 class FakeSystem:
     def __init__(self, paths: RuntimePaths, unit_state: str = "inactive") -> None:
@@ -972,7 +975,6 @@ def test_stop_wait_says_where_the_recording_was_saved(paths: RuntimePaths, capsy
 
 KILLED_RECORDER_PROBLEM = "The audio recorder had to be killed; the end of the audio may be missing."
 NO_VIDEO_PROBLEM = "No video file was found; look in /r."
-DISCARD_ITEMS_LEFT = ["Could not delete /r/x/x.mka: Permission denied.", "Your other files in /r/x were kept."]
 
 
 @pytest.mark.parametrize(
