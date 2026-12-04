@@ -36,6 +36,10 @@ QUIT_LABEL = "Quit duotape"
 WARNING_LINE_PREFIX = "⚠ "
 STANDARD_ITEM_TYPE = "standard"
 SEPARATOR_ITEM_TYPE = "separator"
+# dbusmenu's mark on an item whose children open as a submenu (the root carries it too).
+SUBMENU_CHILDREN_DISPLAY = "submenu"
+# dbusmenu's GetLayout recursionDepth for "every level below the parent".
+ALL_LEVELS_DEPTH = -1
 
 MenuProperties = dict[str, object]
 MenuNode = tuple[int, MenuProperties, list]
@@ -43,12 +47,13 @@ MenuNode = tuple[int, MenuProperties, list]
 
 @dataclass(frozen=True)
 class MenuItem:
-    """One entry of the tray menu."""
+    """One entry of the tray menu; one with ``children`` opens them as a submenu."""
 
     item_id: int
     label: str
     enabled: bool = True
     item_type: str = STANDARD_ITEM_TYPE
+    children: tuple[MenuItem, ...] = ()
 
 
 def recording_menu(status_line: str, warning_lines: Sequence[str] = (), *, can_discard: bool = False) -> list[MenuItem]:
@@ -157,14 +162,80 @@ def idle_menu(status_line: str, start_modes: Sequence[str], *, has_last_recordin
 
 
 def item_properties(item: MenuItem) -> MenuProperties:
-    """Return an item's dbusmenu properties (a separator carries only its type)."""
+    """Return an item's dbusmenu properties (a separator carries only its type; a submenu carries its mark)."""
     if item.item_type == SEPARATOR_ITEM_TYPE:
         return {"type": SEPARATOR_ITEM_TYPE, "visible": True}
-    return {"label": item.label, "enabled": item.enabled, "visible": True}
+    properties: MenuProperties = {"label": item.label, "enabled": item.enabled, "visible": True}
+    if item.children:
+        properties["children-display"] = SUBMENU_CHILDREN_DISPLAY
+    return properties
+
+
+def _menu_node(item: MenuItem) -> MenuNode:
+    """Return ``item`` as a layout node, with its submenu's nodes, at every depth, as its children."""
+    return item.item_id, item_properties(item), [_menu_node(child) for child in item.children]
 
 
 def build_layout(items: Sequence[MenuItem], revision: int) -> tuple[int, MenuNode]:
-    """Return ``(revision, (0, root properties, [child, …]))``, the answer to dbusmenu's ``GetLayout``."""
-    children: list[MenuNode] = [(item.item_id, item_properties(item), []) for item in items]
-    root: MenuNode = (ROOT_ITEM_ID, {"children-display": "submenu"}, children)
+    """Return ``(revision, (0, root properties, [child, …]))``, the answer to dbusmenu's ``GetLayout``.
+
+    Every submenu is included, at every depth: an item's children are its node's children.
+    """
+    children: list[MenuNode] = [_menu_node(item) for item in items]
+    root: MenuNode = (ROOT_ITEM_ID, {"children-display": SUBMENU_CHILDREN_DISPLAY}, children)
     return revision, root
+
+
+def menu_nodes(items: Sequence[MenuItem]) -> list[MenuNode]:
+    """Return the layout node of every item at every depth, depth-first, without the root.
+
+    Parameters
+    ----------
+    items
+        The menu's top-level items, as ``build_layout`` takes them.
+
+    Returns
+    -------
+    list[MenuNode]
+        Each item's node, followed by the nodes of its submenu, in menu order.
+    """
+    nodes: list[MenuNode] = []
+    for item in items:
+        nodes.append(_menu_node(item))
+        nodes.extend(menu_nodes(item.children))
+    return nodes
+
+
+def find_menu_node(root: MenuNode, item_id: int) -> MenuNode | None:
+    """Return the node with ``item_id`` in the tree under ``root`` (``root`` itself included), or None."""
+    node_id, _properties, children = root
+    if node_id == item_id:
+        return root
+    for child in children:
+        found = find_menu_node(child, item_id)
+        if found is not None:
+            return found
+    return None
+
+
+def trim_layout_depth(node: MenuNode, depth: int) -> MenuNode:
+    """Return ``node`` with its tree cut to ``depth`` levels below it, as ``GetLayout``'s ``recursionDepth`` asks.
+
+    Parameters
+    ----------
+    node
+        The node whose subtree is sent.
+    depth
+        ``ALL_LEVELS_DEPTH`` (-1) keeps every level; 0 keeps the node alone; ``n`` keeps ``n`` levels below it. A
+        trimmed node keeps its properties, so a submenu still says it has children.
+
+    Returns
+    -------
+    MenuNode
+        A new node; ``node`` is not changed.
+    """
+    node_id, properties, children = node
+    if depth == 0:
+        return node_id, properties, []
+    child_depth = depth if depth == ALL_LEVELS_DEPTH else depth - 1
+    return node_id, properties, [trim_layout_depth(child, child_depth) for child in children]
