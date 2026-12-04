@@ -1013,6 +1013,7 @@ def test_a_resident_whose_obs_check_raises_shows_the_idle_icon_on_the_bus(
             notifier=FakeNotifier([], can_show_buttons=False),
             start_recording=lambda _mode: None,
             open_folder=lambda _folder: None,
+            open_file=lambda _file: None,
             make_private_folder=lambda _folder: None,
             read_transcriptions=lambda: [],
             installation_fingerprint=lambda: (1, 1),

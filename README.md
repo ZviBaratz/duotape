@@ -319,8 +319,12 @@ in your Documents folder, such as `~/Documents/Recordings`), holding:
 - **While nothing records,** the menu has a status line ("Not recording", or "The transcript of 09:36 waits for the
   call to end" or "Making the transcript of 09:36…" while a transcript is due or in progress), then a start item for
   each mode, the configured one first: "Start recording (audio only)" and, when OBS is set up for duotape, "Start
-  recording (video + audio)". Below them are "Open the last recording" (when its folder still exists), "Open
-  recordings folder" and "Quit duotape".
+  recording (video + audio)". Below them are "Open the last recording" (when its folder still exists), "Recent
+  recordings", "Open recordings folder" and "Quit duotape".
+  - "Recent recordings" lists the 10 newest meetings in the recordings folder, newest first, by when each started
+    ("Wed 2 Dec, 09:36", with the title when you gave one). Each opens to "Play" (the listening copy), "Watch the
+    video", "Open the transcript" and "Open folder", as far as those files exist; a transcript still being made shows
+    up once it is written. It is left out when there are no meetings yet.
 - **While recording,** the tray shows the red icon and the recording menu: the time recorded and the mode, a line for
   each warning, "Stop and save", "Stop without transcript", "Open this meeting's folder" and "Discard recording…"
   (only where notifications can show buttons). Once a stop has begun, only the status line and "Open this meeting's
@@ -472,12 +476,13 @@ Logs: `journalctl --user -u duotape-session` (and `-u duotape-obs`, `-u 'duotape
     - a one-off notification (transcript ready where no buttons can be shown, a failed transcription, a crash) goes
       through `notify-send`, whose arguments hold its text, meeting folder included. Without the libnotify typelib,
       every notification does, "Saved" with its folder among them;
-    - "Open this meeting's folder", in the tray menu, and the "Open folder" buttons run `xdg-open` with the folder when
-      no file manager answers over D-Bus;
-    - "Play" and "Open transcript" hand the file to the desktop portal as an open file descriptor, not a path. When
-      no portal answers, `xdg-open` runs with the file's path, as it does with the folder. Either way, the
-      application that opens the file may hold its path in its own arguments for as long as it runs; applications
-      the desktop starts over D-Bus, as GNOME's own are, do not;
+    - "Open this meeting's folder", in the tray menu, the "Open folder" buttons, and "Open folder" under "Recent
+      recordings" run `xdg-open` with the folder when no file manager answers over D-Bus;
+    - "Play" and "Open transcript", and "Play", "Watch the video" and "Open the transcript" under "Recent recordings",
+      hand the file to the desktop portal as an open file descriptor, not a path. When no portal answers, `xdg-open`
+      runs with the file's path, as it does with the folder. Either way, the application that opens the file may
+      hold its path in its own arguments for as long as it runs; applications the desktop starts over D-Bus, as
+      GNOME's own are, do not;
     - `duotape start --title …` and `duotape transcribe <file>` hold what you typed until they return.
   - duotape's own code opens no network connection. OBS and whisper.cpp are separate programs, with their own
     behaviour; the whisper.cpp steps above download its models from Hugging Face, once.

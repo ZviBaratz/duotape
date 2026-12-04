@@ -7,6 +7,17 @@ command line or the configuration, and says so here.
 
 ## [Unreleased]
 
+### Added
+
+- "Recent recordings" in the tray's menu: the 10 newest meetings, by when each started, each with "Play", "Watch the
+  video", "Open the transcript" and "Open folder", as far as those files exist (#4).
+
+### Changed
+
+- The "Play" and "Open transcript" buttons of the "Saved" and "Transcript ready" notices no longer open a file that
+  is a link, and neither does "Recent recordings": duotape never writes links into a meeting folder, so one there was
+  put there by something else.
+
 ### Fixed
 
 - The tray icon no longer stays hidden when the last recording's folder cannot be looked at: inside a folder that

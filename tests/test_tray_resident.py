@@ -9,14 +9,19 @@ import pytest
 from duotape.config import ConfigError, Settings
 from duotape.notifications import Urgency
 from duotape.package_data import ICON_IDLE, ICON_RECORDING, ICON_WARNING, ICON_WORKING
+from duotape.recording_folder import LISTENING_COPY_SUFFIX, recording_file
 from duotape.session_state import SessionPhase, SessionStatus
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress
 from duotape.tray_menu import (
     OPEN_LAST_RECORDING_ITEM_ID,
+    OPEN_MEETING_FOLDER_ITEM_OFFSET,
     OPEN_RECORDINGS_ITEM_ID,
+    PLAY_ITEM_OFFSET,
     QUIT_ITEM_ID,
+    RECENT_RECORDINGS_ITEM_ID,
     START_CONFIGURED_ITEM_ID,
     START_OTHER_ITEM_ID,
+    MenuItem,
 )
 from duotape.tray_resident import (
     INSTALLATION_CHECK_INTERVAL_S,
@@ -64,6 +69,7 @@ class Harness:
         self.fingerprint: tuple[int, int] | None = (1, 1)
         self.started: list[str] = []
         self.opened: list[Path] = []
+        self.opened_files: list[Path] = []
         self.made: list[Path] = []
         self.make_folder_error: OSError | None = None
         self.quits: list[int] = []
@@ -80,6 +86,7 @@ class Harness:
                 notifier=self.notifier,
                 start_recording=self.started.append,
                 open_folder=self.opened.append,
+                open_file=self.opened_files.append,
                 make_private_folder=self._make_private_folder,
                 read_transcriptions=lambda: list(self.transcriptions),
                 installation_fingerprint=lambda: self.fingerprint,
@@ -666,3 +673,93 @@ def test_a_launcher_back_during_a_session_re_executes_once_it_ends(harness: Harn
     with pytest.raises(ReExecutedError):
         harness.resident.on_session_state("inactive")
     assert harness.count("tray.show") == 0
+
+
+def make_meeting(recordings_dir: Path, name: str) -> Path:
+    """Create a meeting folder with its listening copy; return the folder."""
+    folder = recordings_dir / name
+    folder.mkdir(parents=True)
+    recording_file(folder, LISTENING_COPY_SUFFIX).write_bytes(b"")
+    return folder
+
+
+def recent_submenu(menu: list[MenuItem]) -> MenuItem:
+    """Return the "Recent recordings" item of ``menu``."""
+    return next(item for item in menu if item.item_id == RECENT_RECORDINGS_ITEM_ID)
+
+
+def test_the_idle_menu_lists_recent_meetings(harness: Harness) -> None:
+    make_meeting(harness.settings.recordings_dir, "2026-12-01_1400_weekly-sync")
+    make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    menu_ids = harness.tray.menu_ids[-1]
+    assert menu_ids.index(RECENT_RECORDINGS_ITEM_ID) == menu_ids.index(OPEN_RECORDINGS_ITEM_ID) - 1
+    meetings = recent_submenu(harness.resident.menu()).children
+    assert [meeting.label.split(", ")[1] for meeting in meetings] == ["09:36", "14:00 · weekly sync"]
+
+
+def test_without_meetings_the_idle_menu_has_no_recent_recordings(harness: Harness) -> None:
+    harness.resident.start("inactive")
+    assert RECENT_RECORDINGS_ITEM_ID not in harness.tray.menu_ids[-1]
+
+
+def test_play_opens_the_listening_copy(harness: Harness) -> None:
+    folder = make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    (meeting,) = recent_submenu(harness.resident.menu()).children
+    harness.tray.on_menu_item(meeting.item_id + PLAY_ITEM_OFFSET)
+    assert harness.opened_files == [recording_file(folder, LISTENING_COPY_SUFFIX)]
+    assert harness.opened == []
+
+
+def test_open_folder_opens_the_meeting_folder(harness: Harness) -> None:
+    folder = make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    (meeting,) = recent_submenu(harness.resident.menu()).children
+    harness.tray.on_menu_item(meeting.item_id + OPEN_MEETING_FOLDER_ITEM_OFFSET)
+    assert harness.opened == [folder]
+    assert harness.opened_files == []
+
+
+def test_a_folder_deleted_after_the_menu_was_built_is_not_opened(harness: Harness) -> None:
+    folder = make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    (meeting,) = recent_submenu(harness.resident.menu()).children
+    recording_file(folder, LISTENING_COPY_SUFFIX).unlink()
+    folder.rmdir()
+    harness.tray.on_menu_item(meeting.item_id + OPEN_MEETING_FOLDER_ITEM_OFFSET)
+    assert harness.opened == []
+
+
+def test_a_click_from_an_older_layout_opens_the_meeting_it_showed(harness: Harness) -> None:
+    older = make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    (shown_meeting,) = recent_submenu(harness.resident.menu()).children
+    make_meeting(harness.settings.recordings_dir, "2026-12-03_1000_meeting")
+    harness.resident.menu()  # the host's next AboutToShow rebuilds the menu with the newer meeting first
+    harness.tray.on_menu_item(shown_meeting.item_id + OPEN_MEETING_FOLDER_ITEM_OFFSET)
+    assert harness.opened == [older]
+
+
+def test_an_id_not_in_the_menu_opens_nothing(harness: Harness) -> None:
+    make_meeting(harness.settings.recordings_dir, "2026-12-02_0936_meeting")
+    harness.resident.start("inactive")
+    (meeting,) = recent_submenu(harness.resident.menu()).children
+    harness.tray.on_menu_item(meeting.item_id + PLAY_ITEM_OFFSET + 100)
+    assert (harness.opened, harness.opened_files) == ([], [])
+
+
+def test_an_unreadable_recordings_folder_leaves_recent_out_and_the_icon_shown(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.settings.recordings_dir.parent.mkdir(parents=True, exist_ok=True)
+    harness.settings.recordings_dir.write_text("a file where the folder should be")
+    with caplog.at_level(logging.WARNING):
+        harness.resident.start("inactive")
+        harness.resident.menu()  # a second build logs nothing new
+    assert harness.tray.is_shown()
+    assert harness.tray.states[-1] == ICON_IDLE
+    assert RECENT_RECORDINGS_ITEM_ID not in harness.tray.menu_ids[-1]
+    assert OPEN_RECORDINGS_ITEM_ID in harness.tray.menu_ids[-1]
+    recent_warnings = [record for record in caplog.records if "recent recordings" in record.getMessage()]
+    assert len(recent_warnings) == 1
