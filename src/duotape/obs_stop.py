@@ -39,6 +39,7 @@ class ObsToClose(ObsReport, Protocol):
 
     def shutdown(self) -> bool:
         """Close OBS; return whether it has exited."""
+        ...
 
 
 class ObsToStop(ObsToClose, Protocol):

@@ -51,6 +51,7 @@ from duotape.discard import (
 )
 from duotape.file_manager import open_folder
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, is_private
+from duotape.glib_signals import add_unix_signal_source
 from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob, launch_listening_copy_unit
 from duotape.notifications import Urgency
@@ -1792,7 +1793,7 @@ class SessionSupervisor:
             return self.run_timer_tick(self.check_health)
 
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
-            GLib.unix_signal_add(GLib.PRIORITY_HIGH, stop_signal, quit_main_loop)
+            add_unix_signal_source(GLib, stop_signal, quit_main_loop)
         # A stop signal that arrived before the sources above were installed (during the start, or just after it)
         # only set the flag. Without this check the loop would run until systemd gave up on the unit.
         if self._is_stop_requested:

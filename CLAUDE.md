@@ -22,7 +22,8 @@ duotape: a start-anytime local meeting recorder (see README.md; its "How it work
   `file_manager.py`, `file_opener.py` and `unit_watch.py` use; `button_notice.py` uses it and
   `notifications.load_libnotify`) and
   `session._run_main_loop`/`sleep_serving_events`/`production_dependencies` and
-  `resident_runtime.run_resident`, so the rest runs and tests without it.
+  `resident_runtime.run_resident` (both listen for stop signals through `glib_signals.load_glib_unix`), so the rest
+  runs and tests without it.
   `tests/test_imports_without_gi.py` holds every other module to that. D-Bus names shared with `tray.py` live in
   `tray_protocol.py`, which imports nothing.
 - Every side effect of the supervisor goes through `SessionDependencies`; tests use the fakes in `tests/fakes.py`.

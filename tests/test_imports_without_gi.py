@@ -47,6 +47,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.launcher_location",
     "duotape.package_data",
     "duotape.recent_recordings",
+    "duotape.glib_signals",
 )
 IMPORT_WITH_GI_BLOCKED = "import sys; sys.modules['gi'] = None; import importlib; importlib.import_module(sys.argv[1])"
 

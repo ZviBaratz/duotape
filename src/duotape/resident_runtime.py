@@ -16,6 +16,7 @@ from typing import Any
 
 import duotape
 from duotape.config import AUDIO_MODE, VIDEO_MODE
+from duotape.glib_signals import add_unix_signal_source
 from duotape.package_data import ICONS_DIR
 from duotape.runtime_paths import RuntimePaths
 from duotape.tray_menu import MenuItem
@@ -356,7 +357,7 @@ def run_resident(settings_path: Path | None, paths: RuntimePaths, launcher: Path
         return GLib.SOURCE_CONTINUE
 
     for stop_signal in STOP_SIGNALS:
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, stop_signal, on_stop_signal)
+        add_unix_signal_source(GLib, stop_signal, on_stop_signal)
     watch = UnitWatch(resident.on_session_state, resident.on_transcriptions_changed)
     try:
         # The resident decides visibility from the watch's state alone, read before anything is shown.

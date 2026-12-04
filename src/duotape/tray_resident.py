@@ -73,6 +73,7 @@ class ResidentTray(Protocol):
 
     def show(self) -> bool:
         """Show the icon; return whether a tray host shows it now."""
+        ...
 
     def hide(self) -> None:
         """Take the icon off the bus."""
@@ -84,11 +85,21 @@ class ResidentTray(Protocol):
 class ResidentNotifier(Protocol):
     """What the resident needs of the notifier (``notifications.Notifier``)."""
 
-    def show(self, key: str, summary: str, body: str, **options: Any) -> None:
-        """Show a notification under ``key``."""
+    def show(
+        self,
+        key: str,
+        summary: str,
+        body: str,
+        *,
+        icon: str = ...,
+        actions: Sequence[tuple[str, str]] = ...,
+        on_action: Callable[[str], None] | None = ...,
+    ) -> None:
+        """Show a notification under ``key``, with an icon and buttons when given."""
 
     def can_show_buttons(self) -> bool:
         """Return whether the server shows buttons."""
+        ...
 
     def close(self, key: str) -> None:
         """Close the notification under ``key``."""
@@ -116,7 +127,7 @@ class ResidentDependencies:
     start_recording: Callable[[str], None]
     open_folder: Callable[[Path], None]
     open_file: Callable[[Path], None]
-    make_private_folder: Callable[[Path], None]
+    make_private_folder: Callable[[Path], object]
     read_transcriptions: Callable[[], list[TranscriptionProgress]]
     installation_fingerprint: Callable[[], tuple[int, int] | None]
     # Replaces the process, so it returns only when the exec failed (the caller logs it and carries on).
