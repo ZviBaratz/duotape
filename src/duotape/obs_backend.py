@@ -57,6 +57,10 @@ class ObsUnavailableError(RuntimeError):
     """Raised when video cannot be recorded; the message is the reason shown to the user."""
 
 
+class ObsRefusedError(ObsUnavailableError):
+    """Raised when the control script refuses a start: it never asked OBS to record, so nothing of it exists."""
+
+
 @dataclass(frozen=True)
 class ObsScriptState:
     """What the control script last reported."""
@@ -255,8 +259,11 @@ class ObsBackend:
 
         Raises
         ------
+        ObsRefusedError
+            If the control script reports an error: it refuses before it asks OBS to record (OBS was already
+            recording, or the action is unknown), so nothing of this recording exists.
         ObsUnavailableError
-            If the command cannot be written, OBS reports an error, or it does not start recording in time.
+            If the command cannot be written, or OBS does not start recording in time (it may still begin later).
         """
         try:
             self.write_heartbeat()
@@ -274,7 +281,7 @@ class ObsBackend:
                 f"OBS did not start recording within {timeout_s:.0f} s; OBS's log is in {obs_log_dir}"
             )
         if state.error:
-            raise ObsUnavailableError(f"OBS refused to record: {state.error}")
+            raise ObsRefusedError(f"OBS refused to record: {state.error}")
 
     def write_heartbeat(self) -> None:
         """Tell the control script the supervisor is alive (it stops a duotape recording when this goes stale)."""

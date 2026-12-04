@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from duotape.config import Settings
-from duotape.obs_backend import OBS_EXIT_TIMEOUT_S, POLL_INTERVAL_S, ObsBackend, ObsUnavailableError, read_script_state
+from duotape.obs_backend import (
+    OBS_EXIT_TIMEOUT_S,
+    POLL_INTERVAL_S,
+    ObsBackend,
+    ObsRefusedError,
+    ObsUnavailableError,
+    read_script_state,
+)
 from duotape.obs_encoder import SOFTWARE_ENCODER, EncoderChoice
 from duotape.obs_setup import write_meeting_profile
 from duotape.runtime_paths import RuntimePaths
@@ -26,11 +33,14 @@ class FakeObsScript:
         recording_path: str = "/r/obs.mp4",
         load_after_s: float = 0.0,
         records: bool = True,
+        refuses_with: str = "",
     ) -> None:
         self.paths = paths
         self.loads = loads
         # False plays an OBS that takes the command but never records, as with a bad output path.
         self.records = records
+        # Non-empty plays a script that refuses the start with this error, without asking OBS to record.
+        self.refuses_with = refuses_with
         self.load_after_s = load_after_s
         self.recording_path = recording_path
         self.now_s = 0.0
@@ -46,19 +56,22 @@ class FakeObsScript:
             return
         command_file = self.paths.obs_command_file
         seq_handled = 0
+        error = ""
         if command_file.exists():
             command = json.loads(command_file.read_text(encoding="utf-8"))
             if not self.commands or self.commands[-1]["seq"] != command["seq"]:
                 self.commands.append(command)
             seq_handled = command["seq"]
-            self.recording = command["action"] == "start" and self.records
+            is_start_command = command["action"] == "start"
+            error = self.refuses_with if is_start_command else ""
+            self.recording = is_start_command and self.records and not error
         state = {
             "loaded": True,
             "seq_handled": seq_handled,
             "recording": self.recording,
             "started_by_duotape": self.recording,
             "last_recording": "" if self.recording else self.recording_path,
-            "error": "",
+            "error": error,
             "written_at": int(self.now_s),
         }
         self.paths.obs_state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -349,3 +362,21 @@ def test_a_recording_that_never_starts_points_to_obs_log(tmp_path: Path) -> None
     with pytest.raises(ObsUnavailableError) as raised:
         backend.start_recording("alsa_output.x.monitor", "alsa_input.y")
     assert str(raised.value) == f"OBS did not start recording within 10 s; OBS's log is in {obs_log_dir}"
+    # OBS was asked to record and may begin late, so a timeout is never taken for a refusal.
+    assert not isinstance(raised.value, ObsRefusedError)
+
+
+# What the control script reports when OBS was recording already as the start came (duotape-control.lua).
+OBS_ALREADY_RECORDING_ERROR = "OBS was already recording"
+
+
+def test_a_reported_error_raises_a_refusal(tmp_path: Path) -> None:
+    # The control script reports an error only when it did not ask OBS to record, so nothing of this recording exists.
+    script = FakeObsScript(RuntimePaths(tmp_path), refuses_with=OBS_ALREADY_RECORDING_ERROR)
+    backend, _script, _units = make_backend(tmp_path, script)
+    backend.launch()
+    backend.wait_until_ready()
+    with pytest.raises(ObsRefusedError) as raised:
+        backend.start_recording("alsa_output.x.monitor", "alsa_input.y")
+    assert str(raised.value) == f"OBS refused to record: {OBS_ALREADY_RECORDING_ERROR}"
+    assert isinstance(raised.value, ObsUnavailableError)  # the video is unavailable, as for any other reason

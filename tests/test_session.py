@@ -21,6 +21,7 @@ from duotape.obs_backend import (
     OBS_WINDOW_SETTLE_S,
     POLL_INTERVAL_S,
     RECORDING_STOP_TIMEOUT_S,
+    ObsRefusedError,
     ObsScriptState,
     ObsUnavailableError,
 )
@@ -2964,6 +2965,143 @@ def test_a_report_written_after_a_given_up_obs_exited_is_never_used(
     assert obs.recording_file.exists() is not reports_its_video
     no_video_sentence = f"No video file was found; look in {settings.recordings_dir}."
     assert status.warnings == ([] if reports_its_video else [no_video_sentence])
+
+
+# What the control script reports when OBS was recording already as the start came (duotape-control.lua).
+OBS_ALREADY_RECORDING_ERROR = "OBS was already recording"
+# A recording someone else made in OBS since this one began, which a refusing OBS's report names.
+RECORDING_MADE_BY_HAND_NAME = "recorded by hand.mkv"
+RECORDING_MADE_BY_HAND_CONTENT = b"mkv"
+
+
+def recording_made_by_hand(dependencies) -> Path:
+    """Return the path of the recording a refusing OBS's report names (see ``obs_that_refuses_to_record``)."""
+    return dependencies.backends[0].recording_file.with_name(RECORDING_MADE_BY_HAND_NAME)
+
+
+def obs_that_refuses_to_record(dependencies, *, exits: bool) -> None:
+    """Make the control script refuse the start without asking OBS to record, as it does when OBS was already recording.
+
+    Its report names a recording someone else made since this one began: never this recording's.
+
+    Parameters
+    ----------
+    dependencies
+        The session's fake dependencies, whose OBS factory is wrapped.
+    exits
+        Whether OBS exits when the start closes it.
+    """
+    make_obs_backend = dependencies.make_obs_backend
+
+    def make_obs_backend_that_refuses(sleep):
+        obs = make_obs_backend(sleep)
+
+        def refuse_to_record(desktop_device: str, mic_device: str) -> None:
+            obs.events.append(f"obs.start:{desktop_device}|{mic_device}")
+            others_recording = obs.recording_file.with_name(RECORDING_MADE_BY_HAND_NAME)
+            others_recording.write_bytes(RECORDING_MADE_BY_HAND_CONTENT)
+            written_at = int(FIXED_NOW.timestamp())
+            obs.state = ObsScriptState(
+                True, 1, True, False, str(others_recording), OBS_ALREADY_RECORDING_ERROR, written_at
+            )
+            raise ObsRefusedError(f"OBS refused to record: {OBS_ALREADY_RECORDING_ERROR}")
+
+        def shut_down() -> bool:
+            obs.events.append("obs.shutdown")
+            return exits
+
+        obs.start_recording = refuse_to_record
+        obs.shutdown = shut_down
+        return obs
+
+    dependencies.make_obs_backend = make_obs_backend_that_refuses
+
+
+@pytest.mark.parametrize(
+    ("exits", "expected_items_left"),
+    [(True, []), (False, [OBS_STILL_OPEN_SENTENCE])],
+    ids=["obs-exits", "obs-stays-open"],
+)
+def test_a_discard_after_obs_refused_to_record_looks_for_no_video(
+    paths, settings, laptop_graph, tmp_path, exits, expected_items_left
+) -> None:
+    # The control script refused without asking OBS to record, so OBS holds nothing of this recording: no video of
+    # OBS's is deleted or named, and OBS is not said to be recording. An OBS that will not close is named all the same,
+    # since it keeps the microphone in use.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_refuses_to_record(dependencies, exits=exits)
+    supervisor.start()
+    folder = supervisor._folder
+    discard_from_the_tray(supervisor, dependencies)
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.warnings == expected_items_left
+    expected_summary = "Discarded, with problems" if expected_items_left else "Recording discarded"
+    assert final_notification(dependencies)["summary"] == expected_summary
+    assert recording_made_by_hand(dependencies).read_bytes() == RECORDING_MADE_BY_HAND_CONTENT
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("exits", "expected_problems"),
+    [(True, []), (False, [OBS_STILL_OPEN_SENTENCE])],
+    ids=["obs-exits", "obs-stays-open"],
+)
+def test_a_save_after_obs_refused_to_record_names_only_an_obs_left_open(
+    paths, settings, laptop_graph, tmp_path, exits, expected_problems
+) -> None:
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_refuses_to_record(dependencies, exits=exits)
+    supervisor.start()
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.SAVED
+    assert status.warnings == expected_problems
+    expected_summary = "Saved 00:01, with problems" if expected_problems else "Saved 00:01"
+    assert final_notification(dependencies)["summary"] == expected_summary
+    folder = Path(status.folder)
+    assert not (folder / f"{folder.name}.mp4").exists()  # what OBS's report names is not this recording's
+    assert recording_made_by_hand(dependencies).read_bytes() == RECORDING_MADE_BY_HAND_CONTENT
+
+
+def obs_that_stays_open(dependencies) -> None:
+    """Make OBS not exit when it is asked to close."""
+    make_obs_backend = dependencies.make_obs_backend
+
+    def make_obs_backend_that_stays_open(sleep):
+        obs = make_obs_backend(sleep)
+
+        def shut_down_without_exiting() -> bool:
+            obs.events.append("obs.shutdown")
+            return False
+
+        obs.shutdown = shut_down_without_exiting
+        return obs
+
+    dependencies.make_obs_backend = make_obs_backend_that_stays_open
+
+
+def stop_by_key_while_obs_loads(supervisor, _dependencies) -> None:
+    supervisor._remember_stop_signal(signal.SIGINT, None)
+
+
+@pytest.mark.parametrize(
+    ("stop_while_obs_loads", "expected_summary"),
+    [(stop_by_key_while_obs_loads, "Saved 00:01, with problems"), (discard_from_the_tray, "Discarded, with problems")],
+    ids=["save", "discard"],
+)
+def test_an_obs_that_will_not_close_after_a_stop_while_it_loaded_is_named(
+    paths, settings, laptop_graph, tmp_path, stop_while_obs_loads, expected_summary
+) -> None:
+    # The stop came before OBS was asked to record, so it recorded nothing; but an open OBS keeps the microphone in use.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    run_while_obs_loads(dependencies, lambda: stop_while_obs_loads(supervisor, dependencies))
+    obs_that_stays_open(dependencies)
+    supervisor.start()
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.warnings == [OBS_STILL_OPEN_SENTENCE]
+    assert final_notification(dependencies)["summary"] == expected_summary
 
 
 def test_a_video_obs_names_only_as_it_closes_is_deleted(paths, settings, laptop_graph, tmp_path) -> None:

@@ -62,6 +62,7 @@ from duotape.obs_backend import (
     OBS_STATE_STALE_AFTER_S,
     OBS_WINDOW_SETTLE_S,
     ObsBackend,
+    ObsRefusedError,
     ObsUnavailableError,
 )
 from duotape.obs_stop import (
@@ -315,7 +316,8 @@ class SessionSupervisor:
         self._devices: ResolvedDevices | None = None
         self._recorder: Any = None
         self._obs: Any = None
-        # Set just before OBS is asked to record: from then on a video may appear, even after the start gives up.
+        # Set just before OBS is asked to record: from then on a video may appear, even after the start gives up. A
+        # refusal of the control script sets it back, since the script never asked OBS to record.
         self._was_obs_asked_to_record = False
         # An OBS asked to record, then given up and closed by the start: a discard still looks for its video.
         self._given_up_obs: GivenUpObs | None = None
@@ -649,15 +651,36 @@ class SessionSupervisor:
                 return ""
             self._was_obs_asked_to_record = True
             obs.start_recording(desktop_device, mic_device)
+        except ObsRefusedError as err:
+            # The control script refused without asking OBS to record, so OBS holds nothing of this recording: it is
+            # closed as an OBS never asked to record, and its report, which names someone else's recording, is never
+            # read for this one.
+            self._was_obs_asked_to_record = False
+            return self._give_the_video_up(err)
         except ObsUnavailableError as err:
-            LOGGER.warning("video unavailable: %s", err)
-            if self._is_stop_requested:
-                # The polls have usually shown the stop already; this covers a start that failed before its first one.
-                self._show_the_stopping_state()
-            self._close_unused_obs()
-            return str(err)
+            return self._give_the_video_up(err)
         self._is_video_active = True
         return ""
+
+    def _give_the_video_up(self, reason: ObsUnavailableError) -> str:
+        """Close the OBS of a video start that failed, and return why the video is unavailable.
+
+        Parameters
+        ----------
+        reason
+            What made the start give the video up.
+
+        Returns
+        -------
+        str
+            Why video is unavailable, as the "Recording" notification and the status say it.
+        """
+        LOGGER.warning("video unavailable: %s", reason)
+        if self._is_stop_requested:
+            # The polls have usually shown the stop already; this covers a start that failed before its first one.
+            self._show_the_stopping_state()
+        self._close_unused_obs()
+        return str(reason)
 
     def _close_unused_obs(self) -> None:
         """Close the OBS of a video start that was given up, and forget it, so the stop has no video to finish.
@@ -665,14 +688,19 @@ class SessionSupervisor:
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
         given-up OBS, with whether it exited and, if it did, the video its last report named, so that a discard can
         still find that video (``_stop_the_discards_video``).
+
+        An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
+        start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
+        names it, saved or discarded, with ``OBS_STILL_OPEN_PROBLEM``: the next start closes it. Only an OBS this start
+        launched in duotape's unit is closed here (``ObsBackend.shutdown``); an OBS of the user's own is never touched.
         """
         if self._obs is None:
             return
         status = self._status
         if self._was_obs_asked_to_record and status is not None:
             self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
-        else:
-            self._obs.shutdown()
+        elif not self._obs.shutdown():
+            self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
         self._obs = None
 
     @contextmanager
