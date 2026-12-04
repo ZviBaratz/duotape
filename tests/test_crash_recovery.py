@@ -310,3 +310,24 @@ def test_an_unconfirmed_stop_without_a_file_is_not_called_confirmed(paths, meeti
     obs = FakeObsScript(paths, video_file, answers=False)
     located = recovery_for(paths, obs).stop_and_locate(crashed_status(meeting_folder))
     assert located == LocatedVideo(is_stop_confirmed=False, is_recording_reported=True)
+
+
+def test_locating_in_an_audio_session_tells_only_of_a_recording_started_by_hand(
+    paths, meeting_folder, video_file
+) -> None:
+    # The report may be from an OBS the user opened by hand, so in an audio session it never names a file and nothing
+    # is stopped. It tells only that someone else's recording runs, which is not this session's to report.
+    by_hand = FakeObsScript(paths, video_file, started_by_duotape=False)
+    assert recovery_for(paths, by_hand).stop_and_locate(crashed_status(meeting_folder, mode="audio")) == LocatedVideo(
+        is_stop_confirmed=True, is_recording_started_by_hand=True
+    )
+    for report in (
+        FakeObsScript(paths, video_file),  # a late recording the start had asked for: a crash cannot tell
+        FakeObsScript(paths, video_file, recording=False, started_by_duotape=False),
+        # A recording by hand in an OBS that no longer writes its report: that OBS is gone.
+        FakeObsScript(paths, video_file, started_by_duotape=False, report_age_s=STALE_REPORT_AGE_S),
+    ):
+        located = recovery_for(paths, report).stop_and_locate(crashed_status(meeting_folder, mode="audio"))
+        assert located == LocatedVideo()
+    assert not paths.obs_command_file.exists()
+    assert video_file.read_bytes() == VIDEO_BYTES

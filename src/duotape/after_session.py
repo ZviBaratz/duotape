@@ -11,7 +11,9 @@ stops OBS's recording and collects its file into the meeting folder before the r
 A session whose status says a discard was confirmed (``is_discard_requested``) is finished as a discard instead: its
 files are deleted by ``discard.delete_recording_files`` (the video only once OBS confirmed its recording stopped, by a
 fresh report or by no OBS being left after it was closed, and never moved), and the end is announced as a clean
-discard's is, led by ``CRASHED_DISCARD_NOTE`` when anything is left.
+discard's is, led by ``CRASHED_DISCARD_NOTE`` when anything is left. A discard whose start asked OBS to record and
+then gave it up (``is_obs_asked_to_record`` with an audio status) is never called clean: OBS may have begun late, and
+only the report the crash lost could have named its video.
 """
 
 from __future__ import annotations
@@ -161,15 +163,24 @@ def _items_left_by_a_crashed_discard(
         One sentence per item, in the supervisor's order: the note, then OBS's sentences (it may still be recording,
         when the stop is unconfirmed and no file is known; no video file was found; OBS is still open after a confirmed
         stop), then what the deletion left.
+
+        OBS's sentences come when OBS was asked to record: in a video session, and in one whose start asked OBS and
+        then gave it up (its status says audio, yet OBS may have begun late; no file is located for it, so the end
+        says where to look). An OBS never asked to record holds nothing of the recording: it is named only as still
+        open, when one is left after closing it (it keeps the microphone in use), and never while someone else's
+        recording runs in it.
     """
     obs_items: list[str] = []
-    if status.mode == VIDEO_MODE:
+    is_obs_recording_by_hand = located_video.is_recording_started_by_hand
+    if status.mode == VIDEO_MODE or status.is_obs_asked_to_record:
         if not is_stop_confirmed and located_video.file is None:
             obs_items.append(OBS_MAY_BE_RECORDING_PROBLEM)
         if located_video.file is None:
             obs_items.append(NO_VIDEO_FILE_FOUND_AFTER_A_CRASH)
-        if is_stop_confirmed and not is_obs_gone and not located_video.is_recording_started_by_hand:
+        if is_stop_confirmed and not is_obs_gone and not is_obs_recording_by_hand:
             obs_items.append(OBS_STILL_OPEN_PROBLEM)
+    elif not is_obs_gone and not is_obs_recording_by_hand:
+        obs_items.append(OBS_STILL_OPEN_PROBLEM)
     items = [*obs_items, *outcome.left_behind]
     return [CRASHED_DISCARD_NOTE, *items] if items else []
 

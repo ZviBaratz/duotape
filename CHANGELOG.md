@@ -30,6 +30,15 @@ command line or the configuration, and says so here.
   it says how the session ended at once, instead of "cancelled · audio only" or "saved · audio only" for a moment.
 - "Open recordings folder" in the tray says why when the folder cannot be created ("Cannot open the recordings
   folder"), instead of doing nothing.
+- After OBS refused to record (it was already recording), a discard says "Recording discarded", or only that OBS could
+  not be closed. It no longer deletes, or tells you to delete, a recording you had made in that OBS yourself.
+- When OBS starts recording only after duotape has gone on with audio only, saving moves that short video into the
+  meeting folder. Before, it stayed in OBS's folder and was never mentioned.
+- If duotape stops in the middle of discarding such a recording, the notice no longer says "Recording discarded": it
+  says where to look for the video.
+- When a recording that went on audio only ends, an OBS that duotape started and could not close is named ("OBS could
+  not be closed", or first "OBS may still be recording"), even one that recorded nothing for the meeting: it keeps the
+  microphone in use. A save does not name it while a recording you started in it yourself is running.
 
 ## [0.1.0] - 2026-12-03
 

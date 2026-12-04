@@ -1,9 +1,10 @@
 """OBS at the end of a recording: whether its stop is confirmed, what to say when it is not, and a discard's video.
 
-The save path (``Session._stop_video``) and a discard share the sentences and the test of a confirmed stop. A discard
-never moves or copies the video: it is deleted where OBS wrote it once OBS has stopped (it handed the video back, its
-fresh report says it stopped, or it exited), and only named while OBS may still be writing it. Nothing here moves,
-copies or deletes a file; ``discard.delete_recording_files`` deletes what this module decides.
+The save path (``Session._stop_video``, and ``Session._collect_the_late_video`` for an OBS the start gave up on) and
+a discard share the sentences and the test of a confirmed stop. A discard never moves or copies the video: it is
+deleted where OBS wrote it once OBS has stopped (it handed the video back, its fresh report says it stopped, or it
+exited), and only named while OBS may still be writing it. Nothing here moves, copies or deletes a file;
+``discard.delete_recording_files`` deletes what this module decides.
 """
 
 from __future__ import annotations
@@ -54,6 +55,11 @@ def no_video_file_problem(recordings_dir: Path) -> str:
     return f"No video file was found; look in {recordings_dir}."
 
 
+def video_not_moved_problem(video: Path) -> str:
+    """Return the problem that says a save could not move the video into the meeting folder, and where it still is."""
+    return f"The video could not be moved; it is still at {video}."
+
+
 def has_obs_confirmed_the_stop(state: ObsScriptState | None, now: datetime) -> bool:
     """Return whether OBS itself reports, in a report fresh enough to trust, that it is no longer recording.
 
@@ -68,6 +74,25 @@ def has_obs_confirmed_the_stop(state: ObsScriptState | None, now: datetime) -> b
         return False
     state_age_s = now.timestamp() - state.written_at
     return not state.recording and state_age_s <= OBS_STATE_STALE_AFTER_S
+
+
+def is_a_recording_started_by_hand(state: ObsScriptState | None, now: datetime) -> bool:
+    """Return whether a report fresh enough to trust says OBS records, and not because duotape asked it to.
+
+    Someone records by hand in the OBS that refreshes the shared report, which may be an OBS of the user's own: such an
+    OBS is never named, and its recording is never taken for this one's.
+
+    Parameters
+    ----------
+    state
+        OBS's last report, or None when there is none.
+    now
+        The wall clock now, to tell how old the report is.
+    """
+    if state is None:
+        return False
+    state_age_s = now.timestamp() - state.written_at
+    return state.recording and not state.started_by_duotape and state_age_s <= OBS_STATE_STALE_AFTER_S
 
 
 def this_recordings_video(state: ObsScriptState | None, started_at: str) -> Path | None:
@@ -149,31 +174,33 @@ class GivenUpObs:
     """An OBS a video start asked to record, then gave up waiting for and closed: it may have begun recording late.
 
     Its report is a shared file: any OBS that loads the control script rewrites it, such as one the user opens by hand
-    to record the screen once told the video is unavailable. So once this OBS has exited, only the report read just
-    after its exit, its last, is this recording's (``close_a_given_up_obs``).
+    to record the screen once told the video is unavailable. So only the report read just after the start closed this
+    OBS names this recording's video (``close_a_given_up_obs``); a later one may name the user's recording.
 
     Attributes
     ----------
     has_exited
         Whether OBS exited when the start closed it: what ``shutdown()`` returned then.
     report
-        Its backend. Read at the discard only when OBS did not exit, and then only to name the video.
-    video_at_exit
-        After an exit: this recording's video as the report read just after the exit named it; or None.
+        Its backend. Read again at the end only when OBS did not exit, and only to tell what to say of that OBS: never
+        for a file name.
+    video_at_close
+        This recording's video as the report read just after the start closed OBS named it; or None. A discard
+        deletes it only after an exit, and otherwise only names it; a save moves it into the meeting folder.
     """
 
     has_exited: bool
     report: ObsReport
-    video_at_exit: Path | None = None
+    video_at_close: Path | None = None
 
     @property
     def has_a_video_to_delete(self) -> bool:
         """Whether a discard deletes a video of this OBS: only one it named as it exited."""
-        return self.has_exited and self.video_at_exit is not None
+        return self.has_exited and self.video_at_close is not None
 
 
 def close_a_given_up_obs(obs: ObsToClose, *, started_at: str) -> GivenUpObs:
-    """Close an OBS the start asked to record and then gave up on, noting the video its last report names.
+    """Close an OBS the start asked to record and then gave up on, noting the video its report names just after.
 
     Parameters
     ----------
@@ -185,14 +212,13 @@ def close_a_given_up_obs(obs: ObsToClose, *, started_at: str) -> GivenUpObs:
     Returns
     -------
     GivenUpObs
-        Whether OBS exited, and after an exit this recording's video as the report read just after it named it.
+        Whether OBS exited, and this recording's video as the report read just after closing it named it.
     """
     has_exited = obs.shutdown()
-    if not has_exited:
-        return GivenUpObs(has_exited=False, report=obs)
-    # Read once, now: this is the exited OBS's last report, and any later one is another OBS's.
-    video_at_exit = this_recordings_video(obs.read_state(), started_at)
-    return GivenUpObs(has_exited=True, report=obs, video_at_exit=video_at_exit)
+    # Read once, now, whether or not OBS exited: after an exit this is its last report, and any later one may be
+    # another OBS's, such as one the user records the screen in by hand.
+    video_at_close = this_recordings_video(obs.read_state(), started_at)
+    return GivenUpObs(has_exited=has_exited, report=obs, video_at_close=video_at_close)
 
 
 def stop_obs_for_a_discard(
@@ -240,22 +266,19 @@ def stop_obs_for_a_discard(
     )
 
 
-def find_the_video_of_a_given_up_obs(
-    given_up_obs: GivenUpObs, *, started_at: str, recordings_dir: Path
-) -> VideoToDiscard:
+def find_the_video_of_a_given_up_obs(given_up_obs: GivenUpObs, *, recordings_dir: Path) -> VideoToDiscard:
     """Decide what a discard does with the video of an OBS the start asked to record, then gave up on and closed.
 
     OBS may have begun recording after the start stopped waiting, so a short video may be on disk. Only OBS's exit
     when the start closed it confirms that it writes nothing more: its report from the give-up said it had not begun,
-    which says nothing about a recording that began after. After an exit the video is the one noted at the exit, and
-    the report is not read again: by now it may name a recording the user made in an OBS of their own.
+    which says nothing about a recording that began after. The video is the one noted as the start closed OBS, deleted
+    only when OBS exited then and otherwise only named. The report is not read again: by now it may name a recording
+    the user made by hand.
 
     Parameters
     ----------
     given_up_obs
         The OBS the start gave up on.
-    started_at
-        The recording's start, as its status gives it.
     recordings_dir
         Where OBS writes, named when no video is known.
 
@@ -264,11 +287,9 @@ def find_the_video_of_a_given_up_obs(
     VideoToDiscard
         What ``decide_the_video_to_discard`` decides; never nothing, since a video may exist.
     """
-    if given_up_obs.has_exited:
-        video = given_up_obs.video_at_exit
-    else:
-        # OBS did not exit, so whatever its report names now is only named at the end, never deleted.
-        video = this_recordings_video(given_up_obs.report.read_state(), started_at)
     return decide_the_video_to_discard(
-        video, has_obs_confirmed_the_stop=False, has_exited=given_up_obs.has_exited, recordings_dir=recordings_dir
+        given_up_obs.video_at_close,
+        has_obs_confirmed_the_stop=False,
+        has_exited=given_up_obs.has_exited,
+        recordings_dir=recordings_dir,
     )

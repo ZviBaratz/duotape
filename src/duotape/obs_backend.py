@@ -47,6 +47,9 @@ CONTROL_FILES_ERROR = "OBS's control files cannot be written"
 # OBS's log folder, in its configuration folder: it names why OBS refused to record.
 OBS_LOG_DIR_NAME = "logs"
 LEFTOVER_OBS_STILL_OPEN = "the OBS the last recording left open could not be closed — close it to record video"
+# The control script's one error that is no refusal (duotape-control.lua, ``stop_if_supervisor_lost``): it asked OBS to
+# record, then stopped the recording once no heartbeat came, so a short video may exist.
+HEARTBEAT_LOST_ERROR = "supervisor heartbeat lost"
 # OBS is stopped with SIGINT, which runs the same code as its window's close button (save, close the window, then
 # shut libobs down). OBS 32 answers SIGTERM with a bare quit() that shuts libobs down before destroying the window,
 # and segfaults on the way out. It is never sent SIGKILL: a killed OBS offers Safe Mode on its next launch.
@@ -55,6 +58,10 @@ OBS_UNIT_PROPERTIES = ["KillSignal=SIGINT", f"TimeoutStopSec={OBS_EXIT_TIMEOUT_S
 
 class ObsUnavailableError(RuntimeError):
     """Raised when video cannot be recorded; the message is the reason shown to the user."""
+
+
+class ObsRefusedError(ObsUnavailableError):
+    """Raised when the control script refuses a start: it never asked OBS to record, so nothing of it exists."""
 
 
 @dataclass(frozen=True)
@@ -255,8 +262,12 @@ class ObsBackend:
 
         Raises
         ------
+        ObsRefusedError
+            If the control script reports that it refused the start: it refuses before it asks OBS to record (OBS was
+            already recording, or the action is unknown), so nothing of this recording exists.
         ObsUnavailableError
-            If the command cannot be written, OBS reports an error, or it does not start recording in time.
+            If the command cannot be written, OBS does not start recording in time (it may still begin later), or the
+            control script stopped the recording it began because no heartbeat came (``HEARTBEAT_LOST_ERROR``).
         """
         try:
             self.write_heartbeat()
@@ -273,8 +284,12 @@ class ObsBackend:
             raise ObsUnavailableError(
                 f"OBS did not start recording within {timeout_s:.0f} s; OBS's log is in {obs_log_dir}"
             )
+        error_message = f"OBS refused to record: {state.error}"
+        if state.error == HEARTBEAT_LOST_ERROR:
+            # OBS was asked to record and began, so the start gives it up as after a timeout.
+            raise ObsUnavailableError(error_message)
         if state.error:
-            raise ObsUnavailableError(f"OBS refused to record: {state.error}")
+            raise ObsRefusedError(error_message)
 
     def write_heartbeat(self) -> None:
         """Tell the control script the supervisor is alive (it stops a duotape recording when this goes stale)."""

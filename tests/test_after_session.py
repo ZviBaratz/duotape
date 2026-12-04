@@ -262,8 +262,22 @@ def discarded_meeting(tmp_path: Path, paths: RuntimePaths) -> Path:
     return folder
 
 
-def write_discard_status(paths: RuntimePaths, folder: Path, phase: SessionPhase, mode: str = "audio") -> None:
-    status = SessionStatus(phase, mode, "2026-11-30T16:28:00", str(folder), is_discard_requested=True)
+def write_discard_status(
+    paths: RuntimePaths,
+    folder: Path,
+    phase: SessionPhase,
+    mode: str = "audio",
+    *,
+    is_obs_asked_to_record: bool = False,
+) -> None:
+    status = SessionStatus(
+        phase,
+        mode,
+        "2026-11-30T16:28:00",
+        str(folder),
+        is_discard_requested=True,
+        is_obs_asked_to_record=is_obs_asked_to_record,
+    )
     write_status(paths.status_file, status)
 
 
@@ -346,6 +360,45 @@ def test_a_crashed_discard_is_saved_as_cancelled_before_the_files_are_touched(pa
     assert phases_while_locating == [SessionPhase.CANCELLED]
 
 
+@pytest.mark.parametrize(
+    ("is_obs_gone_after_closing", "expected_body"),
+    [
+        (True, f"{CRASHED_DISCARD_NOTE}\n{NO_VIDEO_FILE_FOUND_AFTER_A_CRASH}"),
+        (False, f"{CRASHED_DISCARD_NOTE}\n{OBS_MAY_BE_RECORDING_PROBLEM}\n{NO_VIDEO_FILE_FOUND_AFTER_A_CRASH}"),
+    ],
+    ids=["obs-gone", "obs-left"],
+)
+def test_a_crashed_audio_discard_whose_obs_was_asked_to_record_is_never_clean(
+    paths, discarded_meeting, is_obs_gone_after_closing: bool, expected_body: str
+) -> None:
+    # The start gave OBS up, so the status says audio, but OBS may have begun late: a video of this recording may be
+    # on disk, where only OBS's report, which a crash cannot trust, would say. The end says where to look.
+    write_discard_status(paths, discarded_meeting, SessionPhase.STOPPING, is_obs_asked_to_record=True)
+    events, bodies = run_with_events(paths, is_obs_gone_after_closing=is_obs_gone_after_closing)
+    assert events == ["locate the audio session's video", "close OBS", "notify Discarded, with problems"]
+    assert bodies == [expected_body]
+    assert not discarded_meeting.exists()
+
+
+@pytest.mark.parametrize(
+    ("is_obs_gone_after_closing", "expected_summary", "expected_body"),
+    [
+        (True, "Recording discarded", "Nothing was saved."),
+        (False, "Discarded, with problems", f"{CRASHED_DISCARD_NOTE}\n{OBS_STILL_OPEN_PROBLEM}"),
+    ],
+    ids=["obs-closes", "obs-stays-open"],
+)
+def test_a_crashed_audio_discard_whose_obs_was_never_asked_to_record_names_only_an_obs_left_open(
+    paths, discarded_meeting, is_obs_gone_after_closing: bool, expected_summary: str, expected_body: str
+) -> None:
+    # An OBS in duotape's unit that was never asked to record holds nothing of this recording, but one that does not
+    # close keeps the microphone in use.
+    write_discard_status(paths, discarded_meeting, SessionPhase.STOPPING)
+    events, bodies = run_with_events(paths, is_obs_gone_after_closing=is_obs_gone_after_closing)
+    assert events == ["locate the audio session's video", "close OBS", f"notify {expected_summary}"]
+    assert bodies == [expected_body]
+
+
 def test_a_crash_without_the_discard_flag_is_still_reported_as_unexpected(paths, discarded_meeting) -> None:
     write_status(
         paths.status_file, SessionStatus(SessionPhase.STOPPING, "audio", "2026-11-30T16:28:00", str(discarded_meeting))
@@ -400,9 +453,16 @@ def real_crashed_video(
     )
 
 
-def discard_with_real_video(paths: RuntimePaths, folder: Path, crashed_video: CrashedVideo) -> tuple[str, str]:
-    """Run the after-session step on a crashed video discard; return the notice's summary and body."""
-    write_discard_status(paths, folder, SessionPhase.STOPPING, mode="video")
+def discard_with_real_video(
+    paths: RuntimePaths,
+    folder: Path,
+    crashed_video: CrashedVideo,
+    *,
+    mode: str = "video",
+    is_obs_asked_to_record: bool = False,
+) -> tuple[str, str]:
+    """Run the after-session step on a crashed discard (of a video recording, by default); return the notice."""
+    write_discard_status(paths, folder, SessionPhase.STOPPING, mode=mode, is_obs_asked_to_record=is_obs_asked_to_record)
     notices: list[tuple[str, str]] = []
 
     def notify(summary: str, body: str, *_urgency: object, **_options: object) -> None:
@@ -515,3 +575,47 @@ def test_a_recording_started_by_hand_is_not_said_to_be_a_stuck_obs(paths, discar
     )
     _summary, body = discard_with_real_video(paths, discarded_meeting, crashed_video)
     assert body == f"{CRASHED_DISCARD_NOTE}\n{NO_VIDEO_FILE_FOUND_AFTER_A_CRASH}"
+
+
+# How a crashed audio discard ends when OBS holds nothing of it that can be named: clean when OBS was never asked to
+# record, and otherwise saying where to look, since OBS may have begun late.
+AUDIO_DISCARD_NOTICES_BY_OBS_ASKED = pytest.mark.parametrize(
+    ("is_obs_asked_to_record", "expected_notice"),
+    [
+        (True, ("Discarded, with problems", f"{CRASHED_DISCARD_NOTE}\n{NO_VIDEO_FILE_FOUND_AFTER_A_CRASH}")),
+        (False, ("Recording discarded", "Nothing was saved.")),
+    ],
+    ids=["asked-to-record", "never-asked"],
+)
+
+
+@AUDIO_DISCARD_NOTICES_BY_OBS_ASKED
+def test_a_crashed_audio_discard_never_deletes_or_names_the_video_obs_reports(
+    paths, discarded_meeting, is_obs_asked_to_record: bool, expected_notice: tuple[str, str]
+) -> None:
+    # In an audio session OBS's report may be from an OBS the user opened by hand on duotape's scene collection, and
+    # the crash lost the report read as the start closed the given-up OBS: the video it names now, even one written
+    # during the session, is never taken for this recording's.
+    reported_video = an_obs_video(discarded_meeting, seconds_from_start=SECONDS_INTO_THE_DISCARDED_SESSION)
+    crashed_video = real_crashed_video(paths, last_recording=str(reported_video), is_recording=False)
+    notice = discard_with_real_video(
+        paths, discarded_meeting, crashed_video, mode="audio", is_obs_asked_to_record=is_obs_asked_to_record
+    )
+    assert notice == expected_notice
+    assert reported_video.read_bytes() == b"video"
+    assert not paths.obs_command_file.exists()  # nothing is asked of that OBS
+
+
+@AUDIO_DISCARD_NOTICES_BY_OBS_ASKED
+def test_an_obs_recording_by_hand_is_never_named_by_a_crashed_audio_discard(
+    paths, discarded_meeting, is_obs_asked_to_record: bool, expected_notice: tuple[str, str]
+) -> None:
+    # Closing an OBS that records is refused, and a recording someone else started is not this session's: that OBS is
+    # said neither to be recording nor to be left open.
+    crashed_video = real_crashed_video(
+        paths, last_recording="", is_recording=True, is_started_by_duotape=False, is_obs_gone_after_closing=False
+    )
+    notice = discard_with_real_video(
+        paths, discarded_meeting, crashed_video, mode="audio", is_obs_asked_to_record=is_obs_asked_to_record
+    )
+    assert notice == expected_notice

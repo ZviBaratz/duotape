@@ -62,6 +62,7 @@ from duotape.obs_backend import (
     OBS_STATE_STALE_AFTER_S,
     OBS_WINDOW_SETTLE_S,
     ObsBackend,
+    ObsRefusedError,
     ObsUnavailableError,
 )
 from duotape.obs_stop import (
@@ -72,8 +73,10 @@ from duotape.obs_stop import (
     close_a_given_up_obs,
     find_the_video_of_a_given_up_obs,
     has_obs_confirmed_the_stop,
+    is_a_recording_started_by_hand,
     no_video_file_problem,
     stop_obs_for_a_discard,
+    video_not_moved_problem,
 )
 from duotape.package_data import (
     ICON_APP,
@@ -94,6 +97,7 @@ from duotape.recording_folder import (
     create_recording_folder,
     move_video_into_meeting_folder,
     recording_file,
+    rename_video_into_meeting_folder,
 )
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_control import serve_session_control
@@ -315,9 +319,9 @@ class SessionSupervisor:
         self._devices: ResolvedDevices | None = None
         self._recorder: Any = None
         self._obs: Any = None
-        # Set just before OBS is asked to record: from then on a video may appear, even after the start gives up.
-        self._was_obs_asked_to_record = False
-        # An OBS asked to record, then given up and closed by the start: a discard still looks for its video.
+        # Whether OBS was asked to record is kept in the status (``is_obs_asked_to_record``), where a crash leaves it.
+        # An OBS asked to record, then given up and closed by the start: the end still looks for its video, which a
+        # discard deletes or names and a save collects.
         self._given_up_obs: GivenUpObs | None = None
         self._is_video_active = False
         # True from the "Starting the video…" notice until the video start returns: a lost tray brings the notice back.
@@ -647,32 +651,80 @@ class SessionSupervisor:
                 self._show_the_stopping_state()
                 self._close_unused_obs()
                 return ""
-            self._was_obs_asked_to_record = True
+            self._note_whether_obs_was_asked_to_record(True)
             obs.start_recording(desktop_device, mic_device)
+        except ObsRefusedError as err:
+            # The control script refused without asking OBS to record, so OBS holds nothing of this recording: it is
+            # closed as an OBS never asked to record, and its report, which names someone else's recording, is never
+            # read for this one.
+            self._note_whether_obs_was_asked_to_record(False)
+            return self._give_the_video_up(err)
         except ObsUnavailableError as err:
-            LOGGER.warning("video unavailable: %s", err)
-            if self._is_stop_requested:
-                # The polls have usually shown the stop already; this covers a start that failed before its first one.
-                self._show_the_stopping_state()
-            self._close_unused_obs()
-            return str(err)
+            return self._give_the_video_up(err)
         self._is_video_active = True
         return ""
 
+    def _note_whether_obs_was_asked_to_record(self, is_asked: bool) -> None:
+        """Write to the status whether OBS was asked to record: before it is asked, or back once the script refused.
+
+        From the ask on, a video may appear even after the start gives up, while the mode says audio. Written before
+        the ask, so that after a crash the after-session step looks at OBS before it calls a discard clean.
+
+        Parameters
+        ----------
+        is_asked
+            True just before OBS is asked to record; False when the control script refused without asking it.
+        """
+        if self._status is None:
+            return
+        self._status.is_obs_asked_to_record = is_asked
+        self._write_status()
+
+    def _give_the_video_up(self, reason: ObsUnavailableError) -> str:
+        """Close the OBS of a video start that failed, and return why the video is unavailable.
+
+        Parameters
+        ----------
+        reason
+            What made the start give the video up.
+
+        Returns
+        -------
+        str
+            Why video is unavailable, as the "Recording" notification and the status say it.
+        """
+        LOGGER.warning("video unavailable: %s", reason)
+        if self._is_stop_requested:
+            # The polls have usually shown the stop already; this covers a start that failed before its first one.
+            self._show_the_stopping_state()
+        self._close_unused_obs()
+        return str(reason)
+
     def _close_unused_obs(self) -> None:
-        """Close the OBS of a video start that was given up, and forget it, so the stop has no video to finish.
+        """Close the OBS of a video start that was given up, and keep only what the end needs to know of it.
 
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
-        given-up OBS, with whether it exited and, if it did, the video its last report named, so that a discard can
-        still find that video (``_stop_the_discards_video``).
+        given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end
+        can still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
+        (``_collect_the_late_video``).
+
+        An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
+        start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
+        names it, saved or discarded, with ``OBS_STILL_OPEN_PROBLEM``: the next start closes it. It is not named while
+        a fresh report says someone records by hand, as when the script refused because OBS was already recording: the
+        OBS that refreshes the report may be the user's own, as the after-session step also holds. Only an OBS this
+        start launched in duotape's unit is closed here (``ObsBackend.shutdown``); an OBS of the user's own is never
+        touched.
         """
         if self._obs is None:
             return
         status = self._status
-        if self._was_obs_asked_to_record and status is not None:
+        if status is not None and status.is_obs_asked_to_record:
             self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
-        else:
-            self._obs.shutdown()
+        elif not self._obs.shutdown():
+            is_recording_by_hand = is_a_recording_started_by_hand(self._obs.read_state(), self._dependencies.now())
+            if not is_recording_by_hand:
+                self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
         self._obs = None
 
     @contextmanager
@@ -1276,9 +1328,7 @@ class SessionSupervisor:
                 self._obs, started_at=started_at, recordings_dir=recordings_dir, now=self._dependencies.now
             )
         if self._given_up_obs is not None:
-            return find_the_video_of_a_given_up_obs(
-                self._given_up_obs, started_at=started_at, recordings_dir=recordings_dir
-            )
+            return find_the_video_of_a_given_up_obs(self._given_up_obs, recordings_dir=recordings_dir)
         return VideoToDiscard()
 
     def _delete_the_recordings_files(self, video_to_discard: VideoToDiscard) -> DiscardOutcome:
@@ -1489,7 +1539,14 @@ class SessionSupervisor:
             return None
 
     def _stop_video(self) -> None:
-        """Stop OBS's recording, collect its file into the meeting folder, and close OBS."""
+        """Stop OBS's recording, collect its file into the meeting folder, and close OBS.
+
+        After a start that gave OBS up there is no OBS to stop, but OBS may have begun late: its video is collected
+        instead (``_collect_the_late_video``).
+        """
+        if self._given_up_obs is not None:
+            self._collect_the_late_video(self._given_up_obs)
+            return
         if self._obs is None or self._folder is None:
             return
         obs_file = self._obs.stop_recording()
@@ -1510,7 +1567,63 @@ class SessionSupervisor:
             # Across filesystems a move is a copy, which has to wait until OBS has let go of the file.
             self._video_file = self._move_into_meeting_folder(video_file)
         if video_file is not None and self._video_file is None:
-            self._stop_problems.append(f"The video could not be moved; it is still at {video_file}.")
+            self._stop_problems.append(video_not_moved_problem(video_file))
+
+    def _collect_the_late_video(self, given_up_obs: GivenUpObs) -> None:
+        """Collect the video an OBS began after the start gave it up, and say what is left of that OBS.
+
+        The video is a short clip: once the start gave up no heartbeat came, so the control script stopped the
+        recording within 15 s, unless OBS's exit ended it sooner. Only the video OBS's report named just after the
+        start closed it is collected (``obs_stop.close_a_given_up_obs``): a later report may name a recording the user
+        made by hand. An OBS that exited then writes nothing more, so its video is moved like any video. An OBS that
+        did not exit may still hold its file, so its video is only renamed into the meeting folder (safe while OBS has
+        it open), never copied, and the end names that OBS unless someone records in it by hand
+        (``_name_the_given_up_obs_left_open``). A video that cannot be moved is named where it is. Nothing of OBS's is
+        collected when it named nothing of this recording's.
+
+        The video collected holds only the seconds OBS recorded late, so it is never taken for the recording (it is not
+        ``_video_file``): it is never transcribed, and never makes an end without audio a save.
+
+        Parameters
+        ----------
+        given_up_obs
+            The OBS the start asked to record, then gave up on and closed.
+        """
+        if self._folder is None:
+            return
+        video_at_close = given_up_obs.video_at_close
+        # Gone since the start closed OBS (the user deleted it, say): there is nothing left to collect or to name.
+        late_video = video_at_close if video_at_close is not None and video_at_close.exists() else None
+        collected_video: Path | None = None
+        if late_video is not None and given_up_obs.has_exited:
+            collected_video = self._move_into_meeting_folder(late_video)
+        elif late_video is not None:
+            collected_video = rename_video_into_meeting_folder(late_video, self._folder)
+        if not given_up_obs.has_exited:
+            self._name_the_given_up_obs_left_open(given_up_obs)
+        if late_video is not None and collected_video is None:
+            self._stop_problems.append(video_not_moved_problem(late_video))
+
+    def _name_the_given_up_obs_left_open(self, given_up_obs: GivenUpObs) -> None:
+        """Say that the given-up OBS, which did not exit, could not be closed, or first that it may still be recording.
+
+        Its report is read now only to choose between the two: it may still be recording unless a fresh report
+        confirms the stop. Neither is said while a fresh report says someone records by hand: the OBS that refreshes
+        it may be the user's own.
+
+        Parameters
+        ----------
+        given_up_obs
+            The OBS the start asked to record, then gave up on and closed, and that did not exit.
+        """
+        state = given_up_obs.report.read_state()
+        now = self._dependencies.now()
+        if is_a_recording_started_by_hand(state, now):
+            return
+        if has_obs_confirmed_the_stop(state, now):
+            self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
+        else:
+            self._stop_problems.insert(0, OBS_MAY_BE_RECORDING_PROBLEM)
 
     def _has_obs_confirmed_the_stop(self) -> bool:
         """Return whether OBS itself reports, in a fresh report, that it is no longer recording."""
