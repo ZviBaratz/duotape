@@ -30,11 +30,12 @@ command line or the configuration, and says so here.
   folder"), instead of doing nothing.
 - A discard after OBS refused to record says "Recording discarded", instead of "No video file was found" or "OBS may
   still be recording": OBS recorded nothing for the meeting, and a video its report names, someone else's, is no
-  longer deleted or named. A discard that a crash interrupted after OBS began recording too late, once the recording
-  had gone on audio only, no longer says "Recording discarded" while OBS's short late video may be left: it says where
-  to look. An OBS duotape started that recorded nothing for the meeting (it refused, or the stop came while it loaded)
-  and does not close is now named when the recording is saved or discarded ("OBS could not be closed"), since it
-  keeps the microphone in use.
+  longer deleted or named. When OBS began recording too late, once the recording had gone on audio only, saving moves
+  that short video into the meeting folder instead of leaving it where OBS wrote it, unmentioned; and a discard that a
+  crash interrupted no longer says "Recording discarded" while the video may be left: it says where to look. Once a
+  recording has gone on audio only, an OBS duotape started that does not close is now named when the recording is
+  saved or discarded ("OBS could not be closed", or first "OBS may still be recording"), even one that recorded
+  nothing for the meeting (it refused, or the stop came while it loaded), since it keeps the microphone in use.
 
 ## [0.1.0] - 2026-12-03
 

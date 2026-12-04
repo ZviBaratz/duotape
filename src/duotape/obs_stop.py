@@ -1,9 +1,10 @@
 """OBS at the end of a recording: whether its stop is confirmed, what to say when it is not, and a discard's video.
 
-The save path (``Session._stop_video``) and a discard share the sentences and the test of a confirmed stop. A discard
-never moves or copies the video: it is deleted where OBS wrote it once OBS has stopped (it handed the video back, its
-fresh report says it stopped, or it exited), and only named while OBS may still be writing it. Nothing here moves,
-copies or deletes a file; ``discard.delete_recording_files`` deletes what this module decides.
+The save path (``Session._stop_video``, and ``Session._collect_the_late_video`` for an OBS the start gave up on) and
+a discard share the sentences and the test of a confirmed stop. A discard never moves or copies the video: it is
+deleted where OBS wrote it once OBS has stopped (it handed the video back, its fresh report says it stopped, or it
+exited), and only named while OBS may still be writing it. Nothing here moves, copies or deletes a file;
+``discard.delete_recording_files`` deletes what this module decides.
 """
 
 from __future__ import annotations
@@ -52,6 +53,11 @@ class ObsToStop(ObsToClose, Protocol):
 def no_video_file_problem(recordings_dir: Path) -> str:
     """Return the problem that says no video file was found, and where to look for one (OBS writes there)."""
     return f"No video file was found; look in {recordings_dir}."
+
+
+def video_not_moved_problem(video: Path) -> str:
+    """Return the problem that says a save could not move the video into the meeting folder, and where it still is."""
+    return f"The video could not be moved; it is still at {video}."
 
 
 def has_obs_confirmed_the_stop(state: ObsScriptState | None, now: datetime) -> bool:
@@ -157,7 +163,8 @@ class GivenUpObs:
     has_exited
         Whether OBS exited when the start closed it: what ``shutdown()`` returned then.
     report
-        Its backend. Read at the discard only when OBS did not exit, and then only to name the video.
+        Its backend. Read at the end only when OBS did not exit: a discard then only names the video it names, and a
+        save only renames that video into the meeting folder.
     video_at_exit
         After an exit: this recording's video as the report read just after the exit named it; or None.
     """
