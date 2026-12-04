@@ -142,6 +142,32 @@ def harness(tmp_path: Path) -> Harness:
     return Harness(tmp_path)
 
 
+class CallingBackHarness(Harness):
+    """A harness whose tray calls back while it is built: it asks for the menu, loses and regains a host, is clicked."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.menu_while_built: list[MenuItem] = []
+        super().__init__(tmp_path)
+
+    def _make_tray(self, on_menu_item, on_host_lost, on_host_returned, refresh_menu) -> FakeTray:
+        tray = super()._make_tray(on_menu_item, on_host_lost, on_host_returned, refresh_menu)
+        self.menu_while_built = list(refresh_menu())
+        on_host_lost()
+        on_host_returned()
+        on_menu_item(START_CONFIGURED_ITEM_ID)
+        return tray
+
+
+def test_the_tray_may_call_back_while_the_resident_is_built(tmp_path: Path) -> None:
+    # A tray icon may be asked for its menu (a host's AboutToShow) as soon as it exists: the resident must be whole by
+    # then. A click before the first show does nothing, as any click while hidden.
+    harness = CallingBackHarness(tmp_path)
+    assert harness.menu_while_built[0].label == "Not recording"
+    assert harness.started == []
+    harness.resident.start("inactive")
+    assert harness.tray.is_shown()
+
+
 def test_a_resident_started_during_a_session_stays_hidden(harness: Harness) -> None:
     harness.resident.start("active")
     assert harness.count("tray.show") == 0
@@ -534,8 +560,13 @@ def test_a_removed_launcher_says_so_and_quits(harness: Harness) -> None:
     assert harness.quits == [0]
 
 
-def test_no_click_on_the_icon_starts_a_recording(harness: Harness) -> None:
+@pytest.mark.parametrize("is_obs_set_up", [False, True], ids=["one-start-mode", "two-start-modes"])
+def test_no_click_on_the_icon_starts_a_recording(harness: Harness, is_obs_set_up: bool) -> None:
+    # With OBS set up the menu offers a second start mode, which an unknown id must not start either.
+    harness.is_obs_set_up = is_obs_set_up
     harness.resident.start("inactive")
+    is_video_offered = VIDEO_START_LABEL in harness.tray.menu_labels[-1]
+    assert is_video_offered == is_obs_set_up  # the case has the number of start modes its id names
     for unknown_id in (0, 1, 99, 1000):
         harness.tray.on_menu_item(unknown_id)
     assert harness.started == []

@@ -32,6 +32,8 @@ TEST_CALL_TIMEOUT_MS = 200
 NO_SYSTEMD_BUS_ADDRESS = "unix:path=/nonexistent/duotape-test-bus"
 # What the bus answers a call to a name nobody owns, as while a user manager re-executes.
 MANAGER_MISSING_ERRORS = ["org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner"]
+# What the bus answers when the manager's reply never came: no answer, so the state is unknown.
+NO_REPLY_ERROR = "org.freedesktop.DBus.Error.NoReply"
 # A fake user manager. Its arguments are the bus address, each unit that exists at the start as ``name=state``, and
 # optionally ``slow=subscribe``, ``slow=getunit`` or ``slow=get`` (see ``slow`` below) and
 # ``getunit_error=<D-Bus error name>`` (see ``fail-getunit`` below). Like systemd, it keeps a set of subscribed clients
@@ -674,6 +676,44 @@ def wait_for_one_more_recheck(reports: Reports) -> Callable[[], bool]:
 def wait_for_one_more_session_report(reports: Reports) -> Callable[[], bool]:
     count_before = len(reports.session_states)
     return lambda: len(reports.session_states) > count_before
+
+
+def test_a_signal_that_carries_the_state_resets_the_count_of_unknown_reads(
+    fake_systemd_factory: Callable[..., subprocess.Popen[str]],
+    make_watch: Callable[..., UnitWatch],
+    reports: Reports,
+    two_unknown_reads_are_enough: None,
+) -> None:
+    # systemd said "active" between two rechecks it did not answer: taken for the cap, the second would show the idle
+    # icon beside the recording's own. (A GetUnit that fails at once stands for one that got no answer in time.)
+    fake_systemd = fake_systemd_factory(f"{SESSION_UNIT_NAME}=active")
+    assert make_watch(recheck_interval_s=1).start() == "active"
+    send_command(fake_systemd, f"fail-getunit {NO_REPLY_ERROR}")
+    serve_main_loop(wait_for_one_more_recheck(reports), 3)
+    send_command(fake_systemd, f"state {SESSION_UNIT_NAME} active")
+    serve_main_loop(lambda: reports.session_states == ["active"], 3)
+    serve_main_loop(wait_for_one_more_recheck(reports), 3)
+    assert reports.session_states == ["active"]
+
+
+def test_a_removal_signal_resets_the_count_of_unknown_reads(
+    fake_systemd_factory: Callable[..., subprocess.Popen[str]],
+    make_watch: Callable[..., UnitWatch],
+    reports: Reports,
+    two_unknown_reads_are_enough: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # UnitRemoved is systemd's answer too: the next unanswered recheck is the first of a new run, not the cap.
+    caplog.set_level("WARNING", logger="duotape.unit_watch")
+    fake_systemd = fake_systemd_factory(f"{SESSION_UNIT_NAME}=active")
+    assert make_watch(recheck_interval_s=1).start() == "active"
+    send_command(fake_systemd, f"fail-getunit {NO_REPLY_ERROR}")
+    serve_main_loop(wait_for_one_more_recheck(reports), 3)
+    send_command(fake_systemd, f"remove {SESSION_UNIT_NAME}")
+    serve_main_loop(lambda: reports.session_states == ["inactive"], 3)
+    serve_main_loop(wait_for_one_more_recheck(reports), 3)
+    assert reports.session_states == ["inactive"]
+    assert not [record for record in caplog.records if "rechecks in a row" in record.getMessage()]
 
 
 def test_a_trouble_warning_is_logged_once_per_outage(

@@ -4,22 +4,30 @@ import os
 import pwd
 import re
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from duotape.call_guard import SoftCapAutoStop
 from duotape.config import (
+    CONFIG_ENV_VAR,
     DEFAULT_CONFIG_TEMPLATE,
     ConfigError,
+    default_config_path,
     default_recordings_dir,
     default_transcriber_home,
     load_settings,
     settings_from_mapping,
+    xdg_config_home,
+    xdg_data_home,
 )
 
 MULTILINGUAL_MODEL_FILE_NAME = "ggml-large-v3-turbo.bin"
 SUITE_HOME_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+# A variable that is unset, and one set to an empty string, which the XDG specification says to treat as unset.
+UNSET_VARIABLE_VALUES = [None, ""]
+UNSET_VARIABLE_IDS = ["unset", "empty"]
 
 
 def test_the_suite_runs_in_a_private_home_folder() -> None:
@@ -32,6 +40,59 @@ def test_the_suite_runs_in_a_private_home_folder() -> None:
     for variable in SUITE_HOME_VARIABLES:
         assert Path(os.environ[variable]).is_relative_to(test_home), variable
     assert default_recordings_dir().is_relative_to(test_home)
+
+
+def test_the_suite_runs_without_duotape_config() -> None:
+    # conftest.py unsets it for the run: a developer's own would point every config read at their real config file.
+    assert CONFIG_ENV_VAR not in os.environ
+    assert default_config_path().is_relative_to(Path(os.environ["HOME"]))
+
+
+def unset_variable(monkeypatch: pytest.MonkeyPatch, variable: str, unset_value: str | None) -> None:
+    """Remove ``variable`` from the environment (``unset_value`` None), or set it to an empty string."""
+    if unset_value is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, unset_value)
+
+
+@pytest.mark.parametrize("unset_value", UNSET_VARIABLE_VALUES, ids=UNSET_VARIABLE_IDS)
+@pytest.mark.parametrize(
+    ("read_folder", "variable", "folder_in_home"),
+    [(xdg_config_home, "XDG_CONFIG_HOME", (".config",)), (xdg_data_home, "XDG_DATA_HOME", (".local", "share"))],
+    ids=["config", "data"],
+)
+def test_an_unset_xdg_folder_falls_back_to_its_place_in_the_home_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_folder: Callable[[], Path],
+    variable: str,
+    folder_in_home: tuple[str, ...],
+    unset_value: str | None,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    unset_variable(monkeypatch, variable, unset_value)
+    assert read_folder() == tmp_path.joinpath(*folder_in_home)
+
+
+@pytest.mark.parametrize("unset_value", UNSET_VARIABLE_VALUES, ids=UNSET_VARIABLE_IDS)
+def test_without_duotape_config_the_config_file_is_in_the_config_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unset_value: str | None
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    unset_variable(monkeypatch, CONFIG_ENV_VAR, unset_value)
+    assert default_config_path() == tmp_path / ".config" / "duotape" / "config.toml"
+
+
+def test_without_xdg_config_home_the_documents_folder_is_read_from_the_home_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Most desktops leave XDG_CONFIG_HOME unset: user-dirs.dirs is then in ~/.config.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    write_user_dirs(tmp_path / ".config", 'XDG_DOCUMENTS_DIR="$HOME/Dokumente"')
+    assert default_recordings_dir() == tmp_path / "Dokumente" / "Recordings"
 
 
 @pytest.mark.parametrize("removed_key", ["bluetooth_call_mode", "restore_after_stop"])

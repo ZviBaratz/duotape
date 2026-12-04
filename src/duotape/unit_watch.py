@@ -9,8 +9,9 @@ says there is no unit or no bus means ``inactive``. So does one that says there 
 Later, a manager missing from the bus is taken for one that re-executes (``daemon-reexec``, an upgrade of systemd)
 and comes back with the session still running, whether ``GetUnit`` or a ``Subscribe`` made again finds it missing.
 That error, and any other, such as a timeout, means the state is unknown: nothing is reported and every subscription
-stays, until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row have not got an answer. PyGObject is imported only
-through ``session_bus.load_gio``.
+stays, until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row have not got an answer. A read that gets one, and a
+signal that carries the session's state (``PropertiesChanged``, ``UnitRemoved``), start that count again. PyGObject is
+imported only through ``session_bus.load_gio``.
 """
 
 from __future__ import annotations
@@ -26,13 +27,13 @@ from duotape.systemd_units import SESSION_UNIT, TRANSCRIBE_UNIT_PREFIX
 LOGGER = logging.getLogger(__name__)
 
 SESSION_STATE_RECHECK_S = 30
-# What ``start`` returns when systemd did not answer: a state that keeps the resident hidden until the first good read,
-# or until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row got no answer (then ``inactive`` is reported). A resident
+# What ``start`` returns when systemd did not answer: a state that keeps the resident hidden until the first good read
+# or signal, or until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row got no answer (then ``inactive``). A resident
 # that showed on a read that merely timed out could sit beside the recording's own icon.
 STATE_WHEN_UNKNOWN_AT_START = "activating"
 # What an unanswered state does to the resident, which hides while the session runs: after this many rechecks in a row
 # that got no answer (a manager away while it re-executes counts as none), the watch gives up waiting and reports
-# ``inactive`` (with a warning).
+# ``inactive`` (with a warning). An answer between them, from a read or a signal that carries the state, ends the row.
 UNKNOWN_READS_BEFORE_INACTIVE = 4
 INACTIVE_STATE = "inactive"
 UNIT_SUFFIX = ".service"
@@ -96,7 +97,8 @@ class UnitWatch:
     bus at the first read. A read that gets no answer (a timeout, ``NoReply``, any other error), and a later
     ``Subscribe`` or ``GetUnit`` that finds no manager (one re-executing), report nothing and keep every
     subscription; the next recheck reads again. After ``UNKNOWN_READS_BEFORE_INACTIVE`` such rechecks in a
-    row, ``inactive`` is reported.
+    row, ``inactive`` is reported; a read that gets an answer, or a signal that carries the session's state, starts the
+    count again.
 
     Parameters
     ----------
@@ -403,8 +405,12 @@ class UnitWatch:
         """Read the session's state through ``GetUnit`` and report it; report nothing when systemd did not answer."""
         state = self._read_session_state(is_first_read=False)
         if state is not None:
-            self._unknown_reads_in_a_row = 0
-            self._on_session_state(state)
+            self._report_answered_state(state)
+
+    def _report_answered_state(self, state: str) -> None:
+        """Report a state systemd gave, in a read's answer or a signal, and start the count of unknown reads again."""
+        self._unknown_reads_in_a_row = 0
+        self._on_session_state(state)
 
     def _on_unit_new(
         self, _connection: Any, _sender: str, _path: str, _interface: str, _signal: str, parameters: Any
@@ -432,6 +438,8 @@ class UnitWatch:
     ) -> None:
         """Handle ``UnitRemoved``: the session unit's removal reports ``inactive``; a transcription is reported.
 
+        The removal is systemd's answer, so it ends a run of rechecks that got none.
+
         Parameters
         ----------
         parameters
@@ -442,7 +450,7 @@ class UnitWatch:
         unit_name, _unit_path = parameters.unpack()
         if unit_name == SESSION_UNIT_NAME:
             self._drop_session_properties_subscription()
-            self._on_session_state(INACTIVE_STATE)
+            self._report_answered_state(INACTIVE_STATE)
         elif _is_transcription_unit(unit_name):
             self._on_transcriptions()
 
@@ -451,7 +459,8 @@ class UnitWatch:
     ) -> None:
         """Handle ``PropertiesChanged`` on the session unit: report a changed ``ActiveState``.
 
-        A state listed as invalidated is read again through ``GetUnit``, never with ``Get`` on the signal's path.
+        A changed state is systemd's answer, so it ends a run of rechecks that got none. A state listed as invalidated
+        is read again through ``GetUnit``, never with ``Get`` on the signal's path.
 
         Parameters
         ----------
@@ -462,6 +471,6 @@ class UnitWatch:
             return
         _changed_interface, changed_properties, invalidated_properties = parameters.unpack()
         if ACTIVE_STATE_PROPERTY in changed_properties:
-            self._on_session_state(changed_properties[ACTIVE_STATE_PROPERTY])
+            self._report_answered_state(changed_properties[ACTIVE_STATE_PROPERTY])
         elif ACTIVE_STATE_PROPERTY in invalidated_properties:
             self._report_session_state_now()

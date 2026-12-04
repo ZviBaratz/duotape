@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from duotape.config import CONFIG_ENV_VAR
 from duotape.pipewire_graph import PipeWireGraph, parse_pw_dump
 from fake_desktop_tools import trial_desktop, without_desktop_tools  # noqa: F401 (fixtures for every test module)
 from private_bus import private_bus_address, service_dir  # noqa: F401 (fixtures for every test module)
@@ -23,17 +24,20 @@ TEST_HOME_LOCATIONS = {
     "XDG_DATA_HOME": (".local", "share"),
     "XDG_STATE_HOME": (".local", "state"),
 }
+# Variables the suite runs without: a developer's ``DUOTAPE_CONFIG`` would point every config read at their own file.
+VARIABLES_UNSET_DURING_TESTS = (CONFIG_ENV_VAR,)
 # The values the variables had before the run (None when unset), and the private home folder, for pytest_unconfigure.
-_original_home_variables: dict[str, str | None] = {}
+_original_variables: dict[str, str | None] = {}
 _test_home_folders: list[Path] = []
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Point the home folder and the XDG base folders at a fresh private folder, before any test module is imported.
+    """Point the home folder and the XDG base folders at a fresh private folder, and unset ``DUOTAPE_CONFIG``.
 
-    No test then reads or writes the real ones: ``user-dirs.dirs``, the recordings folder, whisper.cpp's files under
-    the data folder. A fixture would come too late: ``test_doctor`` builds ``Settings`` at import. ``TMPDIR`` and
-    ``PATH`` are left alone, so pytest's temporary folders and the tools on ``PATH`` stay where they are.
+    This runs before any test module is imported, so no test reads or writes the real ones: ``user-dirs.dirs``, the
+    config file, the recordings folder, whisper.cpp's files under the data folder. A fixture would come too late:
+    ``test_doctor`` builds ``Settings`` at import. ``TMPDIR`` and ``PATH`` are left alone, so pytest's temporary folders
+    and the tools on ``PATH`` stay where they are.
 
     Parameters
     ----------
@@ -43,8 +47,10 @@ def pytest_configure(config: pytest.Config) -> None:
     test_home = Path(tempfile.mkdtemp(prefix=TEST_HOME_PREFIX))  # owner-only, as mkdtemp makes it
     _test_home_folders.append(test_home)
     for variable, parts in TEST_HOME_LOCATIONS.items():
-        _original_home_variables[variable] = os.environ.get(variable)
+        _original_variables[variable] = os.environ.get(variable)
         os.environ[variable] = str(test_home.joinpath(*parts))
+    for variable in VARIABLES_UNSET_DURING_TESTS:
+        _original_variables[variable] = os.environ.pop(variable, None)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -55,12 +61,12 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     config
         pytest's configuration (unused).
     """
-    for variable, original_value in _original_home_variables.items():
+    for variable, original_value in _original_variables.items():
         if original_value is None:
             os.environ.pop(variable, None)
         else:
             os.environ[variable] = original_value
-    _original_home_variables.clear()
+    _original_variables.clear()
     for test_home in _test_home_folders:
         shutil.rmtree(test_home, ignore_errors=True)
     _test_home_folders.clear()
