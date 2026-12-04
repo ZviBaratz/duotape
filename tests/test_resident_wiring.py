@@ -4,8 +4,10 @@ The systemd watch (``UnitWatch``) follows the fake user manager of ``test_unit_w
 decides from what the watch reports, and its icon (a real ``TrayIcon``) registers with the fake tray watcher of
 ``test_tray``. ``run_resident`` itself is not run: it connects to the session bus, installs SIGINT and SIGTERM handlers
 in the test process and blocks in its own main loop. So ``start_tray_app`` below wires the three the way it does (the
-watch reports to the resident, and the resident starts from the watch's first read), with the private bus's address as
-the only difference, and fakes for the resident's other dependencies.
+watch reports to the resident, and the resident starts from the watch's first read). It differs in the private bus's
+address, the icon folder and first export number of ``test_tray``'s ``make_tray`` (not ``ICONS_DIR`` and the number
+taken from the environment), and fakes for the resident's other dependencies. A change inside ``run_resident`` itself
+is therefore not caught here.
 """
 
 from __future__ import annotations
@@ -109,39 +111,49 @@ def make_resident(bus_address: str, recordings_dir: Path, trays: list[Any]) -> T
     )
 
 
+def stop_fake_systemd(process: subprocess.Popen[str]) -> None:
+    """Close the fake user manager's standard input, then stop it, as ``test_unit_watch``'s factory does."""
+    if process.stdin is not None:
+        process.stdin.close()
+    stop_process(process)
+
+
 @pytest.fixture
 def start_tray_app(private_bus_address: str, tmp_path: Path) -> Iterator[Callable[..., TrayApp]]:
     """Return a function that starts the fakes, then the tray app wired as ``run_resident`` wires it.
 
     Its arguments are the units the fake user manager has at the start, as ``name=state``.
     """
-    started_apps: list[TrayApp] = []
+    # Each part is recorded as soon as it exists, so that a start that fails half-way still stops what it started.
+    fake_systemds: list[subprocess.Popen[str]] = []
+    tray_watchers: list[subprocess.Popen[str]] = []
+    watches: list[UnitWatch] = []
     trays: list[Any] = []
 
     def start(*units: str) -> TrayApp:
         fake_systemd = start_fake_systemd(private_bus_address, *units)
+        fake_systemds.append(fake_systemd)
         # The desktop's tray watcher runs before the tray app starts.
         tray_watcher = start_watcher(private_bus_address, has_host=True)
+        tray_watchers.append(tray_watcher)
         resident = make_resident(private_bus_address, tmp_path / "recordings", trays)
         # The wiring run_resident makes: the watch reports to the resident, which starts from the watch's first read.
         watch = UnitWatch(
             resident.on_session_state, resident.on_transcriptions_changed, bus_address=private_bus_address
         )
-        app = TrayApp(resident, watch, fake_systemd, tray_watcher)
-        started_apps.append(app)
+        watches.append(watch)
         resident.start(watch.start())
-        return app
+        return TrayApp(resident, watch, fake_systemd, tray_watcher)
 
     yield start
-    for app in started_apps:
-        app.watch.stop()
+    for watch in watches:
+        watch.stop()
     for tray in trays:
         tray.hide()
-    for app in started_apps:
-        stop_watcher(app.tray_watcher)
-        assert app.fake_systemd.stdin is not None
-        app.fake_systemd.stdin.close()
-        stop_process(app.fake_systemd)
+    for tray_watcher in tray_watchers:
+        stop_watcher(tray_watcher)
+    for fake_systemd in fake_systemds:
+        stop_fake_systemd(fake_systemd)
 
 
 @pytest.fixture
