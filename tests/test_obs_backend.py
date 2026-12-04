@@ -9,6 +9,7 @@ import pytest
 
 from duotape.config import Settings
 from duotape.obs_backend import (
+    HEARTBEAT_LOST_ERROR,
     OBS_EXIT_TIMEOUT_S,
     POLL_INTERVAL_S,
     ObsBackend,
@@ -18,6 +19,7 @@ from duotape.obs_backend import (
 )
 from duotape.obs_encoder import SOFTWARE_ENCODER, EncoderChoice
 from duotape.obs_setup import write_meeting_profile
+from duotape.package_data import OBS_CONTROL_SCRIPT
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import UnitError
 
@@ -34,6 +36,7 @@ class FakeObsScript:
         load_after_s: float = 0.0,
         records: bool = True,
         refuses_with: str = "",
+        stops_with: str = "",
     ) -> None:
         self.paths = paths
         self.loads = loads
@@ -41,6 +44,9 @@ class FakeObsScript:
         self.records = records
         # Non-empty plays a script that refuses the start with this error, without asking OBS to record.
         self.refuses_with = refuses_with
+        # Non-empty plays a script that asked OBS to record, then stopped the recording with this error before the
+        # start saw it begin.
+        self.stops_with = stops_with
         self.load_after_s = load_after_s
         self.recording_path = recording_path
         self.now_s = 0.0
@@ -63,7 +69,7 @@ class FakeObsScript:
                 self.commands.append(command)
             seq_handled = command["seq"]
             is_start_command = command["action"] == "start"
-            error = self.refuses_with if is_start_command else ""
+            error = (self.refuses_with or self.stops_with) if is_start_command else ""
             self.recording = is_start_command and self.records and not error
         state = {
             "loaded": True,
@@ -380,3 +386,20 @@ def test_a_reported_error_raises_a_refusal(tmp_path: Path) -> None:
         backend.start_recording("alsa_output.x.monitor", "alsa_input.y")
     assert str(raised.value) == f"OBS refused to record: {OBS_ALREADY_RECORDING_ERROR}"
     assert isinstance(raised.value, ObsUnavailableError)  # the video is unavailable, as for any other reason
+
+
+def test_a_recording_stopped_for_a_lost_heartbeat_is_not_a_refusal(tmp_path: Path) -> None:
+    # The control script asked OBS to record, then stopped it once no heartbeat came: OBS began, so a short video may
+    # exist, and the start gives OBS up as after a timeout.
+    script = FakeObsScript(RuntimePaths(tmp_path), stops_with=HEARTBEAT_LOST_ERROR)
+    backend, _script, _units = make_backend(tmp_path, script)
+    backend.launch()
+    backend.wait_until_ready()
+    with pytest.raises(ObsUnavailableError) as raised:
+        backend.start_recording("alsa_output.x.monitor", "alsa_input.y")
+    assert str(raised.value) == f"OBS refused to record: {HEARTBEAT_LOST_ERROR}"
+    assert not isinstance(raised.value, ObsRefusedError)
+
+
+def test_the_heartbeat_lost_error_is_the_control_scripts() -> None:
+    assert f'last_error = "{HEARTBEAT_LOST_ERROR}"' in OBS_CONTROL_SCRIPT.read_text(encoding="utf-8")
