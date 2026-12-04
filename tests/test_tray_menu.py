@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import date, datetime
+from pathlib import Path
+
+from duotape.recent_recordings import RecentMeeting
 from duotape.tray_menu import (
     DISCARD_ITEM_ID,
     DISCARD_LABEL,
@@ -12,6 +16,7 @@ from duotape.tray_menu import (
     OPEN_RECORDINGS_ITEM_ID,
     QUIT_ITEM_ID,
     QUIT_SEPARATOR_ITEM_ID,
+    RECENT_RECORDINGS_ITEM_ID,
     STANDARD_ITEM_TYPE,
     START_CONFIGURED_ITEM_ID,
     START_OTHER_ITEM_ID,
@@ -19,11 +24,14 @@ from duotape.tray_menu import (
     STATUS_SEPARATOR_ITEM_ID,
     STOP_AND_SAVE_ITEM_ID,
     STOP_WITHOUT_TRANSCRIPT_ITEM_ID,
+    MeetingItemIds,
     MenuItem,
+    RecentTarget,
     build_layout,
     find_menu_node,
     idle_menu,
     menu_nodes,
+    recent_recordings_item,
     recording_menu,
     start_label,
     stopping_menu,
@@ -222,3 +230,88 @@ def test_trim_layout_depth_keeps_the_levels_asked() -> None:
 def test_submenu_item_ids_names_every_item_with_children_at_any_depth() -> None:
     assert submenu_item_ids(nested_menu()) == {OUTER_ITEM_ID, INNER_ITEM_ID}
     assert submenu_item_ids([MenuItem(TOP_LEVEL_ITEM_ID, "Top level")]) == set()
+
+
+TODAY = date(2026, 12, 4)
+RECORDINGS_DIR = Path("/recordings")
+
+
+def meeting_with(name: str, started_at: datetime, *, title: str | None = None, has_files: bool = True) -> RecentMeeting:
+    """Return a meeting in ``RECORDINGS_DIR / name``, with all three files or none."""
+    folder = RECORDINGS_DIR / name
+    return RecentMeeting(
+        folder=folder,
+        started_at=started_at,
+        title=title,
+        listening_copy=folder / f"{name}_mixed.opus" if has_files else None,
+        video=folder / f"{name}.mp4" if has_files else None,
+        transcript=folder / f"{name}_transcript.md" if has_files else None,
+    )
+
+
+FULL_MEETING = meeting_with("2026-12-02_0936_meeting", datetime(2026, 12, 2, 9, 36))
+BARE_MEETING = meeting_with(
+    "2026-12-01_1400_weekly-sync", datetime(2026, 12, 1, 14, 0), title="weekly sync", has_files=False
+)
+
+
+def test_the_recent_submenu_lists_each_meeting_with_its_present_files() -> None:
+    recent, _targets = recent_recordings_item([FULL_MEETING, BARE_MEETING], MeetingItemIds(), TODAY)
+    assert recent is not None
+    assert recent.item_id == RECENT_RECORDINGS_ITEM_ID
+    assert recent.label == "Recent recordings"
+    full, bare = recent.children
+    assert full.label == "Wed 2 Dec, 09:36"
+    assert [action.label for action in full.children] == [
+        "Play",
+        "Watch the video",
+        "Open the transcript",
+        "Open folder",
+    ]
+    assert bare.label == "Tue 1 Dec, 14:00 · weekly sync"
+    assert [action.label for action in bare.children] == ["Open folder"]
+
+
+def test_each_item_maps_to_its_file_or_folder() -> None:
+    recent, targets = recent_recordings_item([FULL_MEETING, BARE_MEETING], MeetingItemIds(), TODAY)
+    assert recent is not None
+    full, bare = recent.children
+    play, watch, transcript, full_folder = (action.item_id for action in full.children)
+    (bare_folder,) = (action.item_id for action in bare.children)
+    assert targets == {
+        play: RecentTarget(FULL_MEETING.listening_copy, is_folder=False),
+        watch: RecentTarget(FULL_MEETING.video, is_folder=False),
+        transcript: RecentTarget(FULL_MEETING.transcript, is_folder=False),
+        full_folder: RecentTarget(FULL_MEETING.folder, is_folder=True),
+        bare_folder: RecentTarget(BARE_MEETING.folder, is_folder=True),
+    }
+    every_id = [RECENT_RECORDINGS_ITEM_ID, full.item_id, bare.item_id, *targets]
+    assert len(set(every_id)) == len(every_id)
+
+
+def test_a_meeting_keeps_its_ids_when_a_newer_one_arrives() -> None:
+    ids = MeetingItemIds()
+    before, targets_before = recent_recordings_item([FULL_MEETING, BARE_MEETING], ids, TODAY)
+    newer = meeting_with("2026-12-03_1000_meeting", datetime(2026, 12, 3, 10, 0))
+    after, targets_after = recent_recordings_item([newer, FULL_MEETING, BARE_MEETING], ids, TODAY)
+    assert before is not None and after is not None
+    assert [meeting.item_id for meeting in after.children[1:]] == [meeting.item_id for meeting in before.children]
+    assert newer.folder not in {target.path for target in targets_before.values()}
+    assert all(targets_after[item_id] == target for item_id, target in targets_before.items())
+
+
+def test_no_meetings_gives_no_submenu() -> None:
+    assert recent_recordings_item([], MeetingItemIds(), TODAY) == (None, {})
+
+
+def test_the_idle_menu_puts_recent_recordings_before_open_recordings_folder() -> None:
+    recent, _targets = recent_recordings_item([FULL_MEETING], MeetingItemIds(), TODAY)
+    for has_last_recording in (True, False):
+        items = idle_menu("Not recording", ["audio"], has_last_recording=has_last_recording, recent_recordings=recent)
+        item_ids = [item.item_id for item in items]
+        recent_position = item_ids.index(RECENT_RECORDINGS_ITEM_ID)
+        assert item_ids[recent_position + 1] == OPEN_RECORDINGS_ITEM_ID
+        if has_last_recording:
+            assert item_ids[recent_position - 1] == OPEN_LAST_RECORDING_ITEM_ID
+    without_recent = idle_menu("Not recording", ["audio"], has_last_recording=True)
+    assert RECENT_RECORDINGS_ITEM_ID not in [item.item_id for item in without_recent]

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
 
+from duotape.recent_recordings import RecentMeeting, meeting_label
 from duotape.session_state import describe_mode
 
 ROOT_ITEM_ID = 0
@@ -24,8 +27,17 @@ OPEN_LAST_RECORDING_ITEM_ID = 23
 OPEN_RECORDINGS_ITEM_ID = 24
 QUIT_SEPARATOR_ITEM_ID = 25
 QUIT_ITEM_ID = 26
+RECENT_RECORDINGS_ITEM_ID = 27
 # One disabled line per active warning takes the ids from here up, so the fixed ids above never move.
 FIRST_WARNING_ITEM_ID = 100
+# Each meeting in "Recent recordings" takes a block of ids from here up: its own at the block's start, then its
+# actions at the offsets below. A meeting keeps its block for as long as the resident runs (``MeetingItemIds``).
+FIRST_MEETING_ITEM_ID = 1000
+MEETING_ITEM_ID_STEP = 10
+PLAY_ITEM_OFFSET = 1
+WATCH_VIDEO_ITEM_OFFSET = 2
+OPEN_TRANSCRIPT_ITEM_OFFSET = 3
+OPEN_MEETING_FOLDER_ITEM_OFFSET = 4
 # The label of the stop that keeps the recording, on the menu item and on every notification button that stops.
 STOP_AND_SAVE_LABEL = "Stop and save"
 OPEN_FOLDER_LABEL = "Open this meeting's folder"
@@ -33,6 +45,11 @@ DISCARD_LABEL = "Discard recording…"
 OPEN_LAST_RECORDING_LABEL = "Open the last recording"
 OPEN_RECORDINGS_LABEL = "Open recordings folder"
 QUIT_LABEL = "Quit duotape"
+RECENT_RECORDINGS_LABEL = "Recent recordings"
+PLAY_LABEL = "Play"
+WATCH_VIDEO_LABEL = "Watch the video"
+OPEN_TRANSCRIPT_LABEL = "Open the transcript"
+OPEN_MEETING_FOLDER_LABEL = "Open folder"
 WARNING_LINE_PREFIX = "⚠ "
 STANDARD_ITEM_TYPE = "standard"
 SEPARATOR_ITEM_TYPE = "separator"
@@ -54,6 +71,77 @@ class MenuItem:
     enabled: bool = True
     item_type: str = STANDARD_ITEM_TYPE
     children: tuple[MenuItem, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecentTarget:
+    """What a "Recent recordings" item opens: a meeting's file, or its folder."""
+
+    path: Path
+    is_folder: bool
+
+
+@dataclass
+class MeetingItemIds:
+    """The menu ids of the meetings listed under "Recent recordings", one block per meeting folder.
+
+    A folder keeps its block for the object's life, so a click on a menu built before a newer meeting arrived still
+    names the meeting that menu showed.
+    """
+
+    _base_ids: dict[Path, int] = field(default_factory=dict)
+
+    def base_id_for(self, folder: Path) -> int:
+        """Return ``folder``'s block start: its own id; its actions take the offsets above it."""
+        base_id = self._base_ids.get(folder)
+        if base_id is None:
+            base_id = FIRST_MEETING_ITEM_ID + len(self._base_ids) * MEETING_ITEM_ID_STEP
+            self._base_ids[folder] = base_id
+        return base_id
+
+
+def recent_recordings_item(
+    meetings: Sequence[RecentMeeting], ids: MeetingItemIds, today: date
+) -> tuple[MenuItem | None, dict[int, RecentTarget]]:
+    """Return the "Recent recordings" submenu and what each of its items opens.
+
+    Parameters
+    ----------
+    meetings
+        The meetings to list, in menu order (newest first).
+    ids
+        The ids each meeting folder keeps while the resident runs.
+    today
+        The current date, for the labels (``meeting_label``).
+
+    Returns
+    -------
+    tuple[MenuItem | None, dict[int, RecentTarget]]
+        The submenu: one item per meeting, each unfolding to "Play", "Watch the video" and "Open the transcript" when
+        that file exists, and "Open folder"; and each action's id with what it opens. ``(None, {})`` when there are no
+        meetings, so the item is left out rather than served empty.
+    """
+    meeting_items: list[MenuItem] = []
+    targets: dict[int, RecentTarget] = {}
+    for meeting in meetings:
+        base_id = ids.base_id_for(meeting.folder)
+        file_actions = (
+            (PLAY_ITEM_OFFSET, PLAY_LABEL, meeting.listening_copy),
+            (WATCH_VIDEO_ITEM_OFFSET, WATCH_VIDEO_LABEL, meeting.video),
+            (OPEN_TRANSCRIPT_ITEM_OFFSET, OPEN_TRANSCRIPT_LABEL, meeting.transcript),
+        )
+        actions: list[MenuItem] = []
+        for offset, label, file in file_actions:
+            if file is not None:
+                actions.append(MenuItem(base_id + offset, label))
+                targets[base_id + offset] = RecentTarget(file, is_folder=False)
+        folder_item_id = base_id + OPEN_MEETING_FOLDER_ITEM_OFFSET
+        actions.append(MenuItem(folder_item_id, OPEN_MEETING_FOLDER_LABEL))
+        targets[folder_item_id] = RecentTarget(meeting.folder, is_folder=True)
+        meeting_items.append(MenuItem(base_id, meeting_label(meeting, today), children=tuple(actions)))
+    if not meeting_items:
+        return None, {}
+    return MenuItem(RECENT_RECORDINGS_ITEM_ID, RECENT_RECORDINGS_LABEL, children=tuple(meeting_items)), targets
 
 
 def recording_menu(status_line: str, warning_lines: Sequence[str] = (), *, can_discard: bool = False) -> list[MenuItem]:
@@ -124,7 +212,13 @@ def start_label(mode: str) -> str:
     return f"Start recording ({describe_mode(mode)})"
 
 
-def idle_menu(status_line: str, start_modes: Sequence[str], *, has_last_recording: bool) -> list[MenuItem]:
+def idle_menu(
+    status_line: str,
+    start_modes: Sequence[str],
+    *,
+    has_last_recording: bool,
+    recent_recordings: MenuItem | None = None,
+) -> list[MenuItem]:
     """Return the menu the resident shows while no recording runs.
 
     Parameters
@@ -135,12 +229,14 @@ def idle_menu(status_line: str, start_modes: Sequence[str], *, has_last_recordin
         The modes to offer a start for, the configured one first; at most two are shown.
     has_last_recording
         Whether there is a recording to open; without one "Open the last recording" is left out.
+    recent_recordings
+        The "Recent recordings" submenu (``recent_recordings_item``); None leaves it out.
 
     Returns
     -------
     list[MenuItem]
         The status line, a separator, one or two start items, a separator, "Open the last recording" when there is
-        one, "Open recordings folder", a separator and "Quit duotape".
+        one, "Recent recordings" when given, "Open recordings folder", a separator and "Quit duotape".
     """
     start_item_ids = (START_CONFIGURED_ITEM_ID, START_OTHER_ITEM_ID)
     start_items = [
@@ -149,12 +245,14 @@ def idle_menu(status_line: str, start_modes: Sequence[str], *, has_last_recordin
     last_recording_items = (
         [MenuItem(OPEN_LAST_RECORDING_ITEM_ID, OPEN_LAST_RECORDING_LABEL)] if has_last_recording else []
     )
+    recent_recordings_items = [recent_recordings] if recent_recordings is not None else []
     return [
         MenuItem(STATUS_ITEM_ID, status_line, enabled=False),
         MenuItem(STATUS_SEPARATOR_ITEM_ID, "", item_type=SEPARATOR_ITEM_TYPE),
         *start_items,
         MenuItem(IDLE_SEPARATOR_ITEM_ID, "", item_type=SEPARATOR_ITEM_TYPE),
         *last_recording_items,
+        *recent_recordings_items,
         MenuItem(OPEN_RECORDINGS_ITEM_ID, OPEN_RECORDINGS_LABEL),
         MenuItem(QUIT_SEPARATOR_ITEM_ID, "", item_type=SEPARATOR_ITEM_TYPE),
         MenuItem(QUIT_ITEM_ID, QUIT_LABEL),
