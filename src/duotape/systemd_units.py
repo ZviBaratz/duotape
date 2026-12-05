@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -227,6 +229,67 @@ def is_unit_loaded(unit: str) -> bool:
     """
     completed = _run_systemctl(["systemctl", "--user", "show", "--property=LoadState", "--value", f"{unit}.service"])
     return completed.stdout.strip() == LOADED_STATE
+
+
+def job_unit_name(
+    prefix: str,
+    folder: Path,
+    *,
+    wall_clock: Callable[[], float] = time.time,
+    stat_folder: Callable[[Path], os.stat_result] = os.stat,
+) -> str:
+    """Return the name of a background job's unit, after the meeting folder it works on.
+
+    systemd refuses a second unit of a name while the first is loaded, so one folder never has two jobs of a kind
+    running at once, whoever starts them. The name holds the folder's device and inode numbers, in hex: they stay
+    the same when the folder is renamed on its drive, and say nothing of the meeting's title or time.
+
+    Parameters
+    ----------
+    prefix
+        The job's unit prefix, such as ``TRANSCRIBE_UNIT_PREFIX``.
+    folder
+        The meeting folder the job works on.
+    wall_clock
+        The time in seconds; names the unit when the folder cannot be looked at.
+    stat_folder
+        Looks the folder up; tests pass a stand-in.
+
+    Returns
+    -------
+    str
+        ``<prefix><device>-<inode>``, or ``<prefix><seconds since the epoch>`` when the folder cannot be looked at:
+        that name does not keep a second job of the folder from starting.
+    """
+    try:
+        folder_status = stat_folder(folder)
+    except OSError as err:
+        # The error's own text would name the folder, which holds the meeting's title.
+        LOGGER.warning(
+            "cannot name the job's unit after its meeting folder (%s); naming it after the time", err.strerror
+        )
+        return f"{prefix}{int(wall_clock())}"
+    return f"{prefix}{folder_status.st_dev:x}-{folder_status.st_ino:x}"
+
+
+def is_refused_unit_running(unit: str, is_unit_loaded: Callable[[str], bool] = is_unit_loaded) -> bool:
+    """Return whether a unit that systemd just refused to start is loaded, so the job it was to run already runs.
+
+    A job's unit is named after its meeting folder (``job_unit_name``), so a loaded unit of that name is the same job,
+    started earlier or elsewhere. A lookup that fails counts as not loaded, so the refusal stands.
+
+    Parameters
+    ----------
+    unit
+        The unit systemd refused to start.
+    is_unit_loaded
+        Whether systemd holds a unit; tests pass a stand-in.
+    """
+    try:
+        return is_unit_loaded(unit)
+    except UnitError as err:
+        LOGGER.warning("cannot tell whether %s is already running: %s", unit, err)
+        return False
 
 
 def parse_main_pid(systemctl_output: str) -> int | None:

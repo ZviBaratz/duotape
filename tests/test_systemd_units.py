@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,6 +18,8 @@ from duotape.systemd_units import (
     TRAY_UNIT,
     UnitError,
     build_systemd_run_command,
+    is_refused_unit_running,
+    job_unit_name,
     session_properties,
     start_transient_unit,
     stop_unit_command,
@@ -219,3 +223,80 @@ def test_the_tray_unit_ends_with_the_login_and_restarts_after_a_crash() -> None:
     assert "--collect" in command
     assert "UMask=0077" in command
     assert "Restart=on-failure" in command
+
+
+# A meeting folder's name, from its start and its title "Board call"; no job unit's name may hold any of it.
+MEETING_FOLDER_NAME = "2026-11-26_1000_board-call"
+MEETING_TITLE = "Board call"
+# The wall clock a fallback name is made from, in seconds since the epoch.
+FALLBACK_NOW_S = 1_800_000_000.5
+# The characters systemd allows in a unit name (systemd.unit(5)), without the "@" of templates.
+UNIT_NAME_PATTERN = re.compile(r"[A-Za-z0-9:_.\\-]+")
+
+
+def make_meeting_folder(parent: Path, name: str = MEETING_FOLDER_NAME) -> Path:
+    folder = parent / name
+    folder.mkdir(mode=0o700)
+    return folder
+
+
+def test_a_folder_gets_the_same_job_unit_name_every_time(tmp_path: Path) -> None:
+    folder = make_meeting_folder(tmp_path)
+    first_name = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder, wall_clock=lambda: FALLBACK_NOW_S)
+    second_name = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder, wall_clock=lambda: FALLBACK_NOW_S + 60)
+    assert first_name == second_name
+    assert first_name.startswith(TRANSCRIBE_UNIT_PREFIX)
+    assert UNIT_NAME_PATTERN.fullmatch(first_name)
+
+
+def test_two_folders_get_two_job_unit_names(tmp_path: Path) -> None:
+    first_folder = make_meeting_folder(tmp_path)
+    second_folder = make_meeting_folder(tmp_path, "2026-11-26_1100_board-call")
+    assert job_unit_name(TRANSCRIBE_UNIT_PREFIX, first_folder) != job_unit_name(TRANSCRIBE_UNIT_PREFIX, second_folder)
+
+
+def test_a_renamed_folder_keeps_its_job_unit_name(tmp_path: Path) -> None:
+    folder = make_meeting_folder(tmp_path)
+    name_before = job_unit_name(LISTENING_COPY_UNIT_PREFIX, folder)
+    renamed_folder = folder.rename(tmp_path / "2026-11-26_1000_budget-review")
+    assert job_unit_name(LISTENING_COPY_UNIT_PREFIX, renamed_folder) == name_before
+
+
+def test_a_job_unit_name_holds_nothing_of_the_folders_name(tmp_path: Path) -> None:
+    # Every local user can read which unit a process runs in (its cgroup), as they can read its arguments.
+    folder = make_meeting_folder(tmp_path)
+    unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder)
+    suffix = unit.removeprefix(TRANSCRIBE_UNIT_PREFIX)
+    assert "board" not in suffix.lower() and MEETING_TITLE not in unit
+
+
+def test_an_unreadable_folder_gets_a_job_unit_name_from_the_time(tmp_path: Path) -> None:
+    def refuse_to_stat(_folder: Path) -> os.stat_result:
+        raise PermissionError(13, "Permission denied", str(tmp_path / MEETING_FOLDER_NAME))
+
+    unit = job_unit_name(
+        TRANSCRIBE_UNIT_PREFIX,
+        tmp_path / MEETING_FOLDER_NAME,
+        wall_clock=lambda: FALLBACK_NOW_S,
+        stat_folder=refuse_to_stat,
+    )
+    assert unit == f"{TRANSCRIBE_UNIT_PREFIX}{int(FALLBACK_NOW_S)}"
+
+
+@pytest.mark.parametrize("is_loaded", [True, False])
+def test_a_refused_unit_runs_when_systemd_still_holds_it(is_loaded: bool) -> None:
+    asked: list[str] = []
+
+    def answer_whether_loaded(unit: str) -> bool:
+        asked.append(unit)
+        return is_loaded
+
+    assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", answer_whether_loaded) is is_loaded
+    assert asked == [f"{TRANSCRIBE_UNIT_PREFIX}1"]
+
+
+def test_a_refused_unit_that_cannot_be_looked_up_does_not_run() -> None:
+    def fail_to_answer(_unit: str) -> bool:
+        raise UnitError("systemctl did not answer within 15 s")
+
+    assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", fail_to_answer) is False

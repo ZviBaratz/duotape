@@ -7,10 +7,13 @@ A recording's path holds the meeting's title, and every local user can read a pr
 unit's arguments carry only the path of a job file in the owner-only runtime folder. The job reads the file once and
 deletes it. The file also holds the "Saved" body, which is the folder's path and any problems: as private as the
 folder itself, and owner-only like it.
+
+The unit is named after the meeting folder, so a folder never has two listening-copy units at once.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -21,7 +24,15 @@ from duotape.job_files import JobFileError, take_private_job, write_private_job
 from duotape.notifications import Urgency
 from duotape.package_data import ICON_APP, ICON_WARNING
 from duotape.runtime_paths import RuntimePaths
-from duotape.systemd_units import BACKGROUND_JOB_NICENESS, LISTENING_COPY_UNIT_PREFIX, start_transient_unit
+from duotape.systemd_units import (
+    BACKGROUND_JOB_NICENESS,
+    LISTENING_COPY_UNIT_PREFIX,
+    UnitError,
+    is_refused_unit_running,
+    is_unit_loaded,
+    job_unit_name,
+    start_transient_unit,
+)
 
 __all__ = [
     "ListeningCopyJob",
@@ -31,6 +42,7 @@ __all__ = [
     "take_listening_copy_job",
 ]
 
+LOGGER = logging.getLogger(__name__)
 JOB_FILE_PREFIX = "listening-copy-job-"
 RECORDING_KEY = "recording"
 FOLDER_KEY = "folder"
@@ -82,9 +94,13 @@ def launch_listening_copy_unit(
     launcher: Path,
     environment: Mapping[str, str],
     start_unit: Callable[..., None] = start_transient_unit,
+    is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
     wall_clock: Callable[[], float] = time.time,
 ) -> None:
     """Start the listening-copy unit, which writes a recording's copy and shows "Saved" again with its buttons.
+
+    The unit is named after the job's meeting folder. When systemd refuses it because a unit of that name is loaded,
+    that unit already does the folder's job: nothing more is started, and nothing is raised.
 
     Parameters
     ----------
@@ -98,17 +114,19 @@ def launch_listening_copy_unit(
         The variables the unit is given.
     start_unit
         Starts a transient unit; replaced in tests.
+    is_unit_loaded
+        Whether systemd holds a unit, asked after a refusal; replaced in tests.
     wall_clock
-        The time in seconds, which makes the unit's name unique.
+        The time in seconds, which names the unit when its folder cannot be looked at.
 
     Raises
     ------
     UnitError
-        If the unit cannot start.
+        If the unit cannot start and no unit of its name is loaded.
     OSError
         If the job file cannot be written, or the unit's command cannot run.
 
-    Whenever the unit cannot start, its job file is deleted before the error is raised.
+    Whenever the unit does not start, its job file is deleted before the error is raised or the call returns.
     """
     saved_notice = job.saved_notice
     job_fields = {
@@ -122,15 +140,23 @@ def launch_listening_copy_unit(
         SAVED_NOTIFICATION_ID_KEY: str(saved_notice.replaces_id),
     }
     job_file = write_private_job(paths, JOB_FILE_PREFIX, job_fields)
+    unit = job_unit_name(LISTENING_COPY_UNIT_PREFIX, job.folder, wall_clock=wall_clock)
     listening_copy_command = [str(launcher), "_listening-copy", "--job", str(job_file)]
     try:
         start_unit(
-            f"{LISTENING_COPY_UNIT_PREFIX}{int(wall_clock())}",
+            unit,
             listening_copy_command,
             properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
             environment=environment,
             description="duotape listening copy",
         )
+    except UnitError:
+        # No unit reads this job file: none started, or the one already running has its own.
+        job_file.unlink(missing_ok=True)
+        if is_refused_unit_running(unit, is_unit_loaded):
+            LOGGER.info("%s already runs; the folder's listening copy is not started twice", unit)
+            return
+        raise
     except BaseException:
         # Whatever stopped the unit from starting (a refusal, a missing systemctl, an interrupt), no unit will read
         # the job; it is re-raised.

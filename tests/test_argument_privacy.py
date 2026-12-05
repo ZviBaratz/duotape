@@ -18,15 +18,22 @@ import pytest
 
 from duotape import audio_recorder
 from duotape.audio_recorder import AudioRecorder, AudioRecordingPlan, build_ffmpeg_command, count_audio_streams
+from duotape.button_notice import ButtonNotice
 from duotape.config import Settings, TranscriberSettings
 from duotape.listening_copy import write_listening_copy
+from duotape.listening_copy_job import ListeningCopyJob, launch_listening_copy_unit
+from duotape.notifications import Urgency
+from duotape.package_data import ICON_APP
+from duotape.runtime_paths import RuntimePaths
 from duotape.transcription import transcribe_recording
+from duotape.transcription_job import launch_transcription_unit
 from system_requirements import needs_ffmpeg
 
 TITLE = "Board call"
 SLUG = "board-call"
 MEETING_FOLDER_NAME = f"2026-11-26_1000_{SLUG}"
 OUTPUT_DESCRIPTOR = 7
+LAUNCHER = Path("/opt/duotape/bin/duotape")
 
 
 def holds_the_meeting(argument: str) -> bool:
@@ -178,3 +185,26 @@ def test_the_listening_copy_runs_nothing_whose_arguments_hold_the_meeting(
     ((command, _cwd),) = command_log.runs
     assert Path(command[0]).name == "ffmpeg"
     assert not any(holds_the_meeting(argument) for argument in command), command
+
+
+def test_no_job_units_name_holds_the_meeting(meeting_folder: Path, tmp_path: Path) -> None:
+    # Every local user can read which unit a process runs in (its cgroup), as they can read its arguments.
+    paths = RuntimePaths(tmp_path / "runtime")
+    paths.root.mkdir(mode=0o700)
+    recording = meeting_folder / f"{MEETING_FOLDER_NAME}.mka"
+    saved_notice = ButtonNotice(f"Saved: {TITLE}", str(meeting_folder), ICON_APP, Urgency.NORMAL, replaces_id=7)
+    started_units: list[str] = []
+
+    def note_the_unit(unit: str, _command: list[str], **_options: object) -> None:
+        started_units.append(unit)
+
+    launch_transcription_unit(recording, "en", paths=paths, launcher=LAUNCHER, environment={}, start_unit=note_the_unit)
+    launch_listening_copy_unit(
+        ListeningCopyJob(recording, meeting_folder, saved_notice),
+        paths=paths,
+        launcher=LAUNCHER,
+        environment={},
+        start_unit=note_the_unit,
+    )
+    assert len(started_units) == 2
+    assert not any(holds_the_meeting(unit) for unit in started_units), started_units

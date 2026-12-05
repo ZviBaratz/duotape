@@ -62,6 +62,11 @@ class RuntimePaths:
         return self.root / f"transcription-phase-{pid}.json"
 
     @property
+    def transcription_turn_lock_file(self) -> Path:
+        """The lock a transcription unit holds while it makes its transcript, so one is made at a time."""
+        return self.root / "transcription-turn.lock"
+
+    @property
     def obs_dir(self) -> Path:
         """The folder shared with the OBS control script."""
         return self.root / OBS_SUBDIR_NAME

@@ -14,6 +14,7 @@ command line or the configuration, and says so here.
 
 ### Changed
 
+- Two recordings that end close together are transcribed one after the other, instead of both at once.
 - The "Play" and "Open transcript" buttons of the "Saved" and "Transcript ready" notices no longer open a file that
   is a link, and neither does "Recent recordings": duotape never writes links into a meeting folder, so one there was
   put there by something else.

@@ -65,6 +65,7 @@ from duotape.systemd_units import (
     unit_invocation_id,
 )
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, remove_phase, write_phase
+from duotape.transcription_turn import hold_transcription_turn
 from duotape.tray_command import launch_tray, start_resident_if_absent, tray_introduced_marker_file
 from duotape.watchdog import DeviceDescriptions, HealthWarning, describe_warning
 
@@ -151,6 +152,9 @@ class CliDependencies:
     # Whether a tray shows icons: True, False, or None when it cannot be told (no PyGObject, no session bus); no
     # default, so no test asks a real bus.
     read_tray_host_presence: Callable[[], bool | None]
+    # Waits for the transcription turn, then holds it for a ``with`` block (``transcription_turn.py``). Only the
+    # transcription unit takes it, in the runtime folder it is given.
+    hold_transcription_turn: Callable[[RuntimePaths], contextlib.AbstractContextManager[None]] = hold_transcription_turn
     sleep: Callable[[float], None] = time.sleep
 
 
@@ -712,7 +716,12 @@ def _print_progress(message: str) -> None:
 
 
 def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
-    """Transcribe a recording locally."""
+    """Transcribe a recording locally.
+
+    The transcription unit (``--job``) makes one transcript at a time: once the call has ended, it waits for the
+    transcription turn and holds it until its transcript is written or its failure reported, then lets it go before
+    "Transcript ready" serves its buttons.
+    """
     from duotape.transcription import TranscriptionError, transcribe_recording
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
 
@@ -741,21 +750,27 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                 if is_unit:
                     _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.WAITING, recording)
                 _wait_for_call_end(settings)
-            if is_unit:
-                _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
-            # The job runs in a unit whose output is the journal, where progress lines would only add noise.
-            progress_options = {} if is_unit else {"report_progress": _print_progress}
-            try:
-                transcript_path = transcribe_recording(
-                    recording, language, settings, arguments.output, **progress_options
-                )
-            except TranscriptionError as err:
-                return _report_transcription_failure(str(err), arguments, dependencies)
-            except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
-                # Its notification is the only way the job can say it failed; a traceback in the journal is not enough.
-                LOGGER.exception("the transcription failed unexpectedly")
-                unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
-                return _report_transcription_failure(unexpected_failure, arguments, dependencies)
+            # One transcript at a time: a unit waits here, still saying it waits, while another makes its transcript.
+            # A transcription typed in a terminal takes no turn, because waiting there would need words of its own.
+            transcription_turn = (
+                dependencies.hold_transcription_turn(dependencies.paths) if is_unit else contextlib.nullcontext()
+            )
+            with transcription_turn:
+                if is_unit:
+                    _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
+                # The job runs in a unit whose output is the journal, where progress lines would only add noise.
+                progress_options = {} if is_unit else {"report_progress": _print_progress}
+                try:
+                    transcript_path = transcribe_recording(
+                        recording, language, settings, arguments.output, **progress_options
+                    )
+                except TranscriptionError as err:
+                    return _report_transcription_failure(str(err), arguments, dependencies)
+                except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
+                    # Its notification is the only way the job can say it failed; a journal traceback is not enough.
+                    LOGGER.exception("the transcription failed unexpectedly")
+                    unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
+                    return _report_transcription_failure(unexpected_failure, arguments, dependencies)
         finally:
             if is_unit:
                 _remove_transcription_phase(dependencies, own_pid)

@@ -16,6 +16,7 @@ def test_runtime_paths_private_under_xdg_runtime_dir(tmp_path: Path, monkeypatch
     assert paths.obs_dir.is_dir()
     assert paths.obs_command_file.parent == paths.obs_dir
     assert paths.levels_file("me") == paths.root / "levels-me.log"
+    assert paths.transcription_turn_lock_file == paths.root / "transcription-turn.lock"
 
 
 def test_runtime_paths_require_runtime_dir(monkeypatch: pytest.MonkeyPatch) -> None:

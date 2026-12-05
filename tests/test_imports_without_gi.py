@@ -37,6 +37,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.tool_versions",
     "duotape.transcription",
     "duotape.transcription_phase",
+    "duotape.transcription_turn",
     "duotape.tray_resident",
     "duotape.tray_command",
     "duotape.notifications",
