@@ -1,4 +1,4 @@
-"""The recent meetings the tray lists: the newest meeting folders, the files each has, and each one's label.
+"""The meeting folders: the recent ones the tray lists, the files each has, and each one's label; and all of them.
 
 Only the recordings folder's top level is read. A meeting is a real folder (never a link) whose name begins with
 duotape's start timestamp, and that is valid UTF-8 as every name duotape makes is; anything else there, such as
@@ -71,16 +71,56 @@ def list_recent_meetings(recordings_dir: Path, limit: int = RECENT_MEETINGS_LIMI
         If ``recordings_dir`` exists but cannot be listed, e.g. ``NotADirectoryError`` for a file in its place or
         ``PermissionError``. A meeting file that cannot be looked at counts as absent instead.
     """
+    meeting_starts = _meeting_folder_starts_newest_first(recordings_dir)
+    folder_names = {name for name, _started_at in meeting_starts}
+    return [
+        _recent_meeting(recordings_dir / name, started_at, folder_names) for name, started_at in meeting_starts[:limit]
+    ]
+
+
+def list_meeting_folders(recordings_dir: Path) -> list[Path]:
+    """Return every meeting folder in ``recordings_dir``, newest first, by the rules of ``list_recent_meetings``.
+
+    Parameters
+    ----------
+    recordings_dir
+        The recordings folder; it may itself be a link.
+
+    Returns
+    -------
+    list[Path]
+        Every meeting folder, in the order ``list_recent_meetings`` lists them, without its limit. Empty when
+        ``recordings_dir`` does not exist yet.
+
+    Raises
+    ------
+    OSError
+        If ``recordings_dir`` exists but cannot be listed, e.g. ``NotADirectoryError`` or ``PermissionError``.
+    """
+    return [recordings_dir / name for name, _started_at in _meeting_folder_starts_newest_first(recordings_dir)]
+
+
+def _meeting_folder_starts_newest_first(recordings_dir: Path) -> list[tuple[str, datetime]]:
+    """Return each meeting folder's name and start time, newest first; empty when ``recordings_dir`` does not exist.
+
+    Meetings that started in the same minute follow their folder names, so a ``-2`` comes after its base.
+
+    Parameters
+    ----------
+    recordings_dir
+        The recordings folder.
+
+    Raises
+    ------
+    OSError
+        If ``recordings_dir`` exists but cannot be listed.
+    """
     try:
         meeting_starts = _meeting_folder_starts(recordings_dir)
     except FileNotFoundError:
         return []
     by_name = sorted(meeting_starts.items())
-    newest_first = sorted(by_name, key=lambda name_and_start: name_and_start[1], reverse=True)
-    folder_names = set(meeting_starts)
-    return [
-        _recent_meeting(recordings_dir / name, started_at, folder_names) for name, started_at in newest_first[:limit]
-    ]
+    return sorted(by_name, key=lambda name_and_start: name_and_start[1], reverse=True)
 
 
 def _meeting_folder_starts(recordings_dir: Path) -> dict[str, datetime]:

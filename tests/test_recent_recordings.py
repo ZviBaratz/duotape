@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from duotape.recent_recordings import RECENT_MEETINGS_LIMIT, RecentMeeting, list_recent_meetings, meeting_label
+from duotape.recent_recordings import (
+    RECENT_MEETINGS_LIMIT,
+    RecentMeeting,
+    list_meeting_folders,
+    list_recent_meetings,
+    meeting_label,
+)
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, VIDEO_SUFFIX, recording_file
 from duotape.transcription import TRANSCRIPT_SUFFIX
 
@@ -150,3 +156,47 @@ def test_a_folder_name_that_is_not_utf8_is_ignored(tmp_path: Path) -> None:
     make_meeting_folder(tmp_path, "2026-12-02_0936_meeting")
     os.mkdir(os.fsencode(tmp_path) + b"/2026-12-03_0900_r\xe9union")
     assert [meeting.folder.name for meeting in list_recent_meetings(tmp_path)] == ["2026-12-02_0936_meeting"]
+
+
+# --- every meeting folder, for the catch-up of missed work ---------------------------------------------------------
+
+
+def test_every_meeting_folder_is_listed_newest_first_past_the_recent_limit(tmp_path: Path) -> None:
+    names = [f"2026-11-{day:02d}_0900_meeting" for day in range(1, MORE_THAN_THE_LIMIT + 1)]
+    for name in names:
+        make_meeting_folder(tmp_path, name)
+    assert list_meeting_folders(tmp_path) == [tmp_path / name for name in reversed(names)]
+
+
+def test_meeting_folders_of_one_minute_follow_their_names(tmp_path: Path) -> None:
+    make_meeting_folder(tmp_path, "2026-12-02_0936_standup-2")
+    make_meeting_folder(tmp_path, "2026-12-02_0936_standup")
+    make_meeting_folder(tmp_path, "2026-12-03_0900")
+    assert [folder.name for folder in list_meeting_folders(tmp_path)] == [
+        "2026-12-03_0900",
+        "2026-12-02_0936_standup",
+        "2026-12-02_0936_standup-2",
+    ]
+
+
+def test_the_meeting_folders_are_those_the_recent_meetings_count(tmp_path: Path) -> None:
+    make_meeting_folder(tmp_path, "2026-12-02_0936_meeting")
+    make_meeting_folder(tmp_path, "My notes")
+    make_meeting_folder(tmp_path, "2026-12-02_0936notes")
+    (tmp_path / "2026-12-03_1000_a-file.txt").write_text("not a folder")
+    elsewhere = make_meeting_folder(tmp_path / "elsewhere", "2026-12-04_1000_meeting")
+    (tmp_path / "2026-12-04_1000_linked").symlink_to(elsewhere, target_is_directory=True)
+    os.mkdir(os.fsencode(tmp_path) + b"/2026-12-03_0900_r\xe9union")
+    assert list_meeting_folders(tmp_path) == [tmp_path / "2026-12-02_0936_meeting"]
+    assert [meeting.folder for meeting in list_recent_meetings(tmp_path)] == list_meeting_folders(tmp_path)
+
+
+def test_a_missing_recordings_folder_has_no_meeting_folders(tmp_path: Path) -> None:
+    assert list_meeting_folders(tmp_path / "not-made-yet") == []
+
+
+def test_listing_the_meeting_folders_of_an_unreadable_recordings_folder_raises(tmp_path: Path) -> None:
+    file_in_its_place = tmp_path / "Recordings"
+    file_in_its_place.write_text("not a folder")
+    with pytest.raises(NotADirectoryError):
+        list_meeting_folders(file_in_its_place)
