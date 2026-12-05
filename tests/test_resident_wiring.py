@@ -107,6 +107,7 @@ def make_resident(bus_address: str, recordings_dir: Path, trays: list[Any]) -> T
             re_execute=lambda: None,
             quit=lambda _exit_code: None,
             call_later=FakeScheduler().call_later,
+            start_catch_up=lambda: None,
         )
     )
 

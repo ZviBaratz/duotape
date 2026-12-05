@@ -115,6 +115,8 @@ class ResidentDependencies:
     ``is_obs_set_up`` may raise one of ``OBS_CHECK_ERRORS``; OBS then counts as not set up.
     ``open_file`` opens a meeting's file with its default application (``file_opener.open_file``), and logs one it
     cannot open.
+    ``start_catch_up`` starts the catch-up of missed work in its own unit (``catch_up.py``) without waiting for it;
+    the resident starts it once, as it starts.
     """
 
     load_settings: Callable[[], Settings]
@@ -134,6 +136,7 @@ class ResidentDependencies:
     re_execute: Callable[[], None]
     quit: Callable[[int], None]
     call_later: Callable[[float, Callable[[], None]], Any]
+    start_catch_up: Callable[[], None]
 
 
 def available_start_modes(default_mode: str, is_obs_set_up: bool) -> tuple[str, ...]:
@@ -202,10 +205,12 @@ class TrayResident:
         )
 
     def start(self, session_state: str) -> None:
-        """Take the first fingerprint, schedule the installation checks, then show unless a session exists.
+        """Take the first fingerprint, schedule the installation checks, show unless a session exists, catch up.
 
         Only the show made here runs the no-tray path (wait, notice, quit); a later show finding no tray stays
-        silent, because a tray that goes away (a screen lock) must never end the resident.
+        silent, because a tray that goes away (a screen lock) must never end the resident. The catch-up of missed
+        work starts last, whatever the session's state: it waits for a save under way, and leaves a running
+        recording's work to the catch-up that recording's save starts.
 
         Parameters
         ----------
@@ -215,6 +220,14 @@ class TrayResident:
         self._first_fingerprint = self._deps.installation_fingerprint()
         self._deps.call_later(INSTALLATION_CHECK_INTERVAL_S, self.check_installation)
         self._apply_session_state(session_state, is_start=True)
+        self._start_the_catch_up()
+
+    def _start_the_catch_up(self) -> None:
+        """Start the catch-up of missed work; one that cannot start is logged, and the resident goes on as it was."""
+        try:
+            self._deps.start_catch_up()
+        except Exception:  # noqa: BLE001  (fault isolation: the catch-up must never cost the tray app its start)
+            LOGGER.exception("could not start the catch-up of missed work")
 
     def on_session_state(self, state: str) -> None:
         """Hide while the session unit is activating, active or deactivating; otherwise show and draw.

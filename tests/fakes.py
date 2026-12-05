@@ -325,6 +325,7 @@ def make_dependencies(
         launch_listening_copy=launch_listening_copy,
         mark_work_due=mark_work_due,
         is_shutting_down=is_shutting_down,
+        start_catch_up=lambda: events.append("catch-up"),
         request_stop=lambda: events.append("request_stop"),
         open_folder=lambda folder: events.append(f"open:{folder.name}"),
         probe_audio_stream_count=lambda _recording: 2,

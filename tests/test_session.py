@@ -341,6 +341,7 @@ def test_stop_order_video(paths, settings, laptop_graph: PipeWireGraph, tmp_path
         "listening-copy:.mka:4242",
         "transcribe:.mka:en",
         "tray.hide",
+        "catch-up",
     ]
     status = read_status(paths.status_file)
     assert status is not None and status.phase is SessionPhase.SAVED
@@ -3820,12 +3821,14 @@ def test_no_listening_copy_is_marked_due_without_two_tracks(
     assert "listening-copy:none:4242" in events
 
 
-def test_nothing_is_marked_due_or_asked_when_nothing_was_saved(paths, settings, laptop_graph, tmp_path) -> None:
+def test_nothing_is_marked_due_or_started_when_nothing_was_saved(paths, settings, laptop_graph, tmp_path) -> None:
     supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
     (folder / f"{folder.name}.mka").unlink()
     supervisor.stop()
     assert final_notification(dependencies)["summary"] == "Recording failed: no audio was saved"
-    assert due_mark_events(events) == [] and "shutting-down?" not in events
+    assert due_mark_events(events) == [] and job_launch_events(events) == []
+    # Asked once, for the catch-up of missed work, which runs after a failed save too.
+    assert events.count("shutting-down?") == 1
 
 
 def test_a_discard_marks_nothing_due(paths, settings, laptop_graph, tmp_path) -> None:
@@ -3865,7 +3868,7 @@ def test_a_mark_that_cannot_be_written_never_costs_a_launch(
     assert "Transcription did not start" not in shown_summaries and "No listening copy" not in shown_summaries
     assert "the transcript mark could not be written" in caplog.text
     assert "the listening-copy mark could not be written" in caplog.text
-    assert events[-1] == "tray.hide"
+    assert events[-1] == "catch-up"
 
 
 def test_while_shutting_down_the_work_is_marked_due_and_no_job_starts(
@@ -3900,3 +3903,96 @@ def test_a_shutdown_check_that_fails_still_starts_the_jobs(paths, settings, lapt
         supervisor.stop()
     assert job_launch_events(events) == ["listening-copy:.mka:4242", "transcribe:.mka:en"]
     assert "cannot tell whether the system is shutting down" in caplog.text
+
+
+# --- the catch-up of missed work -----------------------------------------------------------------------------------
+
+
+def test_a_save_starts_the_catch_up_last_after_the_tray_is_hidden(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    session_control = dependencies.session_controls[0]
+    closed_when_the_catch_up_started: list[bool] = []
+
+    def start_catch_up() -> None:
+        closed_when_the_catch_up_started.append(session_control.is_closed)
+        events.append("catch-up")
+
+    dependencies.start_catch_up = start_catch_up
+    supervisor.stop()
+    assert events[-2:] == ["tray.hide", "catch-up"]
+    assert events.index("transcribe:.mka:en") < events.index("catch-up")
+    assert closed_when_the_catch_up_started == [True]
+
+
+def test_a_failed_save_starts_the_catch_up_too(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    assert final_notification(dependencies)["summary"] == "Recording failed: no audio was saved"
+    assert events[-1] == "catch-up"
+
+
+def test_a_save_without_a_transcript_starts_the_catch_up_too(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, _dependencies, _folder = started_session(
+        paths, settings, laptop_graph, tmp_path, transcribe=False
+    )
+    supervisor.stop()
+    assert events.count("catch-up") == 1
+
+
+def test_a_discard_starts_no_catch_up(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    discard_from_the_tray(supervisor, dependencies)
+    supervisor.stop()
+    assert "catch-up" not in events
+
+
+def test_a_start_that_failed_during_a_discard_starts_no_catch_up(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+
+    def discard_then_fail() -> None:
+        supervisor.on_discard_request("")
+        raise RuntimeError("the OBS unit vanished")
+
+    run_while_obs_loads(dependencies, discard_then_fail)
+    assert supervisor.start_or_fail() is False
+    assert "catch-up" not in events
+
+
+def test_a_start_that_failed_starts_no_catch_up(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, _dependencies = make_supervisor(
+        paths, settings, laptop_graph, tmp_path, missing_tools=["ffmpeg"]
+    )
+    assert supervisor.start_or_fail() is False
+    assert "catch-up" not in events
+
+
+def test_while_shutting_down_no_catch_up_starts(paths, settings, laptop_graph, tmp_path, caplog) -> None:
+    supervisor, events, _dependencies, _folder = started_session(
+        paths, settings, laptop_graph, tmp_path, shutting_down=True
+    )
+    with caplog.at_level(logging.INFO):
+        supervisor.stop()
+    assert "catch-up" not in events
+    assert events.count("shutting-down?") == 1
+    assert "the catch-up of missed work waits for the next start" in caplog.text
+
+
+@pytest.mark.parametrize("failure", [UnitError("could not start duotape-catch-up"), RuntimeError("a bug")])
+def test_a_catch_up_that_cannot_start_is_logged_and_the_stop_ends_normally(
+    paths, settings, laptop_graph, tmp_path, caplog, failure: Exception
+) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+
+    def fail_to_start() -> None:
+        raise failure
+
+    dependencies.start_catch_up = fail_to_start
+    with caplog.at_level(logging.WARNING):
+        supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.SAVED
+    assert events[-1] == "tray.hide" and dependencies.session_controls[0].is_closed
+    assert "the catch-up of missed work did not start" in caplog.text
+    shown_summaries = [shown["summary"] for shown in dependencies.notifier.shown]
+    assert shown_summaries[-1] == "Saved 00:01"

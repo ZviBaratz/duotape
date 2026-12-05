@@ -75,6 +75,7 @@ class Harness:
         self.quits: list[int] = []
         self.re_executions = 0
         self.does_exec_succeed = False
+        self.catch_up_failure: Exception | None = None
         self.tray_available = tray_available
         self.trays: list[FakeTray] = []
         self.resident = TrayResident(
@@ -93,8 +94,14 @@ class Harness:
                 re_execute=self._re_execute,
                 quit=self.quits.append,
                 call_later=self.scheduler.call_later,
+                start_catch_up=self._start_catch_up,
             )
         )
+
+    def _start_catch_up(self) -> None:
+        self.events.append("catch-up")
+        if self.catch_up_failure is not None:
+            raise self.catch_up_failure
 
     def _load_settings(self) -> Settings:
         if self.config_error is not None:
@@ -166,6 +173,34 @@ def test_the_tray_may_call_back_while_the_resident_is_built(tmp_path: Path) -> N
     assert harness.started == []
     harness.resident.start("inactive")
     assert harness.tray.is_shown()
+
+
+def test_the_start_starts_the_catch_up_of_missed_work_once_after_showing(harness: Harness) -> None:
+    harness.resident.start("inactive")
+    assert harness.events.count("catch-up") == 1
+    assert harness.events.index("tray.show") < harness.events.index("catch-up")
+    harness.resident.on_session_state("active")
+    harness.resident.on_session_state("inactive")
+    harness.fire_all_timers()
+    assert harness.events.count("catch-up") == 1
+
+
+@pytest.mark.parametrize("state", ["activating", "active", "deactivating"])
+def test_the_start_starts_the_catch_up_during_a_session_too(harness: Harness, state: str) -> None:
+    # The catch-up waits for that session's end, or leaves the work to the catch-up its save starts.
+    harness.resident.start(state)
+    assert harness.events == ["catch-up"]
+
+
+def test_a_catch_up_that_cannot_start_is_logged_and_the_resident_still_shows(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness.catch_up_failure = OSError(2, "No such file or directory")
+    with caplog.at_level(logging.ERROR):
+        harness.resident.start("inactive")
+    assert harness.tray.is_shown()
+    assert harness.quits == []
+    assert "could not start the catch-up of missed work" in caplog.text
 
 
 def test_a_resident_started_during_a_session_stays_hidden(harness: Harness) -> None:
