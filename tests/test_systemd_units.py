@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import dataclasses
 import re
 import subprocess
 from pathlib import Path
@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from duotape import systemd_units
+from duotape.folder_identity import FolderIdentity
 from duotape.systemd_units import (
     LISTENING_COPY_UNIT_PREFIX,
     OBS_UNIT,
@@ -271,16 +272,44 @@ def test_a_job_unit_name_holds_nothing_of_the_folders_name(tmp_path: Path) -> No
 
 
 def test_an_unreadable_folder_gets_a_job_unit_name_from_the_time(tmp_path: Path) -> None:
-    def refuse_to_stat(_folder: Path) -> os.stat_result:
+    def refuse_to_open(_folder: Path) -> FolderIdentity:
         raise PermissionError(13, "Permission denied", str(tmp_path / MEETING_FOLDER_NAME))
 
     unit = job_unit_name(
         TRANSCRIBE_UNIT_PREFIX,
         tmp_path / MEETING_FOLDER_NAME,
         wall_clock=lambda: FALLBACK_NOW_S,
-        stat_folder=refuse_to_stat,
+        read_identity=refuse_to_open,
     )
     assert unit == f"{TRANSCRIBE_UNIT_PREFIX}{int(FALLBACK_NOW_S)}"
+
+
+def test_a_folder_made_in_the_place_of_a_deleted_one_gets_a_job_unit_name_of_its_own(tmp_path: Path) -> None:
+    # ext4 and XFS give a deleted folder's inode number to the next new one at once: recording A's folder deleted
+    # during a call, and B's made, must not leave B's jobs refused as A's.
+    deleted_folder = make_meeting_folder(tmp_path)
+    deleted_folder_inode = deleted_folder.stat().st_ino
+    deleted_folder_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, deleted_folder)
+    deleted_folder.rmdir()
+    new_folder = make_meeting_folder(tmp_path, "2026-11-26_1100_budget-review")
+    if new_folder.stat().st_ino != deleted_folder_inode:
+        pytest.skip("this filesystem did not give the deleted folder's inode number to the new one")
+    assert job_unit_name(TRANSCRIBE_UNIT_PREFIX, new_folder) != deleted_folder_unit
+
+
+def test_two_folders_with_one_inode_number_and_two_generations_get_two_job_unit_names() -> None:
+    first_identity = FolderIdentity(device=0xFD01, inode=0x72A1B30, generation=0x9502A114)
+    second_identity = dataclasses.replace(first_identity, generation=0x182A3A27)
+    first_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, Path("first"), read_identity=lambda _folder: first_identity)
+    second_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, Path("second"), read_identity=lambda _folder: second_identity)
+    assert first_unit == f"{TRANSCRIBE_UNIT_PREFIX}fd01-72a1b30-9502a114"
+    assert second_unit == f"{TRANSCRIBE_UNIT_PREFIX}fd01-72a1b30-182a3a27"
+
+
+def test_a_folder_whose_filesystem_keeps_no_generation_is_named_by_device_and_inode() -> None:
+    identity = FolderIdentity(device=0x2D, inode=0x1F4, generation=None)
+    unit = job_unit_name(LISTENING_COPY_UNIT_PREFIX, Path("folder"), read_identity=lambda _folder: identity)
+    assert unit == f"{LISTENING_COPY_UNIT_PREFIX}2d-1f4"
 
 
 @pytest.mark.parametrize("is_loaded", [True, False])

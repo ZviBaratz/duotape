@@ -30,6 +30,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.session_bus_checks",
     "duotape.file_manager",
     "duotape.file_opener",
+    "duotape.folder_identity",
     "duotape.job_files",
     "duotape.listening_copy",
     "duotape.listening_copy_job",

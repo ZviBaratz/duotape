@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from duotape.folder_identity import FolderIdentity, read_folder_identity
 from duotape.tool_versions import read_systemd_version, too_old_systemd_message
 
 LOGGER = logging.getLogger(__name__)
@@ -236,13 +236,16 @@ def job_unit_name(
     folder: Path,
     *,
     wall_clock: Callable[[], float] = time.time,
-    stat_folder: Callable[[Path], os.stat_result] = os.stat,
+    read_identity: Callable[[Path], FolderIdentity] = read_folder_identity,
 ) -> str:
     """Return the name of a background job's unit, after the meeting folder it works on.
 
     systemd refuses a second unit of a name while the first is loaded, so one folder never has two jobs of a kind
-    running at once, whoever starts them. The name holds the folder's device and inode numbers, in hex: they stay
-    the same when the folder is renamed on its drive, and say nothing of the meeting's title or time.
+    running at once, whoever starts them. The name holds the folder's device, inode and inode generation numbers,
+    in hex (``folder_identity.py``): they stay the same when the folder is renamed on its drive, and say nothing of
+    the meeting's title or time. The generation keeps a folder made in the place of a deleted one, which ext4 and
+    XFS give the same inode number at once, from being taken for it; a filesystem that keeps no generation (tmpfs,
+    FAT, many network and FUSE ones) gets the device and inode only.
 
     Parameters
     ----------
@@ -252,31 +255,37 @@ def job_unit_name(
         The meeting folder the job works on.
     wall_clock
         The time in seconds; names the unit when the folder cannot be looked at.
-    stat_folder
-        Looks the folder up; tests pass a stand-in.
+    read_identity
+        Tells which folder the path names; tests pass a stand-in.
 
     Returns
     -------
     str
-        ``<prefix><device>-<inode>``, or ``<prefix><seconds since the epoch>`` when the folder cannot be looked at:
-        that name does not keep a second job of the folder from starting.
+        ``<prefix><device>-<inode>-<generation>``, or ``<prefix><device>-<inode>`` without a generation, or
+        ``<prefix><seconds since the epoch>`` when the folder cannot be looked at: that last name does not keep a
+        second job of the folder from starting.
     """
     try:
-        folder_status = stat_folder(folder)
+        identity = read_identity(folder)
     except OSError as err:
         # The error's own text would name the folder, which holds the meeting's title.
         LOGGER.warning(
             "cannot name the job's unit after its meeting folder (%s); naming it after the time", err.strerror
         )
         return f"{prefix}{int(wall_clock())}"
-    return f"{prefix}{folder_status.st_dev:x}-{folder_status.st_ino:x}"
+    folder_name_part = f"{identity.device:x}-{identity.inode:x}"
+    if identity.generation is None:
+        return f"{prefix}{folder_name_part}"
+    return f"{prefix}{folder_name_part}-{identity.generation:x}"
 
 
 def is_refused_unit_running(unit: str, is_unit_loaded: Callable[[str], bool] = is_unit_loaded) -> bool:
     """Return whether a unit that systemd just refused to start is loaded, so the job it was to run already runs.
 
     A job's unit is named after its meeting folder (``job_unit_name``), so a loaded unit of that name is the same job,
-    started earlier or elsewhere. A lookup that fails counts as not loaded, so the refusal stands.
+    started earlier or elsewhere. On a filesystem that keeps no inode generation numbers, it can also be the job of a
+    deleted folder whose inode number this one got; those filesystems rarely give an inode number again at once. A
+    lookup that fails counts as not loaded, so the refusal stands.
 
     Parameters
     ----------
