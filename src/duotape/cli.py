@@ -29,6 +29,7 @@ from duotape.config import (
     load_settings,
 )
 from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE, DISCARDING_STATUS
+from duotape.due_work import DueKind, clear_due_mark, count_attempt
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import Urgency, notify_once, notify_replacing
@@ -770,6 +771,11 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     "Transcript ready" serves its buttons. With the turn taken, it waits for a call that began meanwhile to end too.
     Both waits for the call share one ``CALL_END_WAIT_LIMIT_S`` budget: the second gets what the first left. The wait
     for the turn does not count against it.
+
+    The unit also keeps the transcript's mark in the meeting folder (``due_work.py``). It counts an attempt on it as it
+    begins to make the transcript, after both waits, and removes it once the transcript is written or its failure
+    reported. A stop signal, or a recording that is not a file, leaves the mark as it is. A terminal transcription
+    has no mark.
     """
     from duotape.transcription import TranscriptionError, transcribe_recording
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
@@ -813,6 +819,8 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                     call_wait_left_s = max(0.0, CALL_END_WAIT_LIMIT_S - first_call_wait_s)
                     _wait_for_call_end(settings, call_wait_left_s, dependencies)
                 if is_unit:
+                    # The run begins its work now, so it costs an attempt; a run stopped while it waited cost none.
+                    _count_an_attempt(recording, DueKind.TRANSCRIPT)
                     _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
                 # The job runs in a unit whose output is the journal, where progress lines would only add noise.
                 progress_options = {} if is_unit else {"report_progress": _print_progress}
@@ -821,12 +829,20 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                         recording, language, settings, arguments.output, **progress_options
                     )
                 except TranscriptionError as err:
+                    if is_unit:
+                        # A reported failure is final, as after a stop: a retry could say "Transcription failed"
+                        # again at every start.
+                        _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
                     return _report_transcription_failure(str(err), arguments, dependencies)
                 except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
                     # Its notification is the only way the job can say it failed; a journal traceback is not enough.
                     LOGGER.exception("the transcription failed unexpectedly")
                     unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
+                    if is_unit:
+                        _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
                     return _report_transcription_failure(unexpected_failure, arguments, dependencies)
+                if is_unit:
+                    _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
         finally:
             if is_unit:
                 _remove_transcription_phase(dependencies, own_pid)
@@ -849,6 +865,40 @@ def _say_transcription_phase(
         write_phase(dependencies.paths, pid, TranscriptionProgress(phase, recording_started))
     except OSError as err:
         LOGGER.warning("cannot say the transcription's phase: %s", err)
+
+
+def _count_an_attempt(recording: Path, kind: DueKind) -> None:
+    """Count an attempt on a job's mark as the job begins its work; a mark that cannot be counted is only logged.
+
+    Parameters
+    ----------
+    recording
+        The recording the job works on; its meeting folder holds the mark.
+    kind
+        Which job's mark.
+    """
+    try:
+        count_attempt(recording.parent, kind)
+    except OSError as err:
+        # The reason only: the error's own text names the meeting folder.
+        LOGGER.warning("cannot count an attempt on the %s mark: %s", kind, err.strerror)
+
+
+def _clear_the_due_mark(recording: Path, kind: DueKind) -> None:
+    """Remove a job's mark once its output is written or its failure reported; a failure to remove it is only logged.
+
+    Parameters
+    ----------
+    recording
+        The recording the job worked on; its meeting folder holds the mark.
+    kind
+        Which job's mark.
+    """
+    try:
+        clear_due_mark(recording.parent, kind)
+    except OSError as err:
+        # The reason only: the error's own text names the meeting folder.
+        LOGGER.warning("cannot remove the %s mark: %s", kind, err.strerror)
 
 
 def _remove_transcription_phase(dependencies: CliDependencies, pid: int) -> None:
@@ -943,6 +993,9 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
     during the copy deletes its part file and ends the process with ``TERMINATED_EXIT_CODE``. A job that cannot be
     read has no notice to show again, so it serves no buttons; every other end serves them, with Play only when a
     copy exists.
+
+    The copy's mark in the meeting folder (``due_work.py``) gets an attempt counted as the copy begins, and is removed
+    once the copy is written or its failure reported; a stop signal leaves it.
     """
     from duotape.job_files import JobFileError
     from duotape.listening_copy import ListeningCopyError, write_listening_copy
@@ -959,19 +1012,25 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
     if job.recording is not None:
         try:
             with _stop_signal_exits():
+                # Inside the stop signal's scope, so a stop while the mark is written leaves no temporary file.
+                _count_an_attempt(job.recording, DueKind.LISTENING_COPY)
                 copy_path = write_listening_copy(job.recording)
         except ListeningCopyError as err:
             # Its message is safe to show: it holds no path.
             LOGGER.error("no listening copy: %s", err)
+            # A reported failure is final, as after a stop: a retry could say "No listening copy" again at every start.
+            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
             exit_code = _notify_no_listening_copy(str(err), dependencies)
         except Exception:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
             # The notification is the only way the job can say it failed; the traceback may name paths, so only the
             # journal gets it.
             LOGGER.exception("the listening copy failed unexpectedly")
+            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
             exit_code = _notify_no_listening_copy(UNEXPECTED_LISTENING_COPY_FAILURE_REASON, dependencies)
         else:
             # The unit's output is the journal, which only its owner reads; the live check looks for the path there.
             LOGGER.info("listening copy written: %s", copy_path)
+            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
     _serve_saved_buttons(job, copy_path, dependencies)
     return exit_code
 

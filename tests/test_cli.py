@@ -41,6 +41,7 @@ from duotape.cli import (
 )
 from duotape.config import DEFAULT_CONFIG_TEMPLATE, VIDEO_MODE, ConfigError, Settings, load_settings
 from duotape.desktop_entry import render_desktop_entry
+from duotape.due_work import DueKind, DueMark, read_due_mark, write_due_mark
 from duotape.launcher_location import LauncherNotFoundError
 from duotape.listening_copy import ListeningCopyError
 from duotape.listening_copy_job import ListeningCopyJob, launch_listening_copy_unit
@@ -2412,3 +2413,282 @@ def test_tray_commands_are_desktop_commands_and_the_resident_logs_at_info() -> N
     assert notifies_on_error(build_parser().parse_args(["tray"]))
     assert notifies_on_error(build_parser().parse_args(["_tray"]))
     assert log_level_for(build_parser().parse_args(["_tray"])) == logging.INFO
+
+
+# --- the marks of work due ----------------------------------------------------------------------------------------
+
+
+def mark_due(recording: Path, kind: DueKind, attempts: int = 0) -> None:
+    """Mark a job's work due on ``recording``, as the supervisor does before it starts the job."""
+    language = "en" if kind is DueKind.TRANSCRIPT else None
+    write_due_mark(recording.parent, kind, DueMark(recording.name, language=language, attempts=attempts))
+
+
+def attempts_on(recording: Path, kind: DueKind) -> int | None:
+    """Return the attempts counted on the mark of ``recording``'s folder, or None when it has no mark."""
+    reading = read_due_mark(recording.parent, kind)
+    assert reading is None or isinstance(reading, DueMark)
+    return None if reading is None else reading.attempts
+
+
+def note_attempts_while_transcribing(
+    recording: Path, monkeypatch: pytest.MonkeyPatch, transcribe_outcome: Callable[[], Path]
+) -> list[str]:
+    """Patch the waits for the call and the transcription to note the attempts the mark held as each began."""
+    seen: list[str] = []
+
+    def wait_for_call_end(*_arguments: object) -> float:
+        seen.append(f"wait ({attempts_on(recording, DueKind.TRANSCRIPT)})")
+        return 0.0
+
+    def transcribe(*_arguments: object, **_options: object) -> Path:
+        seen.append(f"transcribe ({attempts_on(recording, DueKind.TRANSCRIPT)})")
+        return transcribe_outcome()
+
+    monkeypatch.setattr("duotape.cli._wait_for_call_end", wait_for_call_end)
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
+    return seen
+
+
+def unit_transcription_command_line(paths: RuntimePaths, recording: Path) -> list[str]:
+    """Return the transcription unit's command line for a job on ``recording``."""
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    return ["transcribe", "--job", str(job_file), "--wait-for-call-end", "--notify"]
+
+
+def test_a_unit_transcription_counts_an_attempt_only_once_it_begins_making(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run that waits for a call, or for its turn, has done nothing yet: stopped then, it costs no attempt.
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    transcript = recording.with_name("meeting_transcript.md")
+    seen = note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    assert main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies()) == 0
+    assert seen == ["wait (0)", "wait (0)", "transcribe (1)"]
+
+
+def test_a_written_transcript_clears_its_mark_before_transcript_ready(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT, attempts=1)
+    transcript = recording.with_name("meeting_transcript.md")
+    transcript.write_text("# Transcript", encoding="utf-8")
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    system = FakeSystem(paths)
+    attempts_at_the_buttons: list[int | None] = []
+
+    def serve_and_note(_notice: ButtonNotice, _buttons: Sequence[NoticeButton]) -> bool:
+        attempts_at_the_buttons.append(attempts_on(recording, DueKind.TRANSCRIPT))
+        return True
+
+    dependencies = system.dependencies()
+    dependencies.serve_buttons = serve_and_note
+    assert main(unit_transcription_command_line(paths, recording), dependencies) == 0
+    assert attempts_at_the_buttons == [None]
+
+
+@pytest.mark.parametrize("failure", [TranscriptionError("no model"), RuntimeError("boom")])
+def test_a_failed_unit_transcription_clears_its_mark_and_says_so(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    # A reported failure is final, as after a stop: tried again, it would say "Transcription failed" at every start.
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+
+    def fail() -> Path:
+        raise failure
+
+    note_attempts_while_transcribing(recording, monkeypatch, fail)
+    system = FakeSystem(paths)
+    attempts_at_the_notice: list[int | None] = []
+    dependencies = system.dependencies()
+
+    def notify_and_note(summary: str, body: str, *urgency: object, **options: object) -> None:
+        attempts_at_the_notice.append(attempts_on(recording, DueKind.TRANSCRIPT))
+        system.record_notification(summary, body, *urgency, **options)
+
+    dependencies.notify = notify_and_note
+    assert main(unit_transcription_command_line(paths, recording), dependencies) == 1
+    assert system.notifications == ["Transcription failed"]
+    assert attempts_at_the_notice == [None]
+
+
+@pytest.mark.parametrize(("stopped_during", "attempts_left"), [("the wait", 0), ("the transcription", 1)])
+def test_a_stopped_unit_transcription_keeps_its_mark(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_during: str, attempts_left: int
+) -> None:
+    # A logout or a power-off stops the unit with SIGTERM: the transcript is still due, so its mark stays.
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+
+    def receive_sigterm(*_arguments: object, **_options: object) -> Path:
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the stop signal did not end the transcription")
+
+    if stopped_during == "the wait":
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", receive_sigterm)
+    else:
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: 0.0)
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit):
+        main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies())
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+    assert attempts_on(recording, DueKind.TRANSCRIPT) == attempts_left
+
+
+def test_a_unit_transcription_of_a_missing_recording_keeps_its_mark(paths: RuntimePaths, tmp_path: Path) -> None:
+    recording = make_dated_recording(tmp_path)
+    command_line = unit_transcription_command_line(paths, recording)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    recording.unlink()
+    assert main(command_line, FakeSystem(paths).dependencies()) == 1
+    assert attempts_on(recording, DueKind.TRANSCRIPT) == 0
+
+
+def test_a_terminal_transcription_leaves_the_mark_alone(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: recording.with_name("meeting_transcript.md"))
+    assert main(["transcribe", str(recording)], FakeSystem(paths).dependencies()) == 0
+    assert attempts_on(recording, DueKind.TRANSCRIPT) == 0
+
+
+def test_a_unit_transcription_without_a_mark_writes_none(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = make_dated_recording(tmp_path)
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: recording.with_name("meeting_transcript.md"))
+    assert main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies()) == 0
+    assert [path.name for path in recording.parent.iterdir()] == [recording.name]
+
+
+def fail_with_a_read_only_folder(*_arguments: object) -> None:
+    raise PermissionError(13, "Permission denied", "/home/user/Recordings/2026-12-02_0936_board-call")
+
+
+def test_a_mark_that_cannot_be_counted_or_cleared_does_not_change_the_transcription(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recording = make_dated_recording(tmp_path)
+    transcript = recording.with_name("meeting_transcript.md")
+    transcript.write_text("# Transcript", encoding="utf-8")
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    monkeypatch.setattr("duotape.cli.count_attempt", fail_with_a_read_only_folder)
+    monkeypatch.setattr("duotape.cli.clear_due_mark", fail_with_a_read_only_folder)
+    system = FakeSystem(paths)
+    with caplog.at_level(logging.WARNING, logger="duotape"):
+        assert main(unit_transcription_command_line(paths, recording), system.dependencies()) == 0
+    assert [notice.summary for notice, _buttons in system.served] == ["Transcript ready"]
+    assert "cannot count an attempt on the transcript mark" in caplog.text
+    assert "cannot remove the transcript mark" in caplog.text
+    assert "board-call" not in caplog.text
+
+
+def listening_copy_recording(tmp_path: Path) -> Path:
+    """Return the recording of a meeting folder made on the spot, its listening copy marked due."""
+    folder = tmp_path / "2026-12-02_0936_board-call"
+    folder.mkdir()
+    recording = folder / "2026-12-02_0936_board-call.mka"
+    recording.write_bytes(b"flac")
+    mark_due(recording, DueKind.LISTENING_COPY)
+    return recording
+
+
+def test_the_listening_copy_counts_an_attempt_before_the_mix_and_clears_it_before_saved(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+    copy = recording.with_name("2026-12-02_0936_board-call_mixed.opus")
+    seen: list[str] = []
+
+    def write_copy(recording_given: Path, **_options: object) -> Path:
+        seen.append(f"mix ({attempts_on(recording_given, DueKind.LISTENING_COPY)})")
+        copy.write_bytes(b"opus")
+        return copy
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy)
+    system = FakeSystem(paths)
+
+    def serve_and_note(notice: ButtonNotice, _buttons: Sequence[NoticeButton]) -> bool:
+        seen.append(f"{notice.summary} ({attempts_on(recording, DueKind.LISTENING_COPY)})")
+        return True
+
+    system.serve_buttons = serve_and_note  # type: ignore[method-assign]
+    exit_code, _shown = run_listening_copy_command(paths, recording, system=system)
+    assert exit_code == 0
+    assert seen == ["mix (1)", "Saved 00:42 (None)"]
+
+
+@pytest.mark.parametrize("failure", [ListeningCopyError("the disk is nearly full"), ValueError("a bug")])
+def test_a_failed_listening_copy_clears_its_mark_and_says_so(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+
+    def fail_to_write(*_arguments: object, **_options: object) -> Path:
+        raise failure
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_to_write)
+    system = FakeSystem(paths)
+    attempts_at_the_notice: list[int | None] = []
+    dependencies = system.dependencies()
+
+    def notify_and_note(summary: str, *_arguments: object, **_options: object) -> None:
+        attempts_at_the_notice.append(attempts_on(recording, DueKind.LISTENING_COPY))
+        system.notifications.append(summary)
+
+    dependencies.notify = notify_and_note
+    job_file = write_listening_copy_job_file(paths, saved_listening_copy_job(recording, recording.parent))
+    assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
+    assert system.notifications == ["No listening copy"]
+    assert attempts_at_the_notice == [None]
+
+
+def test_a_stop_signal_during_the_listening_copy_keeps_its_mark_counted(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_stop_signal_handler: Callable[[int, object], None],
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+
+    def stopped_mid_copy(*_arguments: object, **_options: object) -> Path:
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the stop signal did not end the listening copy")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", stopped_mid_copy)
+    with pytest.raises(SystemExit):
+        run_listening_copy_command(paths, recording)
+    assert attempts_on(recording, DueKind.LISTENING_COPY) == 1
+
+
+def test_a_buttons_only_job_leaves_a_mark_in_its_folder_alone(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+    exit_code, _shown = run_listening_copy_command(paths, None, folder=recording.parent)
+    assert exit_code == 0
+    assert attempts_on(recording, DueKind.LISTENING_COPY) == 0
+
+
+def test_a_listening_copy_mark_that_cannot_be_counted_or_cleared_does_not_change_the_copy(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+    copy = recording.with_name("2026-12-02_0936_board-call_mixed.opus")
+    copy.write_bytes(b"opus")
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", lambda _recording, **_options: copy)
+    monkeypatch.setattr("duotape.cli.count_attempt", fail_with_a_read_only_folder)
+    monkeypatch.setattr("duotape.cli.clear_due_mark", fail_with_a_read_only_folder)
+    system = FakeSystem(paths)
+    with caplog.at_level(logging.WARNING, logger="duotape"):
+        exit_code, shown = run_listening_copy_command(paths, recording, system=system)
+    assert exit_code == 0 and shown == []
+    assert [button.label for button in system.served[0][1]] == ["Play", "Open folder"]
+    assert "cannot count an attempt on the listening-copy mark" in caplog.text
+    assert "cannot remove the listening-copy mark" in caplog.text
