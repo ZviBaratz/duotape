@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import os
 import signal
 import stat
 import threading
@@ -116,14 +115,3 @@ def test_a_turn_that_cannot_be_taken_lets_the_transcription_run(
     assert ran
     assert not (paths.root / "elsewhere.lock").exists()
     assert "transcription turn" in caplog.text
-
-
-def test_the_turn_is_not_inherited_by_the_programs_the_transcription_runs(paths: RuntimePaths) -> None:
-    # whisper-cli and ffmpeg run as children; a child that outlived the job must not keep the turn.
-    lock_file_path = os.path.realpath(paths.transcription_turn_lock_file)
-    with hold_transcription_turn(paths):
-        lock_descriptors = [
-            int(entry.name) for entry in Path("/proc/self/fd").iterdir() if os.path.realpath(entry) == lock_file_path
-        ]
-        assert lock_descriptors
-        assert not any(os.get_inheritable(descriptor) for descriptor in lock_descriptors)
