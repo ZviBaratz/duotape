@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import enum
 import logging
 import subprocess
 import time
@@ -57,7 +58,7 @@ SESSION_STOP_TIMEOUT_S = 120
 SYSTEMCTL_TIMEOUT_S = 15
 # How long each manager is given to say whether it is stopping. It is asked between "Saved" and the start of the
 # jobs, so a bus that does not answer must not hold them up for long; a manager that does not answer in time counts
-# as not stopping.
+# as not stopping there. A job stopped by a signal asks too, within the seconds a power-off leaves it.
 MANAGER_STATE_TIMEOUT_S = 3
 # Every unit creates its files owner-only. A unit's first process is started by the systemd user manager, so it does
 # not inherit the umask duotape sets for itself; OBS, which is not duotape's code, relies on this property alone.
@@ -69,11 +70,26 @@ EXPAND_ENVIRONMENT_OPTION = "--expand-environment"
 # What ``systemctl is-system-running`` prints while a manager heads for its end: the system manager's power-off or
 # reboot, or the user manager's exit.target once the user's last login ends.
 MANAGER_STOPPING_STATE = "stopping"
-# Asked of the system manager, then of the user manager.
+# What ``systemctl is-system-running`` prints when it says nothing of a stop, as no answer does: nothing at all,
+# ``unknown`` (the manager cannot tell its own state) or ``offline`` (the manager is not running).
+UNANSWERED_MANAGER_STATES = frozenset({"", "unknown", "offline"})
+# Asked of the user manager, then of the system manager. The user manager answers over its own socket, without the
+# system bus, which a power-off may have stopped already.
 MANAGER_STATE_COMMANDS = (
-    ("systemctl", "is-system-running"),
     ("systemctl", "--user", "is-system-running"),
+    ("systemctl", "is-system-running"),
 )
+
+
+class ManagerStopState(enum.Enum):
+    """Whether a systemd manager is stopping, as the system manager and the user manager say it."""
+
+    # One of them says it stops: a power-off or a reboot, or the end of the user's last login.
+    STOPPING = "stopping"
+    # Both answered, and neither stops.
+    NOT_STOPPING = "not stopping"
+    # Neither says it stops, but one did not answer, or did not know.
+    CANNOT_TELL = "cannot tell"
 
 
 class UnitError(RuntimeError):
@@ -335,29 +351,51 @@ def is_refused_unit_running(unit: str, is_unit_loaded: Callable[[str], bool] = i
         return False
 
 
+def read_manager_stop_state() -> ManagerStopState:
+    """Return whether the system's or the user's systemd manager is stopping, or that it cannot be told.
+
+    ``systemctl --user is-system-running`` prints ``stopping`` while the user manager heads for ``exit.target``, as
+    the user's last login ends, and ``systemctl is-system-running`` prints it while the system manager powers off or
+    reboots. The printed state is read, not the exit code, which is non-zero for ``degraded`` too. The user manager is
+    asked first, and the first ``stopping`` settles it. A manager that cannot be asked (no ``systemctl``, no answer
+    within ``MANAGER_STATE_TIMEOUT_S``), or that prints ``unknown``, ``offline`` or nothing, has not answered.
+
+    Returns
+    -------
+    ManagerStopState
+        STOPPING when either manager says it stops; NOT_STOPPING when both answered and neither does; CANNOT_TELL
+        otherwise.
+    """
+    has_unanswered_manager = False
+    for state_command in MANAGER_STATE_COMMANDS:
+        try:
+            completed = _run_systemctl(state_command, timeout_s=MANAGER_STATE_TIMEOUT_S)
+        except (UnitError, OSError) as err:
+            LOGGER.warning("cannot tell whether a systemd manager is stopping: %s", err)
+            has_unanswered_manager = True
+            continue
+        manager_state = completed.stdout.strip()
+        if manager_state == MANAGER_STOPPING_STATE:
+            return ManagerStopState.STOPPING
+        if manager_state in UNANSWERED_MANAGER_STATES:
+            has_unanswered_manager = True
+    if has_unanswered_manager:
+        return ManagerStopState.CANNOT_TELL
+    return ManagerStopState.NOT_STOPPING
+
+
 def is_shutting_down() -> bool:
     """Return whether the system's or the user's systemd manager is stopping, so a job started now would be killed.
 
-    ``systemctl is-system-running`` prints ``stopping`` while the system manager powers off or reboots, and
-    ``systemctl --user is-system-running`` prints it while the user manager heads for ``exit.target``, as the user's
-    last login ends. The printed state is read, not the exit code, which is non-zero for ``degraded`` too. A manager
-    that cannot be asked (no ``systemctl``, no answer within ``MANAGER_STATE_TIMEOUT_S``) counts as not stopping, so
-    the jobs start as they always did.
+    A manager that cannot be asked counts as not stopping, so the jobs start as they always did
+    (``read_manager_stop_state`` says more).
 
     Returns
     -------
     bool
         True when either manager says it is stopping.
     """
-    for state_command in MANAGER_STATE_COMMANDS:
-        try:
-            completed = _run_systemctl(state_command, timeout_s=MANAGER_STATE_TIMEOUT_S)
-        except (UnitError, OSError) as err:
-            LOGGER.warning("cannot tell whether a systemd manager is stopping: %s", err)
-            continue
-        if completed.stdout.strip() == MANAGER_STOPPING_STATE:
-            return True
-    return False
+    return read_manager_stop_state() is ManagerStopState.STOPPING
 
 
 def parse_main_pid(systemctl_output: str) -> int | None:
