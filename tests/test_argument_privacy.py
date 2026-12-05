@@ -208,3 +208,19 @@ def test_no_job_units_name_holds_the_meeting(meeting_folder: Path, tmp_path: Pat
     )
     assert len(started_units) == 2
     assert not any(holds_the_meeting(unit) for unit in started_units), started_units
+
+
+def test_the_catch_up_units_arguments_hold_no_path_of_a_meeting(tmp_path: Path) -> None:
+    from duotape.catch_up import build_catch_up_run_command, start_catch_up_unit
+
+    started_commands: list[list[str]] = []
+
+    def note_the_command(_unit: str, command: list[str], **_options: object) -> None:
+        started_commands.append(command)
+
+    start_catch_up_unit(LAUNCHER, {}, start_unit=note_the_command)
+    (command,) = started_commands
+    assert command == [str(LAUNCHER), "_catch-up"]
+    run_command = build_catch_up_run_command(LAUNCHER, {"DUOTAPE_CONFIG": str(tmp_path / "config.toml")})
+    assert not any(holds_the_meeting(argument) for argument in run_command), run_command
+    assert run_command[-3:] == ["--", str(LAUNCHER), "_catch-up"]

@@ -68,7 +68,10 @@ class FakeUnitStarter:
 def test_the_transcription_units_arguments_hold_only_the_job_file(paths: RuntimePaths) -> None:
     # It waits up to two hours for the call to end; a path in its arguments named the meeting that whole time.
     start_unit = FakeUnitStarter()
-    launch_transcription_unit(RECORDING, "de", paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    is_started = launch_transcription_unit(
+        RECORDING, "de", paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit
+    )
+    assert is_started is True
     ((unit, command, options),) = start_unit.started
     assert unit.startswith(TRANSCRIBE_UNIT_PREFIX)
     assert not any("board" in argument for argument in command)
@@ -152,7 +155,7 @@ def test_a_refusal_while_the_folders_transcription_runs_starts_nothing_and_says_
         job_file.unlink()
     start_unit = FakeUnitStarter(refusal=UnitError(f"could not start {running_unit}: Unit already exists"))
     is_unit_loaded = FakeLoadedUnits({running_unit})
-    launch_transcription_unit(
+    is_started = launch_transcription_unit(
         recording,
         "en",
         paths=paths,
@@ -161,6 +164,7 @@ def test_a_refusal_while_the_folders_transcription_runs_starts_nothing_and_says_
         start_unit=start_unit,
         is_unit_loaded=is_unit_loaded,
     )
+    assert is_started is False
     assert is_unit_loaded.asked == [running_unit]
     assert list(paths.root.iterdir()) == []
 

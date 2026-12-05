@@ -2460,6 +2460,46 @@ def test_tray_commands_are_desktop_commands_and_the_resident_logs_at_info() -> N
     assert log_level_for(build_parser().parse_args(["_tray"])) == logging.INFO
 
 
+# --- the catch-up of missed work --------------------------------------------------------------------------------------
+
+
+def test_the_catch_up_command_runs_the_catch_up_with_the_command_lines_settings_and_session_state(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from duotape import catch_up
+
+    caught_up: list[catch_up.CatchUpDependencies] = []
+
+    def fake_run_catch_up(dependencies: catch_up.CatchUpDependencies) -> int:
+        caught_up.append(dependencies)
+        return 0
+
+    monkeypatch.setattr(catch_up, "run_catch_up", fake_run_catch_up)
+    settings = Settings(language="de")
+    assert main(["_catch-up"], FakeSystem(paths, unit_state="deactivating").dependencies(settings)) == 0
+    (dependencies,) = caught_up
+    assert dependencies.load_settings() is settings
+    assert dependencies.read_session_state() == "deactivating"
+
+
+def test_the_catch_up_command_is_hidden_logs_at_info_and_never_notifies(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # It runs in a unit of its own; it shows nothing, even when it fails.
+    assert "_catch-up" not in help_text_of(["--help"], paths, capsys)
+    catch_up_arguments = build_parser().parse_args(["_catch-up"])
+    assert log_level_for(catch_up_arguments) == logging.INFO
+    assert not notifies_on_error(catch_up_arguments)
+
+
+def test_the_catch_up_units_command_is_one_the_command_line_takes() -> None:
+    from duotape.catch_up import catch_up_command
+
+    launcher, *command_line = catch_up_command(LAUNCHER)
+    assert launcher == str(LAUNCHER)
+    assert build_parser().parse_args(command_line).command == "_catch-up"
+
+
 # --- the marks of work due ----------------------------------------------------------------------------------------
 
 

@@ -65,7 +65,8 @@ def test_the_unit_command_holds_only_the_job_file(paths: RuntimePaths) -> None:
 
 def test_the_job_file_holds_the_recording_the_folder_and_the_raw_saved_notice(paths: RuntimePaths) -> None:
     start_unit = FakeUnitStarter()
-    launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    is_started = launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    assert is_started is True
     job_file = Path(start_unit.started[0][1][3])
     assert json.loads(job_file.read_text(encoding="utf-8")) == {
         "recording": str(RECORDING),
@@ -155,9 +156,10 @@ def test_a_refusal_while_the_folders_listening_copy_runs_starts_nothing_and_says
         job_file.unlink()
     start_unit = FakeUnitStarter(refusal=UnitError(f"could not start {running_unit}: Unit already exists"))
     is_unit_loaded = FakeLoadedUnits({running_unit})
-    launch_listening_copy_unit(
+    is_started = launch_listening_copy_unit(
         job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit, is_unit_loaded=is_unit_loaded
     )
+    assert is_started is False
     assert is_unit_loaded.asked == [running_unit]
     assert list(paths.root.iterdir()) == []
 

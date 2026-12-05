@@ -109,7 +109,7 @@ def launch_listening_copy_unit(
     start_unit: Callable[..., None] = start_transient_unit,
     is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
     wall_clock: Callable[[], float] = time.time,
-) -> None:
+) -> bool:
     """Start the listening-copy unit, which writes a recording's copy and shows "Saved" again with its buttons.
 
     The unit is named after the job's meeting folder. When systemd refuses it because a unit of that name is loaded,
@@ -131,6 +131,11 @@ def launch_listening_copy_unit(
         Whether systemd holds a unit, asked after a refusal; replaced in tests.
     wall_clock
         The time in seconds, which names the unit when its folder cannot be looked at.
+
+    Returns
+    -------
+    bool
+        True when the unit was started; False when a unit of its name was loaded already, so nothing was.
 
     Raises
     ------
@@ -163,13 +168,14 @@ def launch_listening_copy_unit(
         job_file.unlink(missing_ok=True)
         if is_refused_unit_running(unit, is_unit_loaded):
             LOGGER.info("%s already runs; the folder's listening copy is not started twice", unit)
-            return
+            return False
         raise
     except BaseException:
         # Whatever stopped the unit from starting (a refusal, a missing systemctl, an interrupt), no unit will read
         # the job; it is re-raised.
         job_file.unlink(missing_ok=True)
         raise
+    return True
 
 
 def _saved_notice_fields(saved_notice: ButtonNotice | None) -> dict[str, str]:

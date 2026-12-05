@@ -88,7 +88,7 @@ def launch_transcription_unit(
     start_unit: Callable[..., None] = start_transient_unit,
     is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
     wall_clock: Callable[[], float] = time.time,
-) -> None:
+) -> bool:
     """Start the transcription of a recording in a unit of its own, after the call ends.
 
     The unit is named after the recording's meeting folder. When systemd refuses it because a unit of that name is
@@ -113,6 +113,11 @@ def launch_transcription_unit(
     wall_clock
         The time in seconds, which names the unit when its folder cannot be looked at.
 
+    Returns
+    -------
+    bool
+        True when the unit was started; False when a unit of its name was loaded already, so nothing was.
+
     Raises
     ------
     UnitError
@@ -136,5 +141,6 @@ def launch_transcription_unit(
         job_file.unlink(missing_ok=True)
         if is_refused_unit_running(unit, is_unit_loaded):
             LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
-            return
+            return False
         raise
+    return True

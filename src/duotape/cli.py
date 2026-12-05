@@ -73,9 +73,10 @@ from duotape.watchdog import DeviceDescriptions, HealthWarning, describe_warning
 LOGGER = logging.getLogger("duotape")
 # The commands that run as units, whose output goes to the journal, where INFO lines help. Every other command's
 # output is a terminal, where only warnings and errors belong.
-COMMANDS_THAT_LOG_AT_INFO = frozenset({"_session", "_after-session", "_listening-copy", "_tray"})
+COMMANDS_THAT_LOG_AT_INFO = frozenset({"_session", "_after-session", "_listening-copy", "_tray", "_catch-up"})
 # The commands the desktop runs (a shortcut key or a unit), where nobody reads stderr: an error becomes a notification.
-# They answer a different question from COMMANDS_THAT_LOG_AT_INFO, but `_listening-copy` belongs in both.
+# They answer a different question from COMMANDS_THAT_LOG_AT_INFO, but `_listening-copy` belongs in both. The
+# catch-up of missed work runs as a unit too, but shows nothing of its own, its errors included.
 DESKTOP_COMMANDS = ("toggle", "start", "stop", "tray", "_tray", "_session", "_after-session", "_listening-copy")
 # The session's supervisor handles SIGINT itself: it is how its unit is stopped, and its handler is the first thing
 # `run` installs, so no KeyboardInterrupt reaches `main` once it runs. One that arrives earlier (while the command
@@ -312,6 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands.add_parser("_after-session")
     listening_copy_parser = subcommands.add_parser("_listening-copy")
     listening_copy_parser.add_argument("--job", type=Path, required=True)
+    subcommands.add_parser("_catch-up")
     return parser
 
 
@@ -1047,6 +1049,36 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
     return exit_code
 
 
+def command_catch_up(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
+    """Start again the transcripts and listening copies cut short, the catch-up unit's command (``catch_up.py``).
+
+    It shows nothing of its own; what it does and why goes to the journal.
+
+    Parameters
+    ----------
+    arguments
+        The parsed command line (``_catch-up`` takes no arguments).
+    dependencies
+        The config, the session unit's state, the runtime folder, the launcher and the environment the jobs it
+        starts are given.
+
+    Returns
+    -------
+    int
+        The catch-up's exit code.
+    """
+    from duotape import catch_up
+
+    catch_up_dependencies = catch_up.production_catch_up_dependencies(
+        dependencies.paths,
+        dependencies.find_launcher(),
+        dependencies.environment,
+        load_settings=dependencies.load_settings,
+        read_session_state=lambda: dependencies.unit_state(SESSION_UNIT),
+    )
+    return catch_up.run_catch_up(catch_up_dependencies)
+
+
 def command_doctor(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
     """Report on everything duotape needs, without changing anything.
 
@@ -1164,6 +1196,7 @@ COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, CliDependencies], int]
     "_session": command_session,
     "_after-session": command_after_session,
     "_listening-copy": command_listening_copy,
+    "_catch-up": command_catch_up,
 }
 
 

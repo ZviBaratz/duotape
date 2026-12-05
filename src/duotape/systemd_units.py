@@ -1,4 +1,4 @@
-"""Transient systemd user units: the session, OBS, the transcription jobs and the listening copies."""
+"""Transient systemd user units: the session, OBS, the transcription jobs, the listening copies and the catch-up."""
 
 from __future__ import annotations
 
@@ -29,6 +29,12 @@ TRANSCRIBE_UNIT_PREFIX = "duotape-transcribe-"
 LISTENING_COPY_UNIT_PREFIX = "duotape-listening-copy-"
 # The transcription and the listening copy are background jobs; a call or the user's own work comes first.
 BACKGROUND_JOB_NICENESS = 10
+# The catch-up of missed work (``catch_up.py``). Its fixed name keeps two from running at once.
+CATCH_UP_UNIT = "duotape-catch-up"
+# How long the catch-up may run before systemd stops it, so a recordings folder on a network drive that hangs cannot
+# hold it forever. A stopped catch-up ends where it is, its marks as they were: a job it was starting then may not
+# start, and its job file may stay in the runtime folder, owner-only, until that folder is removed at logout.
+CATCH_UP_RUNTIME_LIMIT_S = 300
 # The desktop session variables a unit needs to show windows, notifications and a tray icon, and the variables that
 # say where duotape's and OBS's config and data are, so a unit reads the same files as the command that started it.
 # The systemd user manager does not always have them, so they are passed explicitly.
@@ -117,6 +123,11 @@ def tray_unit_properties() -> list[str]:
         f"StartLimitBurst={TRAY_START_LIMIT_BURST}",
         f"StartLimitIntervalSec={TRAY_START_LIMIT_INTERVAL_S}",
     ]
+
+
+def catch_up_unit_properties() -> list[str]:
+    """Return the catch-up's unit properties: a background job's priority, and its time limit."""
+    return [f"Nice={BACKGROUND_JOB_NICENESS}", f"RuntimeMaxSec={CATCH_UP_RUNTIME_LIMIT_S}"]
 
 
 def build_systemd_run_command(
