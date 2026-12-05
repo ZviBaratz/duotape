@@ -28,15 +28,30 @@ pytestmark = [
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 ANSWER_PREFIX = "answered:"
 # A supervisor of its own: it serves the control, answers each discard with the ID it was given, and runs until stopped.
+# The control asks for its bus name without waiting for the bus to grant it, so the supervisor says it is ready only
+# once the bus names an owner: a call made before that finds nobody serving (ServiceUnknown), and one made while the
+# test holds the supervisor stopped would find nobody for good.
 SUPERVISOR_SCRIPT = f"""
 import sys
 
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
-from duotape.session_control import serve_session_control
+from duotape.session_bus import connect
+from duotape.session_control import SESSION_CONTROL_BUS_NAME, serve_session_control
 
-control = serve_session_control(lambda invocation_id: "{ANSWER_PREFIX}" + invocation_id, bus_address=sys.argv[1])
-print("{READY_LINE}", flush=True)
+bus_address = sys.argv[1]
+control = serve_session_control(lambda invocation_id: "{ANSWER_PREFIX}" + invocation_id, bus_address=bus_address)
+
+
+def say_ready_once_the_name_is_owned(_connection, _name, _owner):
+    print("{READY_LINE}", flush=True)
+
+
+name_watch_connection = connect(Gio, bus_address)
+Gio.bus_watch_name_on_connection(
+    name_watch_connection, SESSION_CONTROL_BUS_NAME, Gio.BusNameWatcherFlags.NONE,
+    say_ready_once_the_name_is_owned, None,
+)
 GLib.MainLoop().run()
 """
 FAILING_SUPERVISOR_SCRIPT = SUPERVISOR_SCRIPT.replace(
