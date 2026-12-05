@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -28,6 +27,7 @@ from duotape.config import Settings, TranscriberSettings
 from duotape.fs_utils import atomic_write_text
 from duotape.media_descriptors import descriptor_input_arguments, descriptor_url_arguments, open_for_reading
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, is_listening_copy
+from duotape.transcription_work_folder import hold_work_folder
 
 WHISPER_SAMPLE_RATE_HZ = 16000
 WHISPER_BEAM_SIZE = 5
@@ -500,9 +500,9 @@ def transcribe_recording(
     model_path = check_prerequisites(settings.transcriber, language)
     speaker_tracks = choose_speaker_tracks(read_stream_layout(recording), settings.my_label, settings.their_label)
     all_segments: list[Segment] = []
-    # Intermediate audio is private too, and is deleted when the run ends, whether it succeeds or not.
-    with tempfile.TemporaryDirectory(prefix=".transcribe-", dir=recording.parent) as work_dir_name:
-        work_dir = Path(work_dir_name)
+    # Intermediate audio is private too: its work folder is removed when the run ends, whether it succeeds or not,
+    # and a killed run's by the next transcription in this meeting folder or by the next catch-up.
+    with hold_work_folder(recording.parent) as work_dir:
         track_count = len(speaker_tracks)
         for track_number, track in enumerate(speaker_tracks):
             track_position = track_number + 1

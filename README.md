@@ -435,6 +435,8 @@ its work three times without finishing (a transcription still waiting for a call
 begun), or when its recording was moved or deleted, its transcript or copy is there already, or, for a transcript,
 transcription is turned off or whisper.cpp is not set up for its language. Nothing marks a transcript after a stop
 without one or a discard, or any work of a recording that stopped unexpectedly, so the catch-up never makes those.
+The catch-up also deletes, in every meeting folder, the work folder of a transcription that was cut short (see
+"Privacy and backups"), even when that transcript is given up.
 
 **The session's D-Bus name.** From the moment a recording starts until its stop ends, the supervisor owns
 `io.github.zvibaratz.duotape.Session` on the session bus, with one method, `Discard`; once a save has begun, it answers
@@ -489,6 +491,10 @@ Logs: `journalctl --user -u duotape-session` (and `-u duotape-obs`, `-u 'duotape
     `.listening-copy-due.json`, owner-only like the folder (see "Missed work"). It holds the recording's file name,
     which the folder's name already carries, a format version, a count of attempts and, for a transcript, its
     language. It goes once the work is done or given up, or you stop it yourself.
+  - While a transcript is being made, its meeting folder holds a hidden work folder, `.transcribe-` and 8 random
+    characters, with each side's audio as whisper.cpp reads it. It is deleted when the transcription ends, whether it
+    succeeds or not. One that a crash or a power-off cut short is deleted by the next catch-up (when the tray app
+    starts, or after the next recording; see "Missed work"), or when that recording is next transcribed.
   - **No meeting title in another user's process list.** Every local user can read any process's arguments, so
     duotape keeps the title and the meeting's file names out of them. The session reads the title from an
     owner-only file in `$XDG_RUNTIME_DIR/duotape/`, and the transcription and listening-copy jobs read the

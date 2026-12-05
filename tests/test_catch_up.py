@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
 import logging
 import os
@@ -98,6 +99,7 @@ class FakeWorld:
         self.launch_failure: Exception | None = None
         self.listening_copy_jobs: list[ListeningCopyJob] = []
         self.monotonic_s = 0.0
+        self.leftover_removal_failure: Exception | None = None
 
     def dependencies(self) -> CatchUpDependencies:
         return CatchUpDependencies(
@@ -109,6 +111,7 @@ class FakeWorld:
             is_transcriber_ready=lambda _settings, _language: self.is_transcriber_ready,
             launch_transcription=self.launch_transcription,
             launch_listening_copy=self.launch_listening_copy,
+            remove_leftover_work_folders=self.remove_leftover_work_folders,
             sleep=self.sleep,
             monotonic_clock=lambda: self.monotonic_s,
         )
@@ -146,6 +149,11 @@ class FakeWorld:
         self.listening_copy_jobs.append(job)
         self.events.append(f"listening-copy:{job.recording}")
         return True
+
+    def remove_leftover_work_folders(self, folder: Path) -> None:
+        self.events.append(f"leftovers:{folder.name}")
+        if self.leftover_removal_failure is not None and folder.name == BOARD_CALL:
+            raise self.leftover_removal_failure
 
     def sleep(self, seconds: float) -> None:
         self.events.append(f"sleep:{seconds:g}")
@@ -225,6 +233,49 @@ def test_a_folder_without_marks_starts_nothing(recordings_dir: Path, world: Fake
     make_meeting(recordings_dir, BOARD_CALL)
     assert run_catch_up(world.dependencies()) == 0
     assert world.launches() == []
+
+
+# --- the work folders that killed transcriptions left --------------------------------------------------------------
+
+
+def leftover_and_launch_events(world: FakeWorld) -> list[str]:
+    """Return the removals of leftover work folders and the launches, in order, each launch by its folder's name."""
+    return [
+        event if event.startswith("leftovers:") else f"launch:{Path(event.split(':')[1]).parent.name}"
+        for event in world.events
+        if event.startswith(("leftovers:", "transcribe:", "listening-copy:"))
+    ]
+
+
+def test_every_meeting_folder_has_its_leftover_work_folders_removed_before_its_work_starts(
+    recordings_dir: Path, world: FakeWorld
+) -> None:
+    # A recording whose transcription is given up, or never due again, would otherwise keep a killed run's audio.
+    mark_due(make_meeting(recordings_dir, BOARD_CALL), DueKind.TRANSCRIPT)
+    make_meeting(recordings_dir, WEEKLY_SYNC)
+    run_catch_up(world.dependencies())
+    assert leftover_and_launch_events(world) == [
+        f"leftovers:{BOARD_CALL}",
+        f"launch:{BOARD_CALL}",
+        f"leftovers:{WEEKLY_SYNC}",
+    ]
+
+
+def test_a_failure_while_removing_leftovers_never_stops_the_catch_up(
+    recordings_dir: Path, world: FakeWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in (BOARD_CALL, WEEKLY_SYNC):
+        mark_due(make_meeting(recordings_dir, name), DueKind.TRANSCRIPT)
+    world.leftover_removal_failure = RuntimeError("a bug")
+    with caplog.at_level(logging.ERROR):
+        assert run_catch_up(world.dependencies()) == 0
+    assert leftover_and_launch_events(world) == [
+        f"leftovers:{BOARD_CALL}",
+        f"launch:{BOARD_CALL}",
+        f"leftovers:{WEEKLY_SYNC}",
+        f"launch:{WEEKLY_SYNC}",
+    ]
+    assert BOARD_CALL_LABEL in caplog.text and BOARD_CALL not in caplog.text
 
 
 # --- what is given up ----------------------------------------------------------------------------------------------
@@ -529,7 +580,7 @@ def test_a_save_in_progress_is_waited_for_before_any_mark_is_read(recordings_dir
         "session:inactive",
         "shutting-down?",
     ]
-    assert world.events[6:] == ["list", f"transcribe:{folder / f'{BOARD_CALL}.mka'}:de"]
+    assert world.events[6:] == ["list", f"leftovers:{BOARD_CALL}", f"transcribe:{folder / f'{BOARD_CALL}.mka'}:de"]
 
 
 def test_a_save_followed_by_a_new_recording_does_nothing(recordings_dir: Path, world: FakeWorld) -> None:
@@ -696,6 +747,25 @@ def test_the_jobs_are_started_in_units_named_after_their_folder(
         job_unit_name(LISTENING_COPY_UNIT_PREFIX, folder),
         job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder),
     ]
+
+
+def test_the_catch_up_removes_a_killed_transcriptions_work_folder_and_keeps_a_live_ones(
+    recordings_dir: Path, world: FakeWorld, paths: RuntimePaths
+) -> None:
+    folder = make_meeting(recordings_dir, BOARD_CALL)
+    killed_runs_work_folder = folder / ".transcribe-killed_1"
+    live_runs_work_folder = folder / ".transcribe-live_run"
+    for work_folder in (killed_runs_work_folder, live_runs_work_folder):
+        work_folder.mkdir(mode=0o700)
+        (work_folder / "track0.wav").write_bytes(b"RIFF meeting audio")
+    live_runs_lock = os.open(live_runs_work_folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(live_runs_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_catch_up(wired_dependencies(world, paths, FakeUnitStarter(), loaded_units=set()))
+    finally:
+        os.close(live_runs_lock)
+    assert not killed_runs_work_folder.exists()
+    assert (live_runs_work_folder / "track0.wav").exists()
 
 
 def test_a_transcript_whose_whisper_model_is_missing_is_given_up(

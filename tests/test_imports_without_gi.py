@@ -41,6 +41,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.transcription",
     "duotape.transcription_phase",
     "duotape.transcription_turn",
+    "duotape.transcription_work_folder",
     "duotape.tray_resident",
     "duotape.tray_command",
     "duotape.notifications",
