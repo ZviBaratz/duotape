@@ -58,7 +58,9 @@ from duotape.session_state import (
 from duotape.systemd_units import (
     ACTIVE_STATE,
     SESSION_UNIT,
+    ManagerStopState,
     UnitError,
+    read_manager_stop_state,
     session_properties,
     start_transient_unit,
     stop_unit,
@@ -73,9 +75,10 @@ from duotape.watchdog import DeviceDescriptions, HealthWarning, describe_warning
 LOGGER = logging.getLogger("duotape")
 # The commands that run as units, whose output goes to the journal, where INFO lines help. Every other command's
 # output is a terminal, where only warnings and errors belong.
-COMMANDS_THAT_LOG_AT_INFO = frozenset({"_session", "_after-session", "_listening-copy", "_tray"})
+COMMANDS_THAT_LOG_AT_INFO = frozenset({"_session", "_after-session", "_listening-copy", "_tray", "_catch-up"})
 # The commands the desktop runs (a shortcut key or a unit), where nobody reads stderr: an error becomes a notification.
-# They answer a different question from COMMANDS_THAT_LOG_AT_INFO, but `_listening-copy` belongs in both.
+# They answer a different question from COMMANDS_THAT_LOG_AT_INFO, but `_listening-copy` belongs in both. The
+# catch-up of missed work runs as a unit too, but shows nothing of its own, its errors included.
 DESKTOP_COMMANDS = ("toggle", "start", "stop", "tray", "_tray", "_session", "_after-session", "_listening-copy")
 # The session's supervisor handles SIGINT itself: it is how its unit is stopped, and its handler is the first thing
 # `run` installs, so no KeyboardInterrupt reaches `main` once it runs. One that arrives earlier (while the command
@@ -156,6 +159,9 @@ class CliDependencies:
     # Whether another app captures a microphone now, a call (it raises PipeWireError when PipeWire cannot be read); no
     # default, so no test reads the real audio graph.
     is_call_running: Callable[[Settings], bool]
+    # Whether a systemd manager is stopping, asked by a job its stop signal ends (``read_manager_stop_state``): a
+    # logout or a power-off keeps its mark, a stop by hand removes it. No default, so no test asks the real managers.
+    read_manager_stop_state: Callable[[], ManagerStopState]
     # Waits for the transcription turn, then holds it for a ``with`` block (``transcription_turn.py``). Only the
     # transcription unit takes it, in the runtime folder it is given.
     hold_transcription_turn: Callable[[RuntimePaths], contextlib.AbstractContextManager[None]] = hold_transcription_turn
@@ -232,6 +238,7 @@ def production_cli_dependencies() -> CliDependencies:
         tray_introduced_marker_file=tray_introduced_marker_file(),
         read_tray_host_presence=read_tray_host_presence,
         is_call_running=is_call_running,
+        read_manager_stop_state=read_manager_stop_state,
     )
 
 
@@ -312,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands.add_parser("_after-session")
     listening_copy_parser = subcommands.add_parser("_listening-copy")
     listening_copy_parser.add_argument("--job", type=Path, required=True)
+    subcommands.add_parser("_catch-up")
     return parser
 
 
@@ -774,8 +782,8 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
 
     The unit also keeps the transcript's mark in the meeting folder (``due_work.py``). It counts an attempt on it as it
     begins to make the transcript, after both waits, and removes it once the transcript is written or its failure
-    reported. A stop signal, or a recording that is not a file, leaves the mark as it is. A terminal transcription
-    has no mark.
+    reported. A recording that is not a file leaves the mark as it is, and so does a stop signal, unless the job was
+    stopped by hand (``_settle_the_mark_after_a_stop``). A terminal transcription has no mark.
     """
     from duotape.transcription import TranscriptionError, transcribe_recording
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
@@ -843,6 +851,11 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                     return _report_transcription_failure(unexpected_failure, arguments, dependencies)
                 if is_unit:
                     _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+        except StopSignalExit:
+            # Only a unit turns its stop signal into this exit, wherever it waits or makes the transcript. Still inside
+            # the stop signal's scope, so a second stop signal during the managers' check ends the job the same way.
+            _settle_the_mark_after_a_stop(recording, DueKind.TRANSCRIPT, dependencies)
+            raise
         finally:
             if is_unit:
                 _remove_transcription_phase(dependencies, own_pid)
@@ -909,6 +922,34 @@ def _clear_the_due_mark(recording: Path, kind: DueKind) -> None:
         LOGGER.exception("cannot remove the %s mark", kind)
 
 
+def _settle_the_mark_after_a_stop(recording: Path, kind: DueKind, dependencies: CliDependencies) -> None:
+    """Keep a stopped job's mark when a systemd manager stops, and remove it when the job was stopped by hand.
+
+    Every stop is SIGTERM. A logout or a power-off stops the job with the rest of the user's units, and the catch-up
+    of missed work starts it again at the next start. ``systemctl --user stop`` meant it: its mark is removed, as
+    after a reported failure, and nothing is shown, as for any stop. When the managers cannot tell, the mark stays:
+    work owed is worth more than a job stopped by hand coming back once. A power-off leaves the job a few seconds; one
+    killed before the managers answer keeps its mark too.
+
+    Parameters
+    ----------
+    recording
+        The recording the job worked on; its meeting folder holds the mark.
+    kind
+        Which job's mark.
+    dependencies
+        Whether a systemd manager is stopping.
+    """
+    manager_stop_state = dependencies.read_manager_stop_state()
+    if manager_stop_state is ManagerStopState.NOT_STOPPING:
+        LOGGER.info("the %s job was stopped by hand: its mark is removed, and it is not started again", kind)
+        _clear_the_due_mark(recording, kind)
+    elif manager_stop_state is ManagerStopState.STOPPING:
+        LOGGER.info("a systemd manager is stopping: the %s job's mark stays, to be started again", kind)
+    else:
+        LOGGER.info("cannot tell why the %s job was stopped: its mark stays, to be started again", kind)
+
+
 def _remove_transcription_phase(dependencies: CliDependencies, pid: int) -> None:
     """Remove this unit's phase file; an error is only logged, so it never replaces the transcription's result."""
     try:
@@ -948,9 +989,13 @@ def _notify_no_listening_copy(reason: str, dependencies: CliDependencies) -> int
     return 1
 
 
+class StopSignalExit(SystemExit):
+    """The exit a job's stop signal becomes (``_stop_signal_exits``), told apart from any other exit."""
+
+
 def _exit_on_stop_signal(_signal_number: int, _frame: object) -> NoReturn:
     """Turn the unit's stop signal into an exit, so the cleanup on the way out runs; Python's default skips it."""
-    raise SystemExit(TERMINATED_EXIT_CODE)
+    raise StopSignalExit(TERMINATED_EXIT_CODE)
 
 
 @contextlib.contextmanager
@@ -971,10 +1016,11 @@ def _stop_signal_exits() -> Iterator[None]:
 
 
 def _serve_saved_buttons(job: ListeningCopyJob, copy_path: Path | None, dependencies: CliDependencies) -> None:
-    """Show "Saved" again with its buttons, unless there is nothing to replace or nowhere to open.
+    """Show "Saved" again with its buttons, unless there is no "Saved", nothing to replace or nowhere to open.
 
     The copy is written through a directory descriptor, so the meeting folder can be renamed while it is made. A
-    folder or a copy that is gone then gets no button: the plain "Saved" stays.
+    folder or a copy that is gone then gets no button: the plain "Saved" stays. A copy the catch-up of missed work
+    made has no "Saved" at all; it shows up as "Play" under "Recent recordings".
 
     Parameters
     ----------
@@ -985,13 +1031,16 @@ def _serve_saved_buttons(job: ListeningCopyJob, copy_path: Path | None, dependen
     dependencies
         Where the buttons are served.
     """
-    if job.saved_notice.replaces_id == 0:
+    saved_notice = job.saved_notice
+    if saved_notice is None:
+        return
+    if saved_notice.replaces_id == 0:
         # The server never kept the notification (it came through notify-send), so there is none to replace.
         return
     if not job.folder.is_dir():
         return
     playable_copy = copy_path if copy_path is not None and copy_path.exists() else None
-    dependencies.serve_buttons(job.saved_notice, saved_buttons(job.folder, playable_copy))
+    dependencies.serve_buttons(saved_notice, saved_buttons(job.folder, playable_copy))
 
 
 def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
@@ -999,11 +1048,12 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
 
     This is the listening-copy unit's command. A recording with no two tracks has no copy to write. A stop signal
     during the copy deletes its part file and ends the process with ``TERMINATED_EXIT_CODE``. A job that cannot be
-    read has no notice to show again, so it serves no buttons; every other end serves them, with Play only when a
-    copy exists.
+    read, or one the catch-up of missed work started, has no notice to show again, so it serves no buttons; every
+    other end serves them, with Play only when a copy exists. A failed copy says "No listening copy" either way.
 
     The copy's mark in the meeting folder (``due_work.py``) gets an attempt counted as the copy begins, and is removed
-    once the copy is written or its failure reported; a stop signal leaves it.
+    once the copy is written or its failure reported. A stop signal leaves it, unless the copy was stopped by hand
+    (``_settle_the_mark_after_a_stop``).
     """
     from duotape.job_files import JobFileError
     from duotape.listening_copy import ListeningCopyError, write_listening_copy
@@ -1020,9 +1070,14 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
     if job.recording is not None:
         try:
             with _stop_signal_exits():
-                # Inside the stop signal's scope, so a stop while the mark is written leaves no temporary file.
-                _count_an_attempt(job.recording, DueKind.LISTENING_COPY)
-                copy_path = write_listening_copy(job.recording)
+                try:
+                    # Inside the stop signal's scope, so a stop while the mark is written leaves no temporary file.
+                    _count_an_attempt(job.recording, DueKind.LISTENING_COPY)
+                    copy_path = write_listening_copy(job.recording)
+                except StopSignalExit:
+                    # Still inside it, so a second stop signal during the managers' check ends the job the same way.
+                    _settle_the_mark_after_a_stop(job.recording, DueKind.LISTENING_COPY, dependencies)
+                    raise
         except ListeningCopyError as err:
             # Its message is safe to show: it holds no path.
             LOGGER.error("no listening copy: %s", err)
@@ -1041,6 +1096,36 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
             _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
     _serve_saved_buttons(job, copy_path, dependencies)
     return exit_code
+
+
+def command_catch_up(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
+    """Start again the transcripts and listening copies cut short, the catch-up unit's command (``catch_up.py``).
+
+    It shows nothing of its own; what it does and why goes to the journal.
+
+    Parameters
+    ----------
+    arguments
+        The parsed command line (``_catch-up`` takes no arguments).
+    dependencies
+        The config, the session unit's state, the runtime folder, the launcher and the environment the jobs it
+        starts are given.
+
+    Returns
+    -------
+    int
+        The catch-up's exit code.
+    """
+    from duotape import catch_up
+
+    catch_up_dependencies = catch_up.production_catch_up_dependencies(
+        dependencies.paths,
+        dependencies.find_launcher(),
+        dependencies.environment,
+        load_settings=dependencies.load_settings,
+        read_session_state=lambda: dependencies.unit_state(SESSION_UNIT),
+    )
+    return catch_up.run_catch_up(catch_up_dependencies)
 
 
 def command_doctor(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
@@ -1160,6 +1245,7 @@ COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, CliDependencies], int]
     "_session": command_session,
     "_after-session": command_after_session,
     "_listening-copy": command_listening_copy,
+    "_catch-up": command_catch_up,
 }
 
 

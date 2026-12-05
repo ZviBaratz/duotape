@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import logging
 import os
+import subprocess
 import weakref
 from collections.abc import Callable
 from pathlib import Path
@@ -20,10 +22,16 @@ from duotape.resident_runtime import (
     make_call_later,
     make_installation_fingerprint_reader,
     make_re_execute,
+    make_start_catch_up,
     make_start_recording,
+    make_watched_spawn,
     start_command,
     take_first_export_number,
 )
+from duotape.systemd_units import CATCH_UP_RUNTIME_LIMIT_S, CATCH_UP_UNIT
+
+# How long the test with this system's GLib waits for ``true`` to end before it fails.
+REAL_CHILD_WAIT_LIMIT_S = 10
 
 
 class FakeTimers:
@@ -302,9 +310,11 @@ class StartedRecordings:
     def __init__(self) -> None:
         self.commands: list[list[str]] = []
         self.children: list[weakref.ref[FakeChild]] = []
+        self.keywords: list[dict[str, Any]] = []
 
-    def __call__(self, command: list[str], **_keywords: Any) -> FakeChild:
+    def __call__(self, command: list[str], **keywords: Any) -> FakeChild:
         self.commands.append(command)
+        self.keywords.append(keywords)
         child = FakeChild(pid=1000 + len(self.commands))
         self.children.append(weakref.ref(child))
         return child
@@ -370,3 +380,93 @@ def test_the_exit_code_of_a_started_recording_is_kept_on_its_popen(monkeypatch: 
     pid, on_exit = glib.watches[0]
     on_exit(pid, 3 << 8)  # exited with status 3
     assert child.returncode == 3
+
+
+# --- the catch-up of missed work -----------------------------------------------------------------------------------
+
+
+def make_start_catch_up_for_test(
+    monkeypatch: pytest.MonkeyPatch, environment: dict[str, str] | None = None
+) -> tuple[Callable[[], None], FakeGLib, StartedRecordings, QuitCoordinator, list[int]]:
+    started = StartedRecordings()
+    monkeypatch.setattr("duotape.resident_runtime.subprocess.Popen", started)
+    glib = FakeGLib()
+    coordinator, _timers, stops = make_coordinator()
+    start_catch_up = make_start_catch_up(Path("/usr/bin/duotape"), coordinator, glib, environment or {})
+    return start_catch_up, glib, started, coordinator, stops
+
+
+def test_the_catch_up_is_started_in_its_unit_through_systemd_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    start_catch_up, glib, started, _coordinator, _stops = make_start_catch_up_for_test(
+        monkeypatch, {"WAYLAND_DISPLAY": "wayland-0", "HOME": "/home/user"}
+    )
+    start_catch_up()
+    (command,) = started.commands
+    assert command[:3] == ["systemd-run", "--user", f"--unit={CATCH_UP_UNIT}"]
+    assert command[-3:] == ["--", "/usr/bin/duotape", "_catch-up"]
+    assert f"RuntimeMaxSec={CATCH_UP_RUNTIME_LIMIT_S}" in command
+    assert "--setenv=WAYLAND_DISPLAY=wayland-0" in command
+    assert started.keywords[0].get("stdin") == subprocess.DEVNULL
+    assert [pid for pid, _callback in glib.watches] == [1001]
+
+
+def test_a_quit_waits_for_the_catch_up_to_be_handed_to_systemd(monkeypatch: pytest.MonkeyPatch) -> None:
+    # systemd-run runs in the resident's unit, which ends with the resident: a quit at once would kill it.
+    start_catch_up, glib, _started, coordinator, stops = make_start_catch_up_for_test(monkeypatch)
+    start_catch_up()
+    coordinator.quit(0)
+    assert stops == []
+    pid, on_exit = glib.watches[0]
+    on_exit(pid, 1 << 8)  # refused: a catch-up runs already
+    assert stops == [1]
+
+
+def test_a_catch_up_whose_systemd_run_cannot_run_is_logged_and_counts_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail_to_run(_command: list[str], **_keywords: Any) -> FakeChild:
+        raise FileNotFoundError(2, "No such file or directory", "systemd-run")
+
+    monkeypatch.setattr("duotape.resident_runtime.subprocess.Popen", fail_to_run)
+    glib = FakeGLib()
+    coordinator, _timers, stops = make_coordinator()
+    with caplog.at_level(logging.ERROR):
+        make_start_catch_up(Path("/usr/bin/duotape"), coordinator, glib, {})()
+    assert glib.watches == []
+    coordinator.quit(0)
+    assert stops == [1]
+    assert "could not run the catch-up command" in caplog.text
+
+
+def test_this_systems_glib_reaps_a_watched_child_and_ends_the_quit_that_waits_for_it() -> None:
+    glib_module = pytest.importorskip("gi.repository.GLib")
+    main_loop = glib_module.MainLoop()
+    # Every timer this test adds to GLib's default loop, removed at the end so none outlives it.
+    timer_source_ids: list[int] = []
+
+    def add_timer(interval_ms: int, callback: Callable[[], bool]) -> int:
+        source_id = glib_module.timeout_add(interval_ms, callback)
+        timer_source_ids.append(source_id)
+        return source_id
+
+    coordinator = QuitCoordinator(main_loop.quit, make_call_later(add_timer))
+    spawn = make_watched_spawn(coordinator, glib_module)
+    spawn(["true"], "test")
+    coordinator.quit(0)
+    timed_out: list[bool] = []
+
+    def give_up() -> bool:
+        timed_out.append(True)
+        main_loop.quit()
+        return False
+
+    timer_source_ids.append(glib_module.timeout_add_seconds(REAL_CHILD_WAIT_LIMIT_S, give_up))
+    main_loop.run()
+    default_context = glib_module.MainContext.default()
+    for source_id in timer_source_ids:
+        # A timer that fired is gone already; removing it again would make GLib warn.
+        timer_source = default_context.find_source_by_id(source_id)
+        if timer_source is not None:
+            timer_source.destroy()
+    assert timed_out == [] and coordinator.has_finished
+    assert all(default_context.find_source_by_id(source_id) is None for source_id in timer_source_ids)

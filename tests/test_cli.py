@@ -51,7 +51,7 @@ from duotape.pipewire_graph import PipeWireError
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_request import take_session_title
 from duotape.session_state import SessionPhase, SessionStatus, read_status, write_status
-from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, UnitError, session_properties
+from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, ManagerStopState, UnitError, session_properties
 from duotape.transcription import TranscriptionError
 from duotape.transcription_job import TranscriptionJob, launch_transcription_unit, write_transcription_job
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, read_live_phases
@@ -100,6 +100,9 @@ class FakeSystem:
         self.launch_notices: list[str] = []
         # The transcription turn's "turn taken" and "turn let go", in order with what a test notes itself.
         self.job_events: list[str] = []
+        # What the systemd managers say when a job's stop signal makes it ask: a logout or a power-off by default.
+        self.manager_stop_state = ManagerStopState.STOPPING
+        self.manager_stop_questions = 0
 
     def dependencies(self, settings: Settings | None = None) -> CliDependencies:
         return CliDependencies(
@@ -122,9 +125,14 @@ class FakeSystem:
             tray_introduced_marker_file=self.paths.root / "tray-introduced",
             read_tray_host_presence=lambda: True,
             is_call_running=lambda _settings: False,
+            read_manager_stop_state=self.read_manager_stop_state,
             hold_transcription_turn=self.hold_transcription_turn,
             sleep=lambda _seconds: None,
         )
+
+    def read_manager_stop_state(self) -> ManagerStopState:
+        self.manager_stop_questions += 1
+        return self.manager_stop_state
 
     @contextlib.contextmanager
     def hold_transcription_turn(self, paths: RuntimePaths) -> Iterator[None]:
@@ -1692,6 +1700,51 @@ def test_a_saved_notice_without_an_id_is_not_shown_again(
     assert system.served == []
 
 
+def run_listening_copy_command_without_a_saved_notice(
+    paths: RuntimePaths, recording: Path, system: FakeSystem
+) -> tuple[int, list[str]]:
+    """Run ``_listening-copy`` on a job with no "Saved" notice, as the catch-up starts one; return the exit code and
+    the summaries of the notifications shown."""
+    recording.parent.mkdir(parents=True, exist_ok=True)
+    job_file = write_listening_copy_job_file(paths, ListeningCopyJob(recording, recording.parent, saved_notice=None))
+    shown: list[str] = []
+    dependencies = system.dependencies()
+    dependencies.notify = lambda summary, _body, *_urgency, **_options: shown.append(summary)
+    return main(["_listening-copy", "--job", str(job_file)], dependencies), shown
+
+
+def test_a_copy_without_a_saved_notice_is_made_quietly_and_serves_no_buttons(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "board-call"
+    copy = folder / "board-call_mixed.opus"
+
+    def write_copy(_recording: Path, **_options: object) -> Path:
+        copy.write_bytes(b"opus")
+        return copy
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy)
+    system = FakeSystem(paths)
+    exit_code, shown = run_listening_copy_command_without_a_saved_notice(paths, folder / "board-call.mka", system)
+    assert exit_code == 0
+    assert shown == [] and system.served == []
+    assert copy.exists()
+
+
+def test_a_failed_copy_without_a_saved_notice_still_says_no_listening_copy(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_to_write(*_arguments: object, **_options: object) -> Path:
+        raise ListeningCopyError("the disk is nearly full")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_to_write)
+    system = FakeSystem(paths)
+    recording = tmp_path / "board-call" / "board-call.mka"
+    exit_code, shown = run_listening_copy_command_without_a_saved_notice(paths, recording, system)
+    assert exit_code == 1
+    assert shown == ["No listening copy"] and system.served == []
+
+
 def test_a_copy_gone_before_the_buttons_gets_open_folder_only(
     paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2415,6 +2468,46 @@ def test_tray_commands_are_desktop_commands_and_the_resident_logs_at_info() -> N
     assert log_level_for(build_parser().parse_args(["_tray"])) == logging.INFO
 
 
+# --- the catch-up of missed work --------------------------------------------------------------------------------------
+
+
+def test_the_catch_up_command_runs_the_catch_up_with_the_command_lines_settings_and_session_state(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from duotape import catch_up
+
+    caught_up: list[catch_up.CatchUpDependencies] = []
+
+    def fake_run_catch_up(dependencies: catch_up.CatchUpDependencies) -> int:
+        caught_up.append(dependencies)
+        return 0
+
+    monkeypatch.setattr(catch_up, "run_catch_up", fake_run_catch_up)
+    settings = Settings(language="de")
+    assert main(["_catch-up"], FakeSystem(paths, unit_state="deactivating").dependencies(settings)) == 0
+    (dependencies,) = caught_up
+    assert dependencies.load_settings() is settings
+    assert dependencies.read_session_state() == "deactivating"
+
+
+def test_the_catch_up_command_is_hidden_logs_at_info_and_never_notifies(
+    paths: RuntimePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # It runs in a unit of its own; it shows nothing, even when it fails.
+    assert "_catch-up" not in help_text_of(["--help"], paths, capsys)
+    catch_up_arguments = build_parser().parse_args(["_catch-up"])
+    assert log_level_for(catch_up_arguments) == logging.INFO
+    assert not notifies_on_error(catch_up_arguments)
+
+
+def test_the_catch_up_units_command_is_one_the_command_line_takes() -> None:
+    from duotape.catch_up import catch_up_command
+
+    launcher, *command_line = catch_up_command(LAUNCHER)
+    assert launcher == str(LAUNCHER)
+    assert build_parser().parse_args(command_line).command == "_catch-up"
+
+
 # --- the marks of work due ----------------------------------------------------------------------------------------
 
 
@@ -2515,28 +2608,61 @@ def test_a_failed_unit_transcription_clears_its_mark_and_says_so(
     assert attempts_at_the_notice == [None]
 
 
-@pytest.mark.parametrize(("stopped_during", "attempts_left"), [("the wait", 0), ("the transcription", 1)])
-def test_a_stopped_unit_transcription_keeps_its_mark(
-    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_during: str, attempts_left: int
+# Where a stop signal finds the transcription unit, and the attempts its mark holds then.
+TRANSCRIPTION_STOP_MOMENTS = [("the wait for the call", 0), ("the wait for the turn", 0), ("the transcription", 1)]
+# What the managers say, and whether the stopped job's mark stays: only a stop by hand ends the work for good.
+MANAGER_ANSWERS_AND_MARK_KEPT = [
+    (ManagerStopState.STOPPING, True),  # a logout or a power-off: the catch-up starts the job again
+    (ManagerStopState.CANNOT_TELL, True),  # owed work is worth more than a job stopped by hand coming back once
+    (ManagerStopState.NOT_STOPPING, False),  # stopped by hand: it stays stopped
+]
+
+
+def receive_sigterm(*_arguments: object, **_options: object) -> Path:
+    """Stand in for a step of a job that its unit's stop signal interrupts."""
+    os.kill(os.getpid(), signal.SIGTERM)
+    raise AssertionError("the stop signal did not end the job")
+
+
+@contextlib.contextmanager
+def turn_stopped_while_waiting(_paths: RuntimePaths) -> Iterator[None]:
+    """Stand in for the transcription turn, stopped by the unit's stop signal while it waits."""
+    receive_sigterm()
+    yield  # never reached; makes this a generator
+
+
+@pytest.mark.parametrize(("manager_stop_state", "is_mark_kept"), MANAGER_ANSWERS_AND_MARK_KEPT)
+@pytest.mark.parametrize(("stopped_during", "attempts_left"), TRANSCRIPTION_STOP_MOMENTS)
+def test_a_stopped_unit_transcription_keeps_its_mark_unless_stopped_by_hand(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stopped_during: str,
+    attempts_left: int,
+    manager_stop_state: ManagerStopState,
+    is_mark_kept: bool,
 ) -> None:
-    # A logout or a power-off stops the unit with SIGTERM: the transcript is still due, so its mark stays.
+    # Every stop is SIGTERM; the managers tell a logout or a power-off from `systemctl --user stop`.
     recording = make_dated_recording(tmp_path)
     mark_due(recording, DueKind.TRANSCRIPT)
-
-    def receive_sigterm(*_arguments: object, **_options: object) -> Path:
-        os.kill(os.getpid(), signal.SIGTERM)
-        raise AssertionError("the stop signal did not end the transcription")
-
-    if stopped_during == "the wait":
+    system = FakeSystem(paths)
+    system.manager_stop_state = manager_stop_state
+    dependencies = system.dependencies()
+    if stopped_during == "the wait for the call":
         monkeypatch.setattr("duotape.cli._wait_for_call_end", receive_sigterm)
     else:
         monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: 0.0)
+    if stopped_during == "the wait for the turn":
+        dependencies.hold_transcription_turn = turn_stopped_while_waiting
     monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
     previous_handler = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(SystemExit):
-        main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies())
+    with pytest.raises(SystemExit) as stop:
+        main(unit_transcription_command_line(paths, recording), dependencies)
+    assert stop.value.code == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) == previous_handler
-    assert attempts_on(recording, DueKind.TRANSCRIPT) == attempts_left
+    assert attempts_on(recording, DueKind.TRANSCRIPT) == (attempts_left if is_mark_kept else None)
+    assert system.manager_stop_questions == 1
+    assert system.notifications == []  # a stop shows nothing, whoever asked for it
 
 
 def test_a_unit_transcription_of_a_missing_recording_keeps_its_mark(paths: RuntimePaths, tmp_path: Path) -> None:
@@ -2662,22 +2788,81 @@ def test_a_failed_listening_copy_clears_its_mark_and_says_so(
     assert attempts_at_the_notice == [None]
 
 
-def test_a_stop_signal_during_the_listening_copy_keeps_its_mark_counted(
+@pytest.mark.parametrize(("manager_stop_state", "is_mark_kept"), MANAGER_ANSWERS_AND_MARK_KEPT)
+def test_a_stop_signal_during_the_listening_copy_keeps_its_mark_counted_unless_stopped_by_hand(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_stop_signal_handler: Callable[[int, object], None],
+    manager_stop_state: ManagerStopState,
+    is_mark_kept: bool,
+) -> None:
+    recording = listening_copy_recording(tmp_path)
+    system = FakeSystem(paths)
+    system.manager_stop_state = manager_stop_state
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", receive_sigterm)
+    with pytest.raises(SystemExit) as stop:
+        run_listening_copy_command(paths, recording, system=system)
+    assert stop.value.code == 128 + signal.SIGTERM
+    assert attempts_on(recording, DueKind.LISTENING_COPY) == (1 if is_mark_kept else None)
+    assert system.manager_stop_questions == 1
+    assert system.notifications == [] and system.served == []
+
+
+def sigterm_while_asking_the_managers() -> ManagerStopState:
+    """Stand in for the managers' check, interrupted by a second stop signal (a stop asked for twice)."""
+    os.kill(os.getpid(), signal.SIGTERM)
+    raise AssertionError("the second stop signal did not end the check")
+
+
+def test_a_second_stop_signal_during_the_transcriptions_check_keeps_its_mark(
     paths: RuntimePaths,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     previous_stop_signal_handler: Callable[[int, object], None],
 ) -> None:
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: 0.0)
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
+    dependencies = FakeSystem(paths).dependencies()
+    dependencies.read_manager_stop_state = sigterm_while_asking_the_managers
+    with pytest.raises(SystemExit) as stop:
+        main(unit_transcription_command_line(paths, recording), dependencies)
+    assert stop.value.code == 128 + signal.SIGTERM
+    assert attempts_on(recording, DueKind.TRANSCRIPT) == 1
+    assert signal.getsignal(signal.SIGTERM) is previous_stop_signal_handler
+
+
+def test_a_second_stop_signal_during_the_listening_copys_check_keeps_its_mark(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_stop_signal_handler: Callable[[int, object], None],
+) -> None:
+    # As in the transcription: the check runs while the stop signal still ends the job the same way.
     recording = listening_copy_recording(tmp_path)
-
-    def stopped_mid_copy(*_arguments: object, **_options: object) -> Path:
-        os.kill(os.getpid(), signal.SIGTERM)
-        raise AssertionError("the stop signal did not end the listening copy")
-
-    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", stopped_mid_copy)
-    with pytest.raises(SystemExit):
-        run_listening_copy_command(paths, recording)
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", receive_sigterm)
+    system = FakeSystem(paths)
+    system.read_manager_stop_state = sigterm_while_asking_the_managers  # type: ignore[method-assign]
+    with pytest.raises(SystemExit) as stop:
+        run_listening_copy_command(paths, recording, system=system)
+    assert stop.value.code == 128 + signal.SIGTERM
     assert attempts_on(recording, DueKind.LISTENING_COPY) == 1
+    assert signal.getsignal(signal.SIGTERM) is previous_stop_signal_handler
+
+
+def test_a_finished_job_never_asks_the_managers(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a stop signal makes a job ask, so a power-off has nothing to wait for otherwise.
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    transcript = recording.with_name("meeting_transcript.md")
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    system = FakeSystem(paths)
+    assert main(unit_transcription_command_line(paths, recording), system.dependencies()) == 0
+    assert system.manager_stop_questions == 0
 
 
 def test_a_buttons_only_job_leaves_a_mark_in_its_folder_alone(

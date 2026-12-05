@@ -31,6 +31,7 @@ from duotape.audio_recorder import (
 )
 from duotape.button_notice import ButtonNotice
 from duotape.call_guard import CallEndGuard, GuardAction, describe_unanswered_soft_cap
+from duotape.catch_up import start_catch_up_unit
 from duotape.config import AUDIO_MODE, VIDEO_MODE, Settings
 from duotape.discard import (
     DISCARD_ACTION,
@@ -252,6 +253,9 @@ class SessionDependencies:
     is_shutting_down
         Whether the system or the user's systemd manager is stopping (``systemd_units.is_shutting_down``), when a
         job started now would be killed within seconds.
+    start_catch_up
+        Starts the catch-up of missed work in its own unit (``catch_up.start_catch_up_unit``): it starts again the
+        jobs an earlier logout, power-off or crash cut short.
     request_stop
         Asks for the session to stop (every stop path goes through this).
     open_folder
@@ -287,6 +291,7 @@ class SessionDependencies:
     launch_listening_copy: Callable[[ListeningCopyJob], None]
     mark_work_due: Callable[[Path, DueKind, DueMark], None]
     is_shutting_down: Callable[[], bool]
+    start_catch_up: Callable[[], None]
     request_stop: Callable[[], None]
     open_folder: Callable[[Path], None]
     probe_audio_stream_count: Callable[[Path], int]
@@ -1245,8 +1250,10 @@ class SessionSupervisor:
         The steps are the video, the audio recorder and the files. The end state is then written and announced:
         saved, saved with problems (each named), or failed when nothing was saved. The listening copy and the
         transcript to be made are then marked due in the meeting folder. Then the listening-copy unit starts (it
-        makes the copy when both tracks were saved, and shows "Saved" again with its buttons), and last the
-        transcription; neither starts while the system or the user manager stops, and the marks keep their work due.
+        makes the copy when both tracks were saved, and shows "Saved" again with its buttons), then the
+        transcription. Last, once the tray is hidden, the catch-up of missed work starts, which waits for this unit
+        to end. Neither job nor the catch-up starts while the system or the user manager stops: the marks keep the
+        work due for the next start.
 
         A confirmed discard was known before the stop began: it stops the same recorders, then deletes the recording's
         files instead (see ``_finish_the_discard``). A start that fails after a confirmed discard ends here too
@@ -1279,9 +1286,11 @@ class SessionSupervisor:
             listening_copy_job = ListeningCopyJob(recording, self._folder, saved_notice)
         recording_to_transcribe = transcript_source if should_transcribe else None
         self._mark_the_jobs_work_due(listening_copy_job, recording_to_transcribe)
-        self._launch_the_jobs(listening_copy_job, recording_to_transcribe)
+        is_shutting_down = self._is_shutting_down()
+        self._launch_the_jobs(listening_copy_job, recording_to_transcribe, is_shutting_down=is_shutting_down)
         self._hide_tray()
         self._stop_serving_the_session_control()
+        self._start_the_catch_up(is_shutting_down=is_shutting_down)
 
     def _finish_the_discard(self, started_at: str) -> None:
         """Stop the recorders like any stop, delete the recording's files by their known names, and say how it ended.
@@ -1761,7 +1770,11 @@ class SessionSupervisor:
             LOGGER.exception("the %s mark could not be written; the job starts all the same", kind)
 
     def _launch_the_jobs(
-        self, listening_copy_job: ListeningCopyJob | None, recording_to_transcribe: Path | None
+        self,
+        listening_copy_job: ListeningCopyJob | None,
+        recording_to_transcribe: Path | None,
+        *,
+        is_shutting_down: bool,
     ) -> None:
         """Start the listening-copy unit, then the transcription unit, unless the system or the user manager stops.
 
@@ -1774,10 +1787,12 @@ class SessionSupervisor:
             The listening-copy job, or None when nothing was saved.
         recording_to_transcribe
             The recording to transcribe, or None when no transcript is made.
+        is_shutting_down
+            Whether the system or the user manager stops.
         """
         if listening_copy_job is None and recording_to_transcribe is None:
             return
-        if self._is_shutting_down():
+        if is_shutting_down:
             LOGGER.info("the system or the user manager is stopping: no job starts now, and the work stays marked due")
             return
         if listening_copy_job is not None:
@@ -1786,12 +1801,39 @@ class SessionSupervisor:
             self._launch_transcription(recording_to_transcribe)
 
     def _is_shutting_down(self) -> bool:
-        """Return whether the system or the user manager stops; a check that fails says no, so the jobs start."""
+        """Return whether the system or the user manager stops; a check that fails says no, so the jobs start.
+
+        It is asked once per stop, after the marks are written: the jobs and the catch-up go by the same answer.
+        """
         try:
             return self._dependencies.is_shutting_down()
         except Exception:  # noqa: BLE001  (fault isolation: the check must never cost the jobs it guards)
             LOGGER.exception("cannot tell whether the system is shutting down; the jobs start")
             return False
+
+    def _start_the_catch_up(self, *, is_shutting_down: bool) -> None:
+        """Start the catch-up of missed work, unless the system or the user manager stops; a failure is only logged.
+
+        The catch-up starts again the jobs that an earlier logout, power-off or crash cut short. It runs in a unit of
+        its own and waits for this session's unit to end before it reads any mark, so it never starts this save's
+        jobs in place of the ones just started. Whatever goes wrong here, the save is done and stays as it ended.
+
+        Parameters
+        ----------
+        is_shutting_down
+            Whether the system or the user manager stops: the catch-up then waits for the next start.
+        """
+        if is_shutting_down:
+            LOGGER.info(
+                "the system or the user manager is stopping: the catch-up of missed work waits for the next start"
+            )
+            return
+        try:
+            self._dependencies.start_catch_up()
+        except (UnitError, OSError) as err:  # systemd refused it, or systemd-run could not run; neither names a meeting
+            LOGGER.warning("the catch-up of missed work did not start: %s", err)
+        except Exception:  # noqa: BLE001  (fault isolation: the catch-up must never cost the save that started it)
+            LOGGER.exception("the catch-up of missed work did not start")
 
     def _launch_listening_copy(self, job: ListeningCopyJob) -> None:
         """Start the listening-copy unit; say so, without alarm, when it cannot start.
@@ -2036,6 +2078,9 @@ def production_dependencies(settings: Settings, paths: RuntimePaths, launcher: P
     def launch_listening_copy(job: ListeningCopyJob) -> None:
         launch_listening_copy_unit(job, paths=paths, launcher=launcher, environment=environment)
 
+    def start_catch_up() -> None:
+        start_catch_up_unit(launcher, environment)
+
     return SessionDependencies(
         read_graph=read_graph,
         make_recorder=AudioRecorder,
@@ -2052,6 +2097,7 @@ def production_dependencies(settings: Settings, paths: RuntimePaths, launcher: P
         launch_listening_copy=launch_listening_copy,
         mark_work_due=write_due_mark,
         is_shutting_down=is_shutting_down,
+        start_catch_up=start_catch_up,
         request_stop=_request_unit_stop,
         open_folder=open_folder,
         probe_audio_stream_count=count_audio_streams,

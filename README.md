@@ -337,6 +337,8 @@ in your Documents folder, such as `~/Documents/Recordings`), holding:
 On GNOME 49 and later, open Settings → Apps → duotape, turn on Run in Background, then Autostart; on KDE, add duotape
 under System Settings → Autostart.
 duotape does not set this up itself.
+A transcript or a listening copy that a logout or a power-off cut short is made when the tray app next starts, or
+after your next recording (see "Missed work" under How it works).
 
 **Discarding.** While a recording starts or runs, the tray menu has "Discard recording…" (where notifications can show
 buttons). It asks "Discard this recording?", with "Keep recording" and "Discard". `duotape discard` asks on the
@@ -395,8 +397,9 @@ taken from your home folder, whichever process reads it. The main keys:
 | `duotape-tray` | the tray app, started by opening duotape from the launcher, or, hidden until that recording ends, by a recording started from the launcher's right-click menu. It shows the idle icon, and steps aside while `duotape-session` is starting, running or stopping, so there is never a second icon; it shows again when that unit ends | it ends with the login that started it (`PartOf=graphical-session.target`), or from "Quit duotape". A crash restarts it, at most 3 times in 60 s |
 | `duotape-session` | the supervisor (a GLib loop) and ffmpeg | every stop sends SIGINT to both at once (`systemctl --user stop`, or a logout): ffmpeg finishes its file, the supervisor runs its stop sequence. A logout, or a crash of the desktop, stops and saves it the same way (`PartOf=graphical-session.target`); if the desktop is already gone (a crash), "Saved" cannot show, and a screen video may end early |
 | `duotape-obs` | OBS, with the `Meeting` profile, minimized | duotape first shows OBS's window from its tray menu, in whatever language OBS uses (a hidden OBS 32.1 ignores close requests, so the window flashes for a second), then sends SIGINT, which OBS handles like its close button (after SIGTERM, OBS 32.1 crashes on its way out). Never killed, because a killed OBS starts in Safe Mode next time. A normal stop closes it this way before it saves. After a crash, the session unit's `ExecStopPost` closes it the same way, right after. One that ignored the close stays open until the next start closes it, whether that start records video or audio only |
-| `duotape-transcribe-*` | waits until no call is running, for up to 2 hours (then it transcribes anyway, as it does when PipeWire cannot be read), then transcribes, one recording at a time; then serves "Transcript ready"'s buttons for up to 10 minutes | on its own |
-| `duotape-listening-copy-*` | after every saved recording: when there are two tracks, mixes both sides into `<name>_mixed.opus`, at low priority (`Nice=10`); then serves "Saved"'s Play and Open folder buttons for up to 10 minutes | on its own |
+| `duotape-transcribe-*` | one unit per meeting folder: waits until no call is running, for up to 2 hours (then it transcribes anyway, as it does when PipeWire cannot be read), then transcribes, one recording at a time; then serves "Transcript ready"'s buttons for up to 10 minutes | on its own |
+| `duotape-listening-copy-*` | after every saved recording, one unit per meeting folder: when there are two tracks, mixes both sides into `<name>_mixed.opus`, at low priority (`Nice=10`); then serves "Saved"'s Play and Open folder buttons for up to 10 minutes, unless the catch-up started it | on its own |
+| `duotape-catch-up` | after every save, and whenever the tray app starts: starts the missed work again (see "Missed work" below), at low priority (`Nice=10`). It waits for a recording that is being saved, and does nothing while one runs or while the computer shuts down | on its own, at the latest after 5 minutes |
 
 **The tray icons.** A state is told by shape, never by colour alone, and red is only for recording:
 
@@ -417,6 +420,21 @@ video recording, it also stops OBS's recording, moves the video into the meeting
 end, it closes an OBS that is not recording. If OBS does not confirm the stop within 15 s, the notification names where
 the video is, and OBS is left for the next start to close. The video is only renamed into the meeting folder, never
 copied, which could take minutes: one on another filesystem stays where it is, and the notification names it.
+
+**Missed work.** A save that makes a transcript or a listening copy first marks it due in the meeting folder, with a
+hidden file: `.transcript-due.json` or `.listening-copy-due.json`. The job removes its mark once its file is written,
+or once it has said that it failed ("Transcription failed", "No listening copy"). A logout, a power-off or a crash can
+end a job before that, and its mark stays. A job you stop yourself (`systemctl --user stop`) stays stopped and loses
+its mark, unless systemd cannot say whether it is shutting down; `duotape transcribe <folder>/<name>.mka` makes that
+transcript later. While the computer shuts down, or your user's services stop after a logout, a save starts no job at
+all. The catch-up looks at every meeting folder in the recordings folder and starts each marked job again, as after a
+stop: the transcript waits for the call to end, the tray shows its usual line, and "Transcript ready" follows. A
+listening copy made this way shows no "Saved": it is just there, as "Play" under "Recent recordings". Missed
+transcripts are made one at a time, in no set order. A job is given up, silently (the journal says why), once it began
+its work three times without finishing (a transcription still waiting for a call, or for another transcript, has not
+begun), or when its recording was moved or deleted, its transcript or copy is there already, or, for a transcript,
+transcription is turned off or whisper.cpp is not set up for its language. Nothing marks a transcript after a stop
+without one or a discard, or any work of a recording that stopped unexpectedly, so the catch-up never makes those.
 
 **The session's D-Bus name.** From the moment a recording starts until its stop ends, the supervisor owns
 `io.github.zvibaratz.duotape.Session` on the session bus, with one method, `Discard`; once a save has begun, it answers
@@ -456,7 +474,7 @@ Notifications has no duotape entry; Do Not Disturb still silences them.
 "Saved" and "Transcript ready" have buttons for 10 minutes, where the notification server shows buttons.
 
 Logs: `journalctl --user -u duotape-session` (and `-u duotape-obs`, `-u 'duotape-transcribe-*'`,
-`-u 'duotape-listening-copy-*'`), plus `.ffmpeg.log` in the meeting folder.
+`-u 'duotape-listening-copy-*'`, `-u duotape-catch-up`), plus `.ffmpeg.log` in the meeting folder.
 
 ## Privacy and backups
 
@@ -467,6 +485,10 @@ Logs: `journalctl --user -u duotape-session` (and `-u duotape-obs`, `-u 'duotape
   - The recordings folder itself is made `0700` at every start, even one that existed before. Don't point
     `[recording] folder` at a folder you share with others on purpose.
   - Every process runs with `umask 077`, OBS included: each unit is started with `UMask=0077`.
+  - While a transcript or a listening copy is due, its meeting folder holds a hidden mark, `.transcript-due.json` or
+    `.listening-copy-due.json`, owner-only like the folder (see "Missed work"). It holds the recording's file name,
+    which the folder's name already carries, a format version, a count of attempts and, for a transcript, its
+    language. It goes once the work is done or given up, or you stop it yourself.
   - **No meeting title in another user's process list.** Every local user can read any process's arguments, so
     duotape keeps the title and the meeting's file names out of them. The session reads the title from an
     owner-only file in `$XDG_RUNTIME_DIR/duotape/`, and the transcription and listening-copy jobs read the
@@ -556,13 +578,13 @@ objects. Never use duotape to record people covertly.
 | `duotape doctor` says the transcriber is not ready | It names each missing file. Build whisper.cpp (see above), point `[transcription] home` at an existing build, or correct `default_model` or the path in `[transcription.models]`. With `[transcription] enabled = false`, doctor shows this line as OK instead, with "to transcribe" and what is missing. |
 | "Recording did not start: the audio recorder exited at once" | ffmpeg could not open the speaker's monitor or the microphone. The lines quoted in the notification are ffmpeg's own; `duotape doctor` shows which devices it would use. |
 | "Saved …, with problems" | The recording was saved, but something went wrong on the way; the notification names each problem and stays until you dismiss it. A recorder that had stopped, and was still stopped when the recording ended, is listed there too. |
-| The transcript has not appeared | The transcription waits until no other app is capturing a microphone, for up to 2 hours, and then runs. Transcripts are made one at a time, so it also waits while another one is made; the tray names the one being made. `systemctl --user list-units 'duotape-transcribe-*'` lists it while it waits or runs, and `journalctl --user -u 'duotape-transcribe-*'` shows its log. One that is stuck holds up the rest: `systemctl --user status 'duotape-transcribe-*'` shows `whisper-cli` or `ffmpeg` under the unit making its transcript, and `systemctl --user stop <that unit>` stops it; `duotape transcribe <folder>/<name>.mka` makes that transcript later. An app that always captures a microphone keeps it waiting: add it to `[guard] ignored_capture_apps`. Without whisper.cpp, "Saved" says "No transcript: whisper.cpp is not set up (see duotape doctor)" instead. After a logout, the transcription and the listening copy end with your user's services, about 10 s later, unless lingering is on (`loginctl enable-linger`) or you are still logged in elsewhere; nothing is left of them. After you log back in, `duotape transcribe <folder>/<name>.mka` makes the transcript. No duotape command makes the listening copy again: the "No listening copy" row below has the ffmpeg command. |
+| The transcript has not appeared | The transcription waits until no other app is capturing a microphone, for up to 2 hours, and then runs. Transcripts are made one at a time, so it also waits while another one is made; the tray names the one being made. `systemctl --user list-units 'duotape-transcribe-*'` lists it while it waits or runs, and `journalctl --user -u 'duotape-transcribe-*'` shows its log. One that is stuck holds up the rest: `systemctl --user status 'duotape-transcribe-*'` shows `whisper-cli` or `ffmpeg` under the unit making its transcript, and `systemctl --user stop <that unit>` stops it, and it stays stopped; `duotape transcribe <folder>/<name>.mka` makes that transcript later. An app that always captures a microphone keeps it waiting: add it to `[guard] ignored_capture_apps`. Without whisper.cpp, "Saved" says "No transcript: whisper.cpp is not set up (see duotape doctor)" instead. After a logout, the transcription and the listening copy end with your user's services, about 10 s later, unless lingering is on (`loginctl enable-linger`) or you are still logged in elsewhere. Both start again, as after a stop, when the tray app next starts or after your next recording, and so does a job that a power-off or a crash cut short (see "Missed work" under How it works). One that began its work three times without finishing is given up: `duotape transcribe <folder>/<name>.mka` makes the transcript, and the "No listening copy" row below has the ffmpeg command that makes the listening copy. |
 | "Your microphone seems dead" | The track from your microphone has carried no sound at all for 10 seconds. It may be muted, or a Bluetooth headset may have dropped its link: unmute it, or reconnect the headset. Until then your side is silent in the recording. |
 | "Video unavailable: OBS is already open — close it to record video" | The "Recording" notification says this when OBS was running before the recording began: the recording is audio only. Close OBS, and the next recording that asks for video starts it. A variant says the OBS the last recording left open could not be closed; close that one too. |
 | "Recording stopped unexpectedly" | "duotape exited before saving cleanly. What was recorded is in" the meeting folder, which the notification names; a screen video that could not be moved there is named too. The `.mka` there holds what was recorded; there is no listening copy. `journalctl --user -u duotape-session` and `.ffmpeg.log` in the folder say what happened; `duotape transcribe <folder>/<name>.mka` makes the transcript. |
 | "OBS may still be recording. Close it now." | OBS neither confirmed the stop nor closed. duotape never kills OBS, so open its window and stop it yourself. |
 | "Recording failed: no audio was saved" | Neither the audio file nor a video of the meeting exists for this session. A short video OBS began after duotape gave it up (see "OBS did not start recording within 10 s") does not count, but it stays in the meeting folder. `.ffmpeg.log` in the meeting folder says why the recorder gave up. |
-| "No listening copy" | The notification gives the reason: less than 2 GB free, or an ffmpeg without libopus (`ffmpeg -encoders` lists `libopus` when it has it). The `.mka` is safe either way. After a crash there is no copy. Make one by hand; unlike duotape's own commands, it shows the file's name to other users while it runs: `ffmpeg -i <name>.mka -filter_complex '[0:a:0]aresample=async=1:first_pts=0[them];[0:a:1]aresample=async=1:first_pts=0[me];[them][me]amix=inputs=2:normalize=0' -ac 1 -c:a libopus -b:a 64k <name>_mixed.opus` |
+| "No listening copy" | The notification gives the reason: less than 2 GB free, or an ffmpeg without libopus (`ffmpeg -encoders` lists `libopus` when it has it). The `.mka` is safe either way. After a recording that stopped unexpectedly there is no copy; one that a logout, a power-off or a crash cut short is made when the tray app next starts, or after your next recording. Make one by hand; unlike duotape's own commands, it shows the file's name to other users while it runs: `ffmpeg -i <name>.mka -filter_complex '[0:a:0]aresample=async=1:first_pts=0[them];[0:a:1]aresample=async=1:first_pts=0[me];[them][me]amix=inputs=2:normalize=0' -ac 1 -c:a libopus -b:a 64k <name>_mixed.opus` |
 | "Recording discarded" | You discarded it: "Nothing was saved." Its files are deleted. Backups, if any, still hold them (see Privacy and backups). |
 | "Discarded, with problems" | The discard ran, but each sentence names something left. "OBS may still be recording. Close it, then delete <path>." means the video is not deleted because OBS did not confirm it stopped: close OBS, then delete the file. "Could not delete <path>: <reason>." names a file to delete yourself; when the reason is "it was moved or renamed during the recording", the meeting folder or its audio is no longer where duotape put it, so delete it where it is now. "Your other files in <folder> were kept." means the folder holds files duotape did not make, so it stays. "duotape stopped in the middle of the discard." means a crash interrupted it, and the rest was finished afterwards. |
 | "Recording cancelled" | The stop came while the recording was still starting, up to the audio recorder's first second (opening a headset can take a few seconds). Nothing is kept: the first second's audio, if any, is deleted with its folder. A quick double press of the key does not do this: `duotape toggle` ignores a press within 2 s of the last one that acted. A stop after the first second, while OBS starts, keeps the audio recorded so far, and duotape closes OBS again before it saves. "Saving…" shows at once, however you stop. |

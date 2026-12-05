@@ -1020,6 +1020,7 @@ def test_a_resident_whose_obs_check_raises_shows_the_idle_icon_on_the_bus(
             re_execute=lambda: None,
             quit=lambda _exit_code: None,
             call_later=lambda _delay_s, _callback: None,
+            start_catch_up=lambda: None,
         )
     )
     try:

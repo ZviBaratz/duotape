@@ -22,6 +22,7 @@ from duotape.discard import DISCARDING_ANSWER, NOT_THAT_RECORDING_ANSWER, TOO_LA
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_control import SessionControlError
 from duotape.session_state import SessionPhase, SessionStatus, write_status
+from duotape.systemd_units import ManagerStopState
 
 STARTED_AT = "2026-12-02T09:36:00"
 FOLDER = "/recordings/2026-12-02_0936_standup"
@@ -72,6 +73,7 @@ class FakeDiscardSystem:
             tray_introduced_marker_file=self.paths.root / "tray-introduced",
             read_tray_host_presence=lambda: True,
             is_call_running=lambda _settings: False,
+            read_manager_stop_state=lambda: ManagerStopState.CANNOT_TELL,
             sleep=self.sleep,
         )
 

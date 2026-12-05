@@ -10,11 +10,12 @@ import logging
 import os
 import signal
 import subprocess
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import duotape
+from duotape.catch_up import build_catch_up_run_command
 from duotape.config import AUDIO_MODE, VIDEO_MODE
 from duotape.glib_signals import add_unix_signal_source
 from duotape.package_data import ICONS_DIR
@@ -25,8 +26,12 @@ from duotape.tray_protocol import FIRST_EXPORT_NUMBER, MILLISECONDS_PER_SECOND, 
 LOGGER = logging.getLogger(__name__)
 
 # Every process in the resident's unit is killed when the resident exits, so a quit waits this long for a
-# ``duotape start`` it launched to hand its session over to systemd.
+# ``duotape start`` it launched to hand its session over to systemd, and for the ``systemd-run`` that starts the
+# catch-up of missed work in its own unit.
 START_CHILD_WAIT_S = 30
+# What the journal calls each command the resident runs.
+START_COMMAND_NAME = "start"
+CATCH_UP_COMMAND_NAME = "catch-up"
 # ``os.execv`` keeps the pid, so the new process would reuse the bus name of the old icon; the old process leaves the
 # number its next export would take here.
 NEXT_EXPORT_NUMBER_VARIABLE = "DUOTAPE_TRAY_NEXT_EXPORT_NUMBER"
@@ -110,11 +115,12 @@ def make_installation_fingerprint_reader(package_file: Path, launcher: Path) -> 
 
 
 class QuitCoordinator:
-    """Decides when the main loop ends: a quit waits for start children, a stop signal does not.
+    """Decides when the main loop ends: a quit waits for the resident's children, a stop signal does not.
 
-    The no-tray button starts a recording and quits at once; the ``duotape start`` it launched may still be handing
-    its session to systemd, and would be killed with the resident's unit. So ``quit`` records its code and ends the
-    loop once no start child runs, or ``START_CHILD_WAIT_S`` seconds later.
+    The children are the ``duotape start`` of a recording and the ``systemd-run`` that starts the catch-up of missed
+    work. Each would be killed with the resident's unit: the no-tray button starts a recording and quits at once,
+    while its ``duotape start`` may still be handing its session to systemd. So ``quit`` records its code and ends
+    the loop once no child runs, or ``START_CHILD_WAIT_S`` seconds later.
 
     Parameters
     ----------
@@ -138,17 +144,17 @@ class QuitCoordinator:
         return self._exit_code
 
     def child_started(self) -> None:
-        """Count a start child that now runs."""
+        """Count a child that now runs."""
         self._running_children += 1
 
     def child_exited(self) -> None:
-        """Count a start child that ended; end the loop if a quit waits for the last one."""
+        """Count a child that ended; end the loop if a quit waits for the last one."""
         self._running_children = max(0, self._running_children - 1)
         if self._is_quit_requested and self._running_children == 0:
             self._finish()
 
     def quit(self, exit_code: int) -> None:
-        """End the loop when no start child runs; otherwise when the last one ends, or after the wait.
+        """End the loop when no child runs; otherwise when the last one ends, or after the wait.
 
         Parameters
         ----------
@@ -231,6 +237,48 @@ def make_re_execute(
     return re_execute
 
 
+def make_watched_spawn(coordinator: QuitCoordinator, glib: Any) -> Callable[[Sequence[str], str], None]:
+    """Return ``spawn(command, command_name)``: run a command without waiting for it, and reap it with a GLib watch.
+
+    The coordinator counts each child while it runs, so a quit waits for it: the child runs in the resident's unit,
+    which ends with the resident. A command that cannot run is logged, and nothing is counted.
+
+    Parameters
+    ----------
+    coordinator
+        Told when a child begins and ends, so a quit can wait for it.
+    glib
+        ``gi.repository.GLib``.
+    """
+    # The Popen objects stay referenced until their watch fires (an unreferenced running Popen warns when collected).
+    running_children: dict[int, subprocess.Popen[bytes]] = {}
+
+    def spawn(command: Sequence[str], command_name: str) -> None:
+        """Run ``command`` without waiting for it; ``command_name`` names it in the journal."""
+        try:
+            child = subprocess.Popen(list(command), stdin=subprocess.DEVNULL)
+        except OSError as err:
+            LOGGER.error("could not run the %s command: %s", command_name, err)
+            return
+        running_children[child.pid] = child
+        coordinator.child_started()
+
+        def on_child_exit(pid: int, wait_status: int) -> None:
+            """Tell the coordinator first (a quit waits on it), then record how the child ended."""
+            ended_child = running_children.pop(pid)
+            coordinator.child_exited()
+            try:
+                ended_child.returncode = os.waitstatus_to_exitcode(wait_status)
+            except ValueError:  # GLib passes -1 when someone else reaped the child
+                LOGGER.info("the %s command ended; exit status unknown", command_name)
+                return
+            LOGGER.info("the %s command ended with exit code %d", command_name, ended_child.returncode)
+
+        glib.child_watch_add(glib.PRIORITY_DEFAULT, child.pid, on_child_exit)
+
+    return spawn
+
+
 def make_start_recording(launcher: Path, coordinator: QuitCoordinator, glib: Any) -> Callable[[str], None]:
     """Return ``start_recording(mode)``: run ``<launcher> start`` and reap it with a GLib child watch.
 
@@ -243,33 +291,41 @@ def make_start_recording(launcher: Path, coordinator: QuitCoordinator, glib: Any
     glib
         ``gi.repository.GLib``.
     """
-    # The Popen objects stay referenced until their watch fires (an unreferenced running Popen warns when collected).
-    running_children: dict[int, subprocess.Popen[bytes]] = {}
+    spawn = make_watched_spawn(coordinator, glib)
 
     def start_recording(mode: str) -> None:
         """Start a recording in ``mode`` without waiting for it."""
-        try:
-            child = subprocess.Popen(start_command(launcher, mode), stdin=subprocess.DEVNULL)
-        except OSError as err:
-            LOGGER.error("could not start a recording: %s", err)
-            return
-        running_children[child.pid] = child
-        coordinator.child_started()
-
-        def on_child_exit(pid: int, wait_status: int) -> None:
-            """Tell the coordinator first (a quit waits on it), then record how the child ended."""
-            ended_child = running_children.pop(pid)
-            coordinator.child_exited()
-            try:
-                ended_child.returncode = os.waitstatus_to_exitcode(wait_status)
-            except ValueError:  # GLib passes -1 when someone else reaped the child
-                LOGGER.info("the start command ended; exit status unknown")
-                return
-            LOGGER.info("the start command ended with exit code %d", ended_child.returncode)
-
-        glib.child_watch_add(glib.PRIORITY_DEFAULT, child.pid, on_child_exit)
+        spawn(start_command(launcher, mode), START_COMMAND_NAME)
 
     return start_recording
+
+
+def make_start_catch_up(
+    launcher: Path, coordinator: QuitCoordinator, glib: Any, environment: Mapping[str, str]
+) -> Callable[[], None]:
+    """Return ``start_catch_up()``: start the catch-up of missed work in its unit, without waiting for systemd.
+
+    ``systemd-run`` starts the unit; it runs as a child of the resident, reaped by a GLib child watch, so the main loop
+    never waits on systemd. A refusal (a catch-up runs already) ends it with a non-zero exit code, which is logged.
+
+    Parameters
+    ----------
+    launcher
+        The launcher the catch-up's unit runs.
+    coordinator
+        Told when the ``systemd-run`` child begins and ends, so a quit can wait for it.
+    glib
+        ``gi.repository.GLib``.
+    environment
+        The resident's environment; the variables a unit is given are passed on.
+    """
+    spawn = make_watched_spawn(coordinator, glib)
+
+    def start_catch_up() -> None:
+        """Run the ``systemd-run`` that starts the catch-up's unit, without waiting for it."""
+        spawn(build_catch_up_run_command(launcher, environment), CATCH_UP_COMMAND_NAME)
+
+    return start_catch_up
 
 
 def run_resident(settings_path: Path | None, paths: RuntimePaths, launcher: Path) -> int:
@@ -347,6 +403,7 @@ def run_resident(settings_path: Path | None, paths: RuntimePaths, launcher: Path
         re_execute=make_re_execute(launcher, get_next_export_number, os.environ, os.execv),
         quit=coordinator.quit,
         call_later=call_later,
+        start_catch_up=make_start_catch_up(launcher, coordinator, GLib, os.environ),
     )
     resident = TrayResident(dependencies)
 

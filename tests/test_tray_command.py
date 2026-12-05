@@ -9,7 +9,7 @@ from duotape.cli import CliDependencies, main
 from duotape.config import Settings
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import SessionPhase, SessionStatus, write_status
-from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, UnitError, tray_unit_properties
+from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, ManagerStopState, UnitError, tray_unit_properties
 from duotape.tray_command import launch_tray, start_resident_if_absent
 
 LAUNCHER = Path("/opt/duotape/bin/duotape")
@@ -62,6 +62,7 @@ class FakeTraySystem:
             tray_introduced_marker_file=self.marker_file,
             read_tray_host_presence=self.read_tray_host_presence,
             is_call_running=lambda _settings: False,
+            read_manager_stop_state=lambda: ManagerStopState.CANNOT_TELL,
             sleep=lambda _seconds: None,
         )
 

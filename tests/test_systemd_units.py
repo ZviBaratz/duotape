@@ -18,6 +18,7 @@ from duotape.systemd_units import (
     SYSTEMCTL_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
     TRAY_UNIT,
+    ManagerStopState,
     UnitError,
     build_systemd_run_command,
     is_refused_unit_running,
@@ -335,7 +336,7 @@ def test_a_refused_unit_that_cannot_be_looked_up_does_not_run() -> None:
     assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", fail_to_answer) is False
 
 
-# The commands that ask the system manager and the user manager what they are doing, in that order.
+# The commands that ask the user manager and the system manager what they are doing, in that order.
 SYSTEM_MANAGER_STATE_COMMAND = ["systemctl", "is-system-running"]
 USER_MANAGER_STATE_COMMAND = ["systemctl", "--user", "is-system-running"]
 # What ``systemctl is-system-running`` exits with for every state but "running".
@@ -380,7 +381,7 @@ def test_managers_that_are_not_stopping_are_no_shutdown(monkeypatch: pytest.Monk
     asked: list[list[str]] = []
     monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(state, state, asked))
     assert not systemd_units.is_shutting_down()
-    assert asked == [SYSTEM_MANAGER_STATE_COMMAND, USER_MANAGER_STATE_COMMAND]
+    assert asked == [USER_MANAGER_STATE_COMMAND, SYSTEM_MANAGER_STATE_COMMAND]
 
 
 @pytest.mark.parametrize(
@@ -395,7 +396,7 @@ def test_managers_that_cannot_be_asked_are_no_shutdown(monkeypatch: pytest.Monke
     asked: list[list[str]] = []
     monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(failure, failure, asked))
     assert not systemd_units.is_shutting_down()
-    assert asked == [SYSTEM_MANAGER_STATE_COMMAND, USER_MANAGER_STATE_COMMAND]
+    assert asked == [USER_MANAGER_STATE_COMMAND, SYSTEM_MANAGER_STATE_COMMAND]
 
 
 def test_a_system_manager_that_cannot_be_asked_still_lets_a_stopping_user_manager_count(
@@ -416,6 +417,60 @@ def test_a_missing_or_silent_systemctl_is_no_shutdown(monkeypatch: pytest.Monkey
         raise failure
 
     monkeypatch.setattr(systemd_units.subprocess, "run", fail)
+    assert not systemd_units.is_shutting_down()
+
+
+# --- whether a stop came from a stopping manager: three answers, for a job's stop signal ------------------------------
+
+NO_ANSWER = UnitError(f"systemctl did not answer within {SYSTEMCTL_TIMEOUT_S} s")
+
+
+@pytest.mark.parametrize(
+    ("user_state", "system_state", "expected_answer"),
+    [
+        ("stopping", "running", ManagerStopState.STOPPING),  # the last login ends
+        ("stopping", NO_ANSWER, ManagerStopState.STOPPING),
+        ("running", "stopping", ManagerStopState.STOPPING),  # a power-off or reboot
+        (NO_ANSWER, "stopping", ManagerStopState.STOPPING),
+        ("running", "running", ManagerStopState.NOT_STOPPING),  # a stop by hand
+        ("degraded", "degraded", ManagerStopState.NOT_STOPPING),
+        ("running", "starting", ManagerStopState.NOT_STOPPING),
+        (NO_ANSWER, NO_ANSWER, ManagerStopState.CANNOT_TELL),
+        # One manager unheard is enough doubt: it may be the one that stops.
+        ("running", NO_ANSWER, ManagerStopState.CANNOT_TELL),
+        (NO_ANSWER, "running", ManagerStopState.CANNOT_TELL),
+        # A manager that prints "unknown" (or nothing) has not said what it does, nor has one that is not running.
+        ("unknown", "running", ManagerStopState.CANNOT_TELL),
+        ("running", "", ManagerStopState.CANNOT_TELL),
+        ("offline", "running", ManagerStopState.CANNOT_TELL),
+    ],
+)
+def test_the_managers_stop_state_has_three_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    user_state: str | BaseException,
+    system_state: str | BaseException,
+    expected_answer: ManagerStopState,
+) -> None:
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(system_state, user_state, asked))
+    assert systemd_units.read_manager_stop_state() is expected_answer
+
+
+def test_a_stopping_user_manager_settles_it_without_asking_the_system_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On a power-off a job has seconds after SIGTERM; the user manager answers over its own socket, without the bus.
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(NO_ANSWER, "stopping", asked))
+    assert systemd_units.read_manager_stop_state() is ManagerStopState.STOPPING
+    assert asked == [USER_MANAGER_STATE_COMMAND]
+
+
+def test_a_shutdown_check_still_says_no_when_the_managers_cannot_tell(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The supervisor's question stays a yes or no: "cannot tell" starts the jobs, as it always did.
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states("unknown", NO_ANSWER, asked))
+    assert systemd_units.read_manager_stop_state() is ManagerStopState.CANNOT_TELL
     assert not systemd_units.is_shutting_down()
 
 
