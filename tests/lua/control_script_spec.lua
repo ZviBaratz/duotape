@@ -279,9 +279,14 @@ test("in duotape's OBS unit, the hidden window is prepared for close once OBS ha
   run_in_duotapes_obs_unit()
   local world = load_script()
   offer_main_window_handle(world, NON_NULL_WINDOW_HANDLE)
+  -- The timer runs on OBS's graphics thread, so it must never reach the window: only FINISHED_LOADING may.
+  run_for(world, 3, { beating = true })
+  expect_equal(world.main_window_handle_requests, 0, "main window handle requests from the timer before loading")
   expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close before OBS has loaded")
   world.finish_loading()
   expect_equal(world.main_window_handle_requests, 1, "main window handle requests")
+  run_for(world, 3, { beating = true })
+  expect_equal(world.main_window_handle_requests, 1, "main window handle requests from the timer after loading")
   expect_equal(read_state().window_prepared_for_close, true, "window_prepared_for_close")
 end)
 
