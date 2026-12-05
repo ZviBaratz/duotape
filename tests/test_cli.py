@@ -46,6 +46,7 @@ from duotape.listening_copy import ListeningCopyError
 from duotape.listening_copy_job import ListeningCopyJob, launch_listening_copy_unit
 from duotape.notifications import Urgency
 from duotape.package_data import DESKTOP_ENTRY_TEMPLATE, ICON_APP, ICON_WARNING
+from duotape.pipewire_graph import PipeWireError
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_request import take_session_title
 from duotape.session_state import SessionPhase, SessionStatus, read_status, write_status
@@ -1891,8 +1892,9 @@ def record_phases_while_transcribing(
     def read_now() -> list[TranscriptionProgress]:
         return read_live_phases(paths, lambda _pid: True)
 
-    def wait_for_call_end(*_arguments: object) -> None:
+    def wait_for_call_end(*_arguments: object) -> float:
         seen.append(read_now())
+        return 0.0
 
     def transcribe(*_arguments: object, **_options: object) -> Path:
         seen.append(read_now())
@@ -1980,7 +1982,7 @@ def test_a_stopped_unit_transcription_removes_its_phase_file(
         monkeypatch.setattr("duotape.cli._wait_for_call_end", receive_sigterm)
         monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
     else:
-        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: None)
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: 0.0)
         monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
     command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
     previous_handler = signal.getsignal(signal.SIGTERM)
@@ -2012,8 +2014,9 @@ def note_the_wait_and_the_transcription(
 ) -> None:
     """Patch the wait for the call and the transcription to note, in the system's event log, the phase each began in."""
 
-    def wait_for_call_end(*_arguments: object) -> None:
+    def wait_for_call_end(*_arguments: object) -> float:
         system.job_events.append(f"wait for the call ({live_phase_names(system.paths)})")
+        return 0.0
 
     def transcribe(*_arguments: object, **_options: object) -> Path:
         system.job_events.append(f"transcribe ({live_phase_names(system.paths)})")
@@ -2137,6 +2140,7 @@ class CallTimeline:
     def __init__(self, system: FakeSystem, call_answers: Callable[[float], bool]) -> None:
         self.system = system
         self.now_s = 0.0
+        self.slept_s = 0.0
         self.call_answers = call_answers
 
     def monotonic_clock(self) -> float:
@@ -2145,11 +2149,21 @@ class CallTimeline:
     def sleep(self, seconds: float) -> None:
         self.system.job_events.append(f"sleep {seconds:.0f} s")
         self.now_s += seconds
+        self.slept_s += seconds
 
     def is_call_running(self, _settings: Settings) -> bool:
-        is_call = self.call_answers(self.now_s)
+        try:
+            is_call = self.call_answers(self.now_s)
+        except PipeWireError:
+            self.system.job_events.append(f"call at {self.now_s:.0f} s: PipeWire unreadable")
+            raise
         self.system.job_events.append(f"call at {self.now_s:.0f} s: {'yes' if is_call else 'no'}")
         return is_call
+
+    def events_after_the_turn_is_taken(self) -> list[str]:
+        """Return the event log from the turn's taking on."""
+        job_events = self.system.job_events
+        return job_events[job_events.index("turn taken (waiting)") :]
 
     def dependencies_waiting_for_the_turn(self, turn_wait_s: float) -> CliDependencies:
         """Return the system's dependencies with this timeline, and a turn that is free after ``turn_wait_s``."""
@@ -2222,30 +2236,98 @@ def test_a_call_that_starts_while_the_job_waits_for_its_turn_holds_the_transcrip
     ]
 
 
-def test_the_wait_for_the_turn_counts_against_the_wait_for_the_call(
+# A wait for the turn longer than every wait for calls together: a CPU-only transcript of 2 h 15 min ahead of it.
+LONG_TURN_WAIT_S = CALL_END_WAIT_LIMIT_S + 900.0
+
+
+def test_a_call_after_a_long_wait_for_the_turn_still_holds_the_transcript_back(
     paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The README promises a transcript after at most 2 hours of waiting for calls: the waits share that budget,
-    # counted from the first, and the one after the turn does not start it again.
-    turn_wait_s = CALL_END_WAIT_LIMIT_S - 2 * CALL_END_POLL_INTERVAL_S
+    # Only time spent waiting for calls counts against their 2 hours; the wait for the turn does not.
+    call_end_s = LONG_TURN_WAIT_S + 2 * CALL_END_POLL_INTERVAL_S
 
-    def is_in_a_call_after_the_first_check(now_s: float) -> bool:
-        return now_s > 0
+    def is_in_the_new_call(now_s: float) -> bool:
+        return LONG_TURN_WAIT_S <= now_s < call_end_s
 
-    system, timeline = run_transcription_unit_on_a_timeline(
-        paths, tmp_path, monkeypatch, call_answers=is_in_a_call_after_the_first_check, turn_wait_s=turn_wait_s
+    system, _timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=is_in_the_new_call, turn_wait_s=LONG_TURN_WAIT_S
     )
     assert system.job_events == [
         "call at 0 s: no",
         "turn taken (waiting)",
-        "call at 7170 s: yes",
+        "call at 8100 s: yes",
         "sleep 15 s",
-        "call at 7185 s: yes",
+        "call at 8115 s: yes",
         "sleep 15 s",
-        "transcribe at 7200 s (making)",
+        "call at 8130 s: no",
+        "transcribe at 8130 s (making)",
         "turn let go",
     ]
-    assert timeline.now_s == CALL_END_WAIT_LIMIT_S
+
+
+def test_the_waits_for_calls_share_one_budget_of_2_hours(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The README promises a transcript after at most 2 hours of waiting for calls: the wait after the turn gets what
+    # the first one left, and does not start the 2 hours again.
+    first_call_end_s = CALL_END_WAIT_LIMIT_S - 2 * CALL_END_POLL_INTERVAL_S
+    second_call_start_s = first_call_end_s + TURN_WAIT_S
+
+    def is_in_a_call(now_s: float) -> bool:
+        return now_s < first_call_end_s or now_s >= second_call_start_s
+
+    _system, timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=is_in_a_call, turn_wait_s=TURN_WAIT_S
+    )
+    assert timeline.events_after_the_turn_is_taken() == [
+        "turn taken (waiting)",
+        "call at 7770 s: yes",
+        "sleep 15 s",
+        "call at 7785 s: yes",
+        "sleep 15 s",
+        "transcribe at 7800 s (making)",
+        "turn let go",
+    ]
+    assert timeline.slept_s == CALL_END_WAIT_LIMIT_S
+
+
+def test_a_first_wait_that_used_the_whole_budget_leaves_no_wait_after_the_turn(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _system, timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=lambda _now_s: True, turn_wait_s=TURN_WAIT_S
+    )
+    assert timeline.events_after_the_turn_is_taken() == [
+        "turn taken (waiting)",
+        "transcribe at 7800 s (making)",
+        "turn let go",
+    ]
+    assert timeline.slept_s == CALL_END_WAIT_LIMIT_S
+
+
+@pytest.mark.parametrize("unreadable_check_s", [0.0, TURN_WAIT_S])
+def test_pipewire_that_cannot_be_read_in_either_wait_lets_the_transcript_be_made(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable_check_s: float
+) -> None:
+    # As before the turn: a call that cannot be checked for is not waited for. The transcript is still made under
+    # the turn.
+    def is_in_a_call(now_s: float) -> bool:
+        if now_s == unreadable_check_s:
+            raise PipeWireError("pw-dump did not answer")
+        return False
+
+    system, _timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=is_in_a_call, turn_wait_s=TURN_WAIT_S
+    )
+    first_check = "call at 0 s: PipeWire unreadable" if unreadable_check_s == 0.0 else "call at 0 s: no"
+    second_check = "call at 600 s: PipeWire unreadable" if unreadable_check_s == TURN_WAIT_S else "call at 600 s: no"
+    assert system.job_events == [
+        first_check,
+        "turn taken (waiting)",
+        second_check,
+        "transcribe at 600 s (making)",
+        "turn let go",
+    ]
 
 
 def test_a_terminal_transcription_takes_no_turn(
