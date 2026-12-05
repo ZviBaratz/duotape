@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -422,6 +423,24 @@ def stop_unit_command(unit: str, *, wait: bool) -> list[str]:
     """Build the ``systemctl --user stop`` argv; without ``wait`` it returns as soon as the stop is queued."""
     no_block = [] if wait else ["--no-block"]
     return ["systemctl", "--user", "stop", *no_block, unit]
+
+
+def signal_unit_command(unit: str, signal_to_send: signal.Signals) -> list[str]:
+    """Build the ``systemctl --user kill`` argv that sends a signal to every process of a unit."""
+    return ["systemctl", "--user", "kill", f"--signal={signal_to_send.name}", unit]
+
+
+def signal_unit(unit: str, signal_to_send: signal.Signals) -> None:
+    """Send a signal to every process of a unit, as its stop sends its kill signal, but whether or not it stops.
+
+    Raises
+    ------
+    UnitError
+        If systemd refuses, e.g. because nothing runs in the unit any more.
+    """
+    completed = _run_systemctl(signal_unit_command(unit, signal_to_send))
+    if completed.returncode != 0:
+        raise UnitError(f"could not signal {unit}: {completed.stderr.strip()}")
 
 
 def stop_unit(unit: str, *, wait: bool) -> None:

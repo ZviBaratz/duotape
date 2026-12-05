@@ -3,7 +3,8 @@
 OBS 32.1 started with ``--minimize-to-tray`` ignores every close request while its window is hidden: neither SIGINT
 nor its tray menu's Exit does anything (seen 2026-11-24). SIGTERM does close it, but through a bare ``quit()`` that
 segfaults on the way out. Once the window is shown, SIGINT runs the close button's code and OBS exits cleanly, so
-duotape clicks "Show" in OBS's StatusNotifierItem menu before stopping it.
+duotape clicks "Show" in OBS's StatusNotifierItem menu before stopping it. When the control script has prepared the
+hidden window for close, duotape clicks it only if OBS stays open after SIGINT (``obs_backend.py``).
 
 The menu is in OBS's language, so the labels come from OBS's own translation files, all languages at once. An item
 is clicked only when it is the one top-level item with a "Show" label and no item has a "Hide" label.

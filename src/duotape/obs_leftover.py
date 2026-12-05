@@ -5,7 +5,9 @@ closed OBS, or OBS ignored the close (a hidden OBS 32.1 ignores SIGINT while its
 not be shown). OBS then holds the microphone, and every later video start would go audio-only with "OBS is already
 open". systemd gives up on such a unit's stop (it never sends SIGKILL), so the unit reads "deactivating", then
 "failed", while OBS still runs in its cgroup. That OBS is therefore found by its cgroup, not by the unit's state, and
-closed as its close button does: its window is shown from the tray menu, then it is sent SIGINT.
+closed as its close button does, with SIGINT. Its control script's report may be stale, so SIGINT is tried first
+whatever the report says: an OBS whose hidden window the script prepared closes at once, with nothing shown. One still
+open a few seconds later has its window shown from the tray menu, then is sent SIGINT again.
 
 A locked screen is not such a case. GNOME turns its tray off while the screen is locked, and SIGINT then closes a
 hidden OBS at once (live check, 2026-11-26).
@@ -88,7 +90,9 @@ class LeftoverObs:
     clock, sleep
         A monotonic clock, and a sleep that keeps the main loop served.
     exit_timeout_s
-        How long OBS may take to exit, and its unit to be unloaded, after the stop signal.
+        How long OBS may take to exit, and its unit to be unloaded, after the first stop signal.
+    hidden_exit_timeout_s
+        How long OBS is given to exit on SIGINT with its window hidden, before its window is shown.
     window_settle_s
         Time for a window shown from the tray to appear before OBS is asked to close.
     poll_interval_s
@@ -103,6 +107,7 @@ class LeftoverObs:
         clock: Callable[[], float],
         sleep: Callable[[float], None],
         exit_timeout_s: float,
+        hidden_exit_timeout_s: float,
         window_settle_s: float,
         poll_interval_s: float,
         find_process_ids: Callable[[], list[int]] = find_leftover_obs,
@@ -113,6 +118,7 @@ class LeftoverObs:
         self._clock = clock
         self._sleep = sleep
         self._exit_timeout_s = exit_timeout_s
+        self._hidden_exit_timeout_s = hidden_exit_timeout_s
         self._window_settle_s = window_settle_s
         self._poll_interval_s = poll_interval_s
         self._find_process_ids = find_process_ids
@@ -123,27 +129,43 @@ class LeftoverObs:
     def close(self) -> bool:
         """Close every leftover OBS like its close button; return whether none is left and its unit is gone.
 
-        The unit must be gone too, or a new OBS unit of the same name cannot start. OBS is sent SIGINT only, never
-        SIGKILL: a killed OBS starts in Safe Mode next time, without the control script.
+        Each gets SIGINT with its window hidden first; one still open ``hidden_exit_timeout_s`` later has its window
+        shown, then gets SIGINT again. The wait for the exit ends ``exit_timeout_s`` after the first signal. The unit
+        must be gone too, or a new OBS unit of the same name cannot start. OBS is sent SIGINT only, never SIGKILL: a
+        killed OBS starts in Safe Mode next time, without the control script.
         """
         process_ids = self._find_process_ids()
         if not process_ids:
             return True
         LOGGER.info("closing the OBS an earlier recording left open (process %s)", process_ids)
+        deadline_s = self._clock() + self._exit_timeout_s
         for process_id in process_ids:
-            # A hidden OBS ignores SIGINT; once its window is shown, SIGINT closes it like the close button.
+            self._send_sigint(process_id)
+        hidden_exit_deadline_s = self._clock() + self._hidden_exit_timeout_s
+        if self._wait_until_closed(hidden_exit_deadline_s):
+            return True
+        for process_id in self._find_process_ids():
+            # A hidden OBS whose window was not prepared ignores SIGINT; once shown, it closes like the close button.
             if self._show_window(process_id):
                 self._sleep(self._window_settle_s)
-            try:
-                self._send_signal(process_id, signal.SIGINT)
-            except (ProcessLookupError, PermissionError) as err:
-                # It exited, or its ID now belongs to another user's process; either way it is not ours to close.
-                LOGGER.info("process %s was not signalled: %s", process_id, err)
-                continue
-        deadline_s = self._clock() + self._exit_timeout_s
+            self._send_sigint(process_id)
+        if self._wait_until_closed(deadline_s):
+            return True
+        LOGGER.warning("the OBS an earlier recording left open did not exit in %.0f s", self._exit_timeout_s)
+        return False
+
+    def _send_sigint(self, process_id: int) -> None:
+        """Send one OBS process SIGINT, which it handles like its close button once it can close."""
+        try:
+            self._send_signal(process_id, signal.SIGINT)
+        except (ProcessLookupError, PermissionError) as err:
+            # It exited, or its ID now belongs to another user's process; either way it is not ours to close.
+            LOGGER.info("process %s was not signalled: %s", process_id, err)
+
+    def _wait_until_closed(self, deadline_s: float) -> bool:
+        """Poll until no leftover OBS runs and its unit is gone; return whether that came by the deadline."""
         while self._clock() < deadline_s:
             if not self._find_process_ids() and not self._is_unit_loaded():
                 return True
             self._sleep(self._poll_interval_s)
-        LOGGER.warning("the OBS an earlier recording left open did not exit in %.0f s", self._exit_timeout_s)
         return False

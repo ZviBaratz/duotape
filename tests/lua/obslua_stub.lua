@@ -4,13 +4,15 @@ A stand-in for OBS's obslua module, to test duotape-control.lua under luajit (OB
 It models only what the control script uses: obs_data objects, JSON files that hold one flat object, the front
 end's recording state and events, the output sources' device settings, and timers. Each test builds a fresh one
 with new(), which returns the module the script sees as `obslua` and a `world` table the test drives and inspects.
+new_ffi() stands in for LuaJIT's ffi module inside OBS's process, which offers OBS's frontend library.
 --]]
 
 local stub = {}
 
--- Distinct values; the script only compares an event with these two.
+-- OBS's values (obs-frontend-api.h); the script only compares an event with these.
 local RECORDING_STARTED_EVENT = 5
 local RECORDING_STOPPED_EVENT = 7
+local FINISHED_LOADING_EVENT = 26
 -- The audio channels OBS's default scene collection fills: desktop audio and the microphone.
 local CONFIGURED_AUDIO_CHANNELS = { [1] = true, [3] = true }
 local SIMPLE_ESCAPES = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
@@ -163,6 +165,7 @@ function stub.new()
   local obs = {
     OBS_FRONTEND_EVENT_RECORDING_STARTED = RECORDING_STARTED_EVENT,
     OBS_FRONTEND_EVENT_RECORDING_STOPPED = RECORDING_STOPPED_EVENT,
+    OBS_FRONTEND_EVENT_FINISHED_LOADING = FINISHED_LOADING_EVENT,
   }
   local world = {
     recording = false,
@@ -179,6 +182,8 @@ function stub.new()
     event_callbacks = {},
     queued_events = {},
     timers = {},
+    -- Calls of obs_frontend_get_main_window_handle() through a stand-in ffi module (new_ffi()).
+    main_window_handle_requests = 0,
   }
 
   local function new_data(members)
@@ -308,7 +313,28 @@ function stub.new()
     end
   end
 
+  -- OBS has built its main window and loaded its scene collection, after every script's script_load.
+  function world.finish_loading()
+    world.queued_events[#world.queued_events + 1] = FINISHED_LOADING_EVENT
+    world.deliver_events()
+  end
+
   return obs, world
+end
+
+-- A stand-in for LuaJIT's ffi module in OBS's process: declarations are taken as given, and OBS's frontend call
+-- returns main_window_handle (a cdata pointer, which may be NULL) and is counted in the world.
+function stub.new_ffi(world, main_window_handle)
+  local ffi = { C = {} }
+
+  function ffi.cdef(_declarations) end
+
+  function ffi.C.obs_frontend_get_main_window_handle()
+    world.main_window_handle_requests = world.main_window_handle_requests + 1
+    return main_window_handle
+  end
+
+  return ffi
 end
 
 return stub

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import signal
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -24,6 +25,8 @@ from duotape.systemd_units import (
     is_refused_unit_running,
     job_unit_name,
     session_properties,
+    signal_unit,
+    signal_unit_command,
     start_transient_unit,
     stop_unit_command,
     tray_unit_properties,
@@ -79,6 +82,22 @@ def test_session_properties_quote_launcher_with_spaces() -> None:
 def test_stop_unit_command_blocks_only_when_asked() -> None:
     assert stop_unit_command(SESSION_UNIT, wait=False) == ["systemctl", "--user", "stop", "--no-block", SESSION_UNIT]
     assert stop_unit_command(SESSION_UNIT, wait=True) == ["systemctl", "--user", "stop", SESSION_UNIT]
+
+
+def test_signal_unit_command_signals_every_process_of_the_unit() -> None:
+    # A unit's stop sends its kill signal once; this sends it again, to every process of the unit, as the stop does.
+    assert signal_unit_command(OBS_UNIT, signal.SIGINT) == ["systemctl", "--user", "kill", "--signal=SIGINT", OBS_UNIT]
+
+
+def test_a_refused_signal_keeps_systemds_own_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            arguments, 1, stdout="", stderr="Failed to kill unit: No main process to kill"
+        )
+
+    monkeypatch.setattr(systemd_units, "_run_systemctl", refuse)
+    with pytest.raises(UnitError, match="could not signal duotape-obs: Failed to kill unit"):
+        signal_unit(OBS_UNIT, signal.SIGINT)
 
 
 def test_parse_main_pid() -> None:
