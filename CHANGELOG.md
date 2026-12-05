@@ -11,6 +11,9 @@ command line or the configuration, and says so here.
 
 - "Recent recordings" in the tray's menu: the 10 newest meetings, by when each started, each with "Play", "Watch the
   video", "Open the transcript" and "Open folder", as far as those files exist (#4).
+- A transcript or a listening copy that a logout, a power-off or a crash cut short is made when the tray app next
+  starts, or after the next recording, as after a stop. A listening copy made this way shows no "Saved"; it appears
+  under "Recent recordings". A job you stop yourself stays stopped.
 
 ### Changed
 
