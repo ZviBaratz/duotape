@@ -49,6 +49,7 @@ from duotape.discard import (
     discard_question_body,
     items_moved_during_the_recording,
 )
+from duotape.due_work import DueKind, DueMark, write_due_mark
 from duotape.file_manager import open_folder
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, is_private
 from duotape.glib_signals import add_unix_signal_source
@@ -112,7 +113,7 @@ from duotape.session_state import (
     request_stop_without_transcription,
     write_status,
 )
-from duotape.systemd_units import SESSION_UNIT, UnitError, stop_unit
+from duotape.systemd_units import SESSION_UNIT, UnitError, is_shutting_down, stop_unit
 from duotape.transcription import format_timestamp, missing_transcriber_files
 from duotape.transcription_job import launch_transcription_unit
 from duotape.tray_menu import (
@@ -245,6 +246,12 @@ class SessionDependencies:
     launch_listening_copy
         Starts the listening-copy unit for a saved recording: it writes the listening copy (a small mono Opus file)
         when there are two tracks, then shows "Saved" again with its buttons.
+    mark_work_due
+        Writes a mark in a meeting folder (the first argument) that a job's work is due there
+        (``due_work.write_due_mark``); the job removes it once its output is written or its failure reported.
+    is_shutting_down
+        Whether the system or the user's systemd manager is stopping (``systemd_units.is_shutting_down``), when a
+        job started now would be killed within seconds.
     request_stop
         Asks for the session to stop (every stop path goes through this).
     open_folder
@@ -278,6 +285,8 @@ class SessionDependencies:
     make_tray: Callable[[Callable[[int], None], Callable[[], None], Callable[[], None]], Any]
     launch_transcription: Callable[[Path, str], None]
     launch_listening_copy: Callable[[ListeningCopyJob], None]
+    mark_work_due: Callable[[Path, DueKind, DueMark], None]
+    is_shutting_down: Callable[[], bool]
     request_stop: Callable[[], None]
     open_folder: Callable[[Path], None]
     probe_audio_stream_count: Callable[[Path], int]
@@ -1234,9 +1243,10 @@ class SessionSupervisor:
         """Run the stop sequence and say truthfully how it ended. Safe to call twice.
 
         The steps are the video, the audio recorder and the files. The end state is then written and announced:
-        saved, saved with problems (each named), or failed when nothing was saved. Then the listening-copy unit starts
-        (it makes the copy when both tracks were saved, and shows "Saved" again with its buttons), and last the
-        transcription.
+        saved, saved with problems (each named), or failed when nothing was saved. The listening copy and the
+        transcript to be made are then marked due in the meeting folder. Then the listening-copy unit starts (it
+        makes the copy when both tracks were saved, and shows "Saved" again with its buttons), and last the
+        transcription; neither starts while the system or the user manager stops, and the marks keep their work due.
 
         A confirmed discard was known before the stop began: it stops the same recorders, then deletes the recording's
         files instead (see ``_finish_the_discard``). A start that fails after a confirmed discard ends here too
@@ -1263,11 +1273,13 @@ class SessionSupervisor:
         transcript_source = audio_file or self._video_file
         should_transcribe, transcript_note = self._decide_transcription(transcript_source)
         saved_notice = self._announce_end_state(audio_file, transcript_note)
+        listening_copy_job: ListeningCopyJob | None = None
         if saved_notice is not None:
             recording = audio_file if self._has_both_audio_tracks else None
-            self._launch_listening_copy(ListeningCopyJob(recording, self._folder, saved_notice))
-        if should_transcribe:
-            self._launch_transcription(transcript_source)
+            listening_copy_job = ListeningCopyJob(recording, self._folder, saved_notice)
+        recording_to_transcribe = transcript_source if should_transcribe else None
+        self._mark_the_jobs_work_due(listening_copy_job, recording_to_transcribe)
+        self._launch_the_jobs(listening_copy_job, recording_to_transcribe)
         self._hide_tray()
         self._stop_serving_the_session_control()
 
@@ -1706,6 +1718,81 @@ class SessionSupervisor:
         except OSError as err:
             LOGGER.warning("could not tighten permissions in %s: %s", self._folder, err)
 
+    def _mark_the_jobs_work_due(
+        self, listening_copy_job: ListeningCopyJob | None, recording_to_transcribe: Path | None
+    ) -> None:
+        """Mark in the meeting folder the listening copy and the transcript that the jobs about to start will make.
+
+        Only work is marked: a listening-copy job without a recording only shows "Saved" again with its buttons.
+
+        Parameters
+        ----------
+        listening_copy_job
+            The listening-copy job to start, or None when nothing was saved.
+        recording_to_transcribe
+            The recording the transcription job is to transcribe, or None when no transcript is made.
+        """
+        if listening_copy_job is not None and listening_copy_job.recording is not None:
+            self._mark_work_due(DueKind.LISTENING_COPY, listening_copy_job.recording)
+        if recording_to_transcribe is not None:
+            self._mark_work_due(DueKind.TRANSCRIPT, recording_to_transcribe, self._request.language)
+
+    def _mark_work_due(self, kind: DueKind, recording: Path, language: str | None = None) -> None:
+        """Mark a job's work due in the recording's folder, where it stays until the job has made it or said it failed.
+
+        Every mark goes through here. A mark that cannot be written is logged, never shown: it must not cost the job.
+
+        Parameters
+        ----------
+        kind
+            Which job's work.
+        recording
+            The recording the job works on, in the meeting folder.
+        language
+            The spoken language, for a transcript; None for a kind that needs none.
+        """
+        mark = DueMark(recording.name, language=language, attempts=0)
+        try:
+            self._dependencies.mark_work_due(recording.parent, kind, mark)
+        except OSError as err:
+            # The reason only: the error's own text names the meeting folder.
+            LOGGER.warning("the %s mark could not be written; the job starts all the same: %s", kind, err.strerror)
+        except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
+            LOGGER.exception("the %s mark could not be written; the job starts all the same", kind)
+
+    def _launch_the_jobs(
+        self, listening_copy_job: ListeningCopyJob | None, recording_to_transcribe: Path | None
+    ) -> None:
+        """Start the listening-copy unit, then the transcription unit, unless the system or the user manager stops.
+
+        While either stops, a job started now would be killed within seconds, and its refusal could not be shown.
+        Its mark, already written, keeps the work due for the next start; "Saved" still says a transcript follows.
+
+        Parameters
+        ----------
+        listening_copy_job
+            The listening-copy job, or None when nothing was saved.
+        recording_to_transcribe
+            The recording to transcribe, or None when no transcript is made.
+        """
+        if listening_copy_job is None and recording_to_transcribe is None:
+            return
+        if self._is_shutting_down():
+            LOGGER.info("the system or the user manager is stopping: no job starts now, and the work stays marked due")
+            return
+        if listening_copy_job is not None:
+            self._launch_listening_copy(listening_copy_job)
+        if recording_to_transcribe is not None:
+            self._launch_transcription(recording_to_transcribe)
+
+    def _is_shutting_down(self) -> bool:
+        """Return whether the system or the user manager stops; a check that fails says no, so the jobs start."""
+        try:
+            return self._dependencies.is_shutting_down()
+        except Exception:  # noqa: BLE001  (fault isolation: the check must never cost the jobs it guards)
+            LOGGER.exception("cannot tell whether the system is shutting down; the jobs start")
+            return False
+
     def _launch_listening_copy(self, job: ListeningCopyJob) -> None:
         """Start the listening-copy unit; say so, without alarm, when it cannot start.
 
@@ -1963,6 +2050,8 @@ def production_dependencies(settings: Settings, paths: RuntimePaths, launcher: P
         ),
         launch_transcription=launch_transcription,
         launch_listening_copy=launch_listening_copy,
+        mark_work_due=write_due_mark,
+        is_shutting_down=is_shutting_down,
         request_stop=_request_unit_stop,
         open_folder=open_folder,
         probe_audio_stream_count=count_audio_streams,
