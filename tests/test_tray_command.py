@@ -61,6 +61,7 @@ class FakeTraySystem:
             notify_replacing=lambda id_file, summary, body: self.launch_notices.append((id_file, summary, body)),
             tray_introduced_marker_file=self.marker_file,
             read_tray_host_presence=self.read_tray_host_presence,
+            is_call_running=lambda _settings: False,
             sleep=lambda _seconds: None,
         )
 

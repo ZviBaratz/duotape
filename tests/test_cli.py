@@ -22,6 +22,8 @@ from duotape.button_notice import ButtonNotice, NoticeButton
 from duotape.cli import (
     ALREADY_RECORDING_MESSAGE,
     BUSY_MESSAGE,
+    CALL_END_POLL_INTERVAL_S,
+    CALL_END_WAIT_LIMIT_S,
     INTERRUPTED_EXIT_CODE,
     INTERRUPTED_MESSAGE,
     STOP_WAIT_INTERRUPTED_MESSAGE,
@@ -117,6 +119,7 @@ class FakeSystem:
             notify_replacing=lambda _id_file, summary, _body: self.launch_notices.append(summary),
             tray_introduced_marker_file=self.paths.root / "tray-introduced",
             read_tray_host_presence=lambda: True,
+            is_call_running=lambda _settings: False,
             hold_transcription_turn=self.hold_transcription_turn,
             sleep=lambda _seconds: None,
         )
@@ -1888,7 +1891,7 @@ def record_phases_while_transcribing(
     def read_now() -> list[TranscriptionProgress]:
         return read_live_phases(paths, lambda _pid: True)
 
-    def wait_for_call_end(_settings: Settings) -> None:
+    def wait_for_call_end(*_arguments: object) -> None:
         seen.append(read_now())
 
     def transcribe(*_arguments: object, **_options: object) -> Path:
@@ -1911,6 +1914,7 @@ def test_the_unit_transcription_writes_waiting_then_making_and_removes_it(
     command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
     assert main(command_line, FakeSystem(paths).dependencies()) == 0
     assert seen == [
+        [TranscriptionProgress(TranscriptionPhase.WAITING, "09:36")],
         [TranscriptionProgress(TranscriptionPhase.WAITING, "09:36")],
         [TranscriptionProgress(TranscriptionPhase.MAKING, "09:36")],
     ]
@@ -1976,7 +1980,7 @@ def test_a_stopped_unit_transcription_removes_its_phase_file(
         monkeypatch.setattr("duotape.cli._wait_for_call_end", receive_sigterm)
         monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
     else:
-        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda _settings: None)
+        monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: None)
         monkeypatch.setattr("duotape.transcription.transcribe_recording", receive_sigterm)
     command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
     previous_handler = signal.getsignal(signal.SIGTERM)
@@ -2008,7 +2012,7 @@ def note_the_wait_and_the_transcription(
 ) -> None:
     """Patch the wait for the call and the transcription to note, in the system's event log, the phase each began in."""
 
-    def wait_for_call_end(_settings: Settings) -> None:
+    def wait_for_call_end(*_arguments: object) -> None:
         system.job_events.append(f"wait for the call ({live_phase_names(system.paths)})")
 
     def transcribe(*_arguments: object, **_options: object) -> Path:
@@ -2049,6 +2053,7 @@ def test_a_unit_transcription_takes_the_turn_after_the_call_and_before_making(
     assert system.job_events == [
         "wait for the call (waiting)",
         "turn taken (waiting)",
+        "wait for the call (waiting)",
         "transcribe (making)",
         "turn let go",
         "Transcript ready",
@@ -2072,6 +2077,7 @@ def test_a_failed_unit_transcription_lets_the_turn_go(
     assert system.job_events == [
         "wait for the call (waiting)",
         "turn taken (waiting)",
+        "wait for the call (waiting)",
         "transcribe (making)",
         "turn let go",
     ]
@@ -2120,6 +2126,126 @@ def test_a_unit_transcription_stopped_while_waiting_for_the_turn_ends_quietly(
     assert system.job_events == ["wait for the call (waiting)"]
     assert system.notifications == []
     assert list(paths.root.glob("transcription-phase-*")) == []
+
+
+class CallTimeline:
+    """A monotonic clock that only the job's sleeps and its wait for the turn move, and the calls along it.
+
+    Each check for a call is noted in the system's event log, with the clock, as is each sleep.
+    """
+
+    def __init__(self, system: FakeSystem, call_answers: Callable[[float], bool]) -> None:
+        self.system = system
+        self.now_s = 0.0
+        self.call_answers = call_answers
+
+    def monotonic_clock(self) -> float:
+        return self.now_s
+
+    def sleep(self, seconds: float) -> None:
+        self.system.job_events.append(f"sleep {seconds:.0f} s")
+        self.now_s += seconds
+
+    def is_call_running(self, _settings: Settings) -> bool:
+        is_call = self.call_answers(self.now_s)
+        self.system.job_events.append(f"call at {self.now_s:.0f} s: {'yes' if is_call else 'no'}")
+        return is_call
+
+    def dependencies_waiting_for_the_turn(self, turn_wait_s: float) -> CliDependencies:
+        """Return the system's dependencies with this timeline, and a turn that is free after ``turn_wait_s``."""
+
+        @contextlib.contextmanager
+        def hold_turn_after_a_wait(paths: RuntimePaths) -> Iterator[None]:
+            self.now_s += turn_wait_s
+            with self.system.hold_transcription_turn(paths):
+                yield
+
+        dependencies = self.system.dependencies()
+        dependencies.monotonic_clock = self.monotonic_clock
+        dependencies.sleep = self.sleep
+        dependencies.is_call_running = self.is_call_running
+        dependencies.hold_transcription_turn = hold_turn_after_a_wait
+        return dependencies
+
+
+def run_transcription_unit_on_a_timeline(
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    call_answers: Callable[[float], bool],
+    turn_wait_s: float,
+) -> tuple[FakeSystem, CallTimeline]:
+    """Run the transcription unit's command on a call timeline; the transcription notes when it began."""
+    recording = make_dated_recording(tmp_path)
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    system = FakeSystem(paths)
+    timeline = CallTimeline(system, call_answers)
+
+    def transcribe(*_arguments: object, **_options: object) -> Path:
+        system.job_events.append(f"transcribe at {timeline.now_s:.0f} s ({live_phase_names(paths)})")
+        return recording.with_suffix(".md")
+
+    monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
+    command_line = ["transcribe", "--job", str(job_file), "--wait-for-call-end"]
+    assert main(command_line, timeline.dependencies_waiting_for_the_turn(turn_wait_s)) == 0
+    return system, timeline
+
+
+# How long a test's transcription waits for its turn, while another one is made.
+TURN_WAIT_S = 600.0
+
+
+def test_a_call_that_starts_while_the_job_waits_for_its_turn_holds_the_transcript_back(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The call ended, another transcription held the turn, and meanwhile a new call began: the turn is taken, but
+    # the transcript waits for that call to end too, still saying it waits.
+    call_end_s = TURN_WAIT_S + 2 * CALL_END_POLL_INTERVAL_S
+
+    def is_in_the_new_call(now_s: float) -> bool:
+        return TURN_WAIT_S <= now_s < call_end_s
+
+    system, _timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=is_in_the_new_call, turn_wait_s=TURN_WAIT_S
+    )
+    assert system.job_events == [
+        "call at 0 s: no",
+        "turn taken (waiting)",
+        "call at 600 s: yes",
+        "sleep 15 s",
+        "call at 615 s: yes",
+        "sleep 15 s",
+        "call at 630 s: no",
+        "transcribe at 630 s (making)",
+        "turn let go",
+    ]
+
+
+def test_the_wait_for_the_turn_counts_against_the_wait_for_the_call(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The README promises a transcript after at most 2 hours of waiting for calls: the waits share that budget,
+    # counted from the first, and the one after the turn does not start it again.
+    turn_wait_s = CALL_END_WAIT_LIMIT_S - 2 * CALL_END_POLL_INTERVAL_S
+
+    def is_in_a_call_after_the_first_check(now_s: float) -> bool:
+        return now_s > 0
+
+    system, timeline = run_transcription_unit_on_a_timeline(
+        paths, tmp_path, monkeypatch, call_answers=is_in_a_call_after_the_first_check, turn_wait_s=turn_wait_s
+    )
+    assert system.job_events == [
+        "call at 0 s: no",
+        "turn taken (waiting)",
+        "call at 7170 s: yes",
+        "sleep 15 s",
+        "call at 7185 s: yes",
+        "sleep 15 s",
+        "transcribe at 7200 s (making)",
+        "turn let go",
+    ]
+    assert timeline.now_s == CALL_END_WAIT_LIMIT_S
 
 
 def test_a_terminal_transcription_takes_no_turn(

@@ -71,6 +71,7 @@ class FakeDiscardSystem:
             notify_replacing=lambda *_arguments, **_options: None,
             tray_introduced_marker_file=self.paths.root / "tray-introduced",
             read_tray_host_presence=lambda: True,
+            is_call_running=lambda _settings: False,
             sleep=self.sleep,
         )
 
