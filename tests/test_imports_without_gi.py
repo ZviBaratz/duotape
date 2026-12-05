@@ -26,6 +26,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.doctor_system",
     "duotape.doctor_tray",
     "duotape.desktop_exec",
+    "duotape.due_work",
     "duotape.session_bus",
     "duotape.session_bus_checks",
     "duotape.file_manager",
