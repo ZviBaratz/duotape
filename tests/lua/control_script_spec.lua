@@ -1,17 +1,22 @@
 --[[
 Tests of duotape-control.lua, run under luajit against the obslua stub with a clock the tests move.
 
-  luajit control_script_spec.lua CONTROL_SCRIPT BACKEND_COMMAND BACKEND_HEARTBEAT
+  luajit control_script_spec.lua CONTROL_SCRIPT BACKEND_COMMAND BACKEND_HEARTBEAT UNIT_MARKER_VARIABLE UNIT_MARKER_VALUE
 
 XDG_RUNTIME_DIR must name a folder that holds duotape/obs/. BACKEND_COMMAND and BACKEND_HEARTBEAT are files that
 duotape's Python backend wrote; the last test hands them to the script and leaves its state.json for the backend's
-reader. tests/test_control_script_lua.py runs this. It prints one line per test and exits 1 if any failed.
+reader. UNIT_MARKER_VARIABLE and UNIT_MARKER_VALUE are the environment variable that duotape's OBS unit sets, and its
+value. tests/test_control_script_lua.py runs this. It prints one line per test and exits 1 if any failed.
 --]]
 
 local spec_dir = arg[0]:match("^(.*)/[^/]*$") or "."
 local stub = dofile(spec_dir .. "/obslua_stub.lua")
 local control_script_path, backend_command_path, backend_heartbeat_path = arg[1], arg[2], arg[3]
+local unit_marker_variable, unit_marker_value = arg[4], arg[5]
 local control_dir = os.getenv("XDG_RUNTIME_DIR") .. "/duotape/obs"
+-- LuaJIT's own ffi module, put back after each test: in luajit, OBS's frontend library is not there to call.
+local real_ffi = require("ffi")
+local real_ffi_preload = package.preload.ffi
 
 local HEARTBEAT_STALE_S = 15
 local STATE_REFRESH_S = 2
@@ -23,6 +28,29 @@ local now_s = 1795000000
 os.time = function()
   return now_s
 end
+
+-- The variables of the unit OBS runs in, over the spec's own environment; each test starts outside duotape's unit.
+local unit_environment = {}
+local real_getenv = os.getenv
+os.getenv = function(name)
+  if unit_environment[name] ~= nil then
+    return unit_environment[name]
+  end
+  return real_getenv(name)
+end
+
+-- Run OBS as duotape's OBS unit does.
+local function run_in_duotapes_obs_unit()
+  unit_environment[unit_marker_variable] = unit_marker_value
+end
+
+-- Have OBS's process offer its frontend call, which returns this handle.
+local function offer_main_window_handle(world, main_window_handle)
+  package.loaded.ffi = stub.new_ffi(world, main_window_handle)
+end
+
+local NON_NULL_WINDOW_HANDLE = real_ffi.cast("void *", 1)
+local NULL_WINDOW_HANDLE = real_ffi.new("void *")
 
 local function control_file(name)
   return control_dir .. "/" .. name
@@ -247,9 +275,67 @@ test("a start that OBS refuses is not left marked as duotape's", function()
   expect_equal(state.started_by_duotape, false, "started_by_duotape")
 end)
 
+test("in duotape's OBS unit, the hidden window is prepared for close once OBS has loaded", function()
+  run_in_duotapes_obs_unit()
+  local world = load_script()
+  offer_main_window_handle(world, NON_NULL_WINDOW_HANDLE)
+  -- The timer runs on OBS's graphics thread, so it must never reach the window: only FINISHED_LOADING may.
+  run_for(world, 3, { beating = true })
+  expect_equal(world.main_window_handle_requests, 0, "main window handle requests from the timer before loading")
+  expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close before OBS has loaded")
+  world.finish_loading()
+  expect_equal(world.main_window_handle_requests, 1, "main window handle requests")
+  run_for(world, 3, { beating = true })
+  expect_equal(world.main_window_handle_requests, 1, "main window handle requests from the timer after loading")
+  expect_equal(read_state().window_prepared_for_close, true, "window_prepared_for_close")
+end)
+
+test("an OBS the user opened is left alone: its window is never prepared", function()
+  local world = load_script()
+  offer_main_window_handle(world, NON_NULL_WINDOW_HANDLE)
+  world.finish_loading()
+  expect_equal(world.main_window_handle_requests, 0, "main window handle requests")
+  expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close")
+end)
+
+test("a null window handle does not count as a prepared window", function()
+  run_in_duotapes_obs_unit()
+  local world = load_script()
+  offer_main_window_handle(world, NULL_WINDOW_HANDLE)
+  world.finish_loading()
+  expect_equal(world.main_window_handle_requests, 1, "main window handle requests")
+  expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close")
+end)
+
+test("a frontend call that is not there leaves OBS working, its window not prepared", function()
+  -- LuaJIT's own ffi module: the declaration is taken, and the missing symbol raises when it is looked up.
+  run_in_duotapes_obs_unit()
+  local world = load_script()
+  world.finish_loading()
+  expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close")
+  start_a_recording(world)
+  expect_equal(world.start_requests, 1, "start requests")
+end)
+
+test("an OBS without LuaJIT's ffi module is left working, its window not prepared", function()
+  run_in_duotapes_obs_unit()
+  package.loaded.ffi = nil
+  package.preload.ffi = function()
+    error("module 'ffi' not found")
+  end
+  local world = load_script()
+  world.finish_loading()
+  expect_equal(read_state().window_prepared_for_close, false, "window_prepared_for_close")
+  start_a_recording(world)
+  expect_equal(world.start_requests, 1, "start requests")
+end)
+
 -- Last: its state.json is left for the Python side to read.
 test("a command written by duotape's backend is carried out", function()
+  run_in_duotapes_obs_unit()
   local world = load_script()
+  offer_main_window_handle(world, NON_NULL_WINDOW_HANDLE)
+  world.finish_loading()
   now_s = tonumber(read_text(backend_heartbeat_path)) + 1
   write_control_file("heartbeat", read_text(backend_heartbeat_path))
   write_control_file("command.json", read_text(backend_command_path))
@@ -265,6 +351,9 @@ for _, current_test in ipairs(tests) do
     os.remove(control_file(name))
   end
   loaded_world = nil
+  unit_environment = {}
+  package.loaded.ffi = real_ffi
+  package.preload.ffi = real_ffi_preload
   local is_passed, message = pcall(function()
     current_test.run()
     expect_nothing_leaked()

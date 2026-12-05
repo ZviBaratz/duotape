@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import signal
 from collections.abc import Callable
 from pathlib import Path
 
@@ -11,6 +12,11 @@ from duotape.config import Settings
 from duotape.obs_backend import (
     HEARTBEAT_LOST_ERROR,
     OBS_EXIT_TIMEOUT_S,
+    OBS_HIDDEN_EXIT_TIMEOUT_S,
+    OBS_STATE_STALE_AFTER_S,
+    OBS_UNIT_MARKER_VALUE,
+    OBS_UNIT_MARKER_VARIABLE,
+    OBS_WINDOW_SETTLE_S,
     POLL_INTERVAL_S,
     ObsBackend,
     ObsRefusedError,
@@ -37,9 +43,12 @@ class FakeObsScript:
         records: bool = True,
         refuses_with: str = "",
         stops_with: str = "",
+        prepares_window: bool = False,
     ) -> None:
         self.paths = paths
         self.loads = loads
+        # True plays a script that gave OBS's hidden window its platform window, so SIGINT closes OBS while hidden.
+        self.prepares_window = prepares_window
         # False plays an OBS that takes the command but never records, as with a bad output path.
         self.records = records
         # Non-empty plays a script that refuses the start with this error, without asking OBS to record.
@@ -52,11 +61,13 @@ class FakeObsScript:
         self.now_s = 0.0
         self.recording = False
         self.commands: list[dict] = []
+        self.sleeps: list[float] = []
 
     def clock(self) -> float:
         return self.now_s
 
     def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
         self.now_s += seconds
         if not self.loads or self.now_s < self.load_after_s:
             return
@@ -79,6 +90,7 @@ class FakeObsScript:
             "last_recording": "" if self.recording else self.recording_path,
             "error": error,
             "written_at": int(self.now_s),
+            "window_prepared_for_close": self.prepares_window,
         }
         self.paths.obs_state_file.write_text(json.dumps(state), encoding="utf-8")
 
@@ -90,6 +102,11 @@ class FakeUnits:
         self.stopped: list[str] = []
         self.events: list[str] = []
         self.scripted_states: list[str | Exception] = []
+        self.signalled: list[str] = []
+        # False plays an OBS that ignores the stop's SIGINT while its window is hidden.
+        self.closes_while_hidden = True
+        # False plays an OBS that ignores every SIGINT.
+        self.closes_on_a_second_sigint = True
 
     def start(self, unit: str, command: list[str], *, properties: list[str] | None = None, **_options: object) -> None:
         self.started.append((unit, command))
@@ -99,13 +116,20 @@ class FakeUnits:
         self.stopped.append(unit)
         self.events.append(f"stop {unit}")
 
+    def signal(self, unit: str, signal_to_send: signal.Signals) -> None:
+        self.signalled.append(unit)
+        self.events.append(f"signal {unit} {signal_to_send.name}")
+
     def state(self, _unit: str) -> str:
         if self.scripted_states:
             scripted_state = self.scripted_states.pop(0)
             if isinstance(scripted_state, Exception):
                 raise scripted_state
             return scripted_state
-        return "inactive" if self.stopped else "active"
+        if not self.stopped:
+            return "active"
+        has_closed_on_a_second_sigint = bool(self.signalled) and self.closes_on_a_second_sigint
+        return "inactive" if self.closes_while_hidden or has_closed_on_a_second_sigint else "deactivating"
 
 
 def make_backend(
@@ -135,6 +159,7 @@ def make_backend(
         install_script=lambda: tmp_path / "duotape-control.lua",
         start_unit=units.start,
         stop_unit=units.stop,
+        signal_unit=lambda unit, signal_to_send: units.signal(unit, signal_to_send),
         unit_state=units.state,
         show_window=show_window,
         close_leftover_obs=close_leftover_obs,
@@ -161,6 +186,17 @@ def test_obs_unit_is_stopped_like_its_close_button(tmp_path: Path) -> None:
     obs_unit_properties = units.properties_by_unit["duotape-obs"]
     assert "KillSignal=SIGINT" in obs_unit_properties
     assert "SendSIGKILL=no" in obs_unit_properties
+
+
+def test_obs_unit_is_marked_for_the_control_script(tmp_path: Path) -> None:
+    # The control script prepares OBS's hidden window only in duotape's unit; an OBS the user opened is left alone.
+    backend, _script, units = make_backend(tmp_path)
+    backend.launch()
+    obs_unit_marker = f"Environment={OBS_UNIT_MARKER_VARIABLE}={OBS_UNIT_MARKER_VALUE}"
+    assert obs_unit_marker in units.properties_by_unit["duotape-obs"]
+    control_script = OBS_CONTROL_SCRIPT.read_text(encoding="utf-8")
+    assert f'"{OBS_UNIT_MARKER_VARIABLE}"' in control_script
+    assert f'"{OBS_UNIT_MARKER_VALUE}"' in control_script
 
 
 def test_launch_clears_stale_control_files(tmp_path: Path) -> None:
@@ -246,6 +282,7 @@ def test_heartbeat_stays_fresh_during_a_slow_obs_start(tmp_path: Path) -> None:
 
 def test_shutdown_shows_the_hidden_window_before_stopping_obs(tmp_path: Path) -> None:
     # OBS 32.1 ignores close requests while hidden in the tray (2026-11-24); once shown, SIGINT closes it cleanly.
+    # No control script has reported here, so nothing vouches that OBS closes while hidden.
     events: list[str] = []
 
     def show_window() -> bool:
@@ -403,3 +440,104 @@ def test_a_recording_stopped_for_a_lost_heartbeat_is_not_a_refusal(tmp_path: Pat
 
 def test_the_heartbeat_lost_error_is_the_control_scripts() -> None:
     assert f'last_error = "{HEARTBEAT_LOST_ERROR}"' in OBS_CONTROL_SCRIPT.read_text(encoding="utf-8")
+
+
+def record_window_shows(events: list[str], script: FakeObsScript, shown_at_s: list[float]) -> Callable[[], bool]:
+    """Return a ``show_window`` that notes each show, and when it came, and shows OBS's window."""
+
+    def show_window() -> bool:
+        events.append("show window")
+        shown_at_s.append(script.now_s)
+        return True
+
+    return show_window
+
+
+def make_reporting_backend(tmp_path: Path, *, prepares_window: bool):
+    """Return a launched backend whose control script has reported in, and the events and times of the stop."""
+    script = FakeObsScript(RuntimePaths(tmp_path), prepares_window=prepares_window)
+    events: list[str] = []
+    shown_at_s: list[float] = []
+    backend, _script, units = make_backend(
+        tmp_path, script, show_window=record_window_shows(events, script, shown_at_s)
+    )
+    units.events = events
+    backend.launch()
+    backend.wait_until_ready()
+    return backend, script, units, events, shown_at_s
+
+
+def test_a_prepared_window_lets_obs_close_without_being_shown(tmp_path: Path) -> None:
+    # The control script gave OBS's never-shown window its platform window, so the stop's SIGINT reaches OBS's close
+    # (obsproject/obs-studio#13494): no window flashes, and nothing waits for one to settle.
+    backend, script, _units, events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
+    assert backend.shutdown() is True
+    assert events == ["stop duotape-obs"]
+    assert OBS_WINDOW_SETTLE_S not in script.sleeps
+
+
+def test_obs_that_stays_open_with_its_window_prepared_is_shown_then_signalled_again(tmp_path: Path) -> None:
+    # Should the prepared window not be enough, the stop falls back to showing it: OBS handles every SIGINT, and the
+    # unit's stop sends only one, so the second is sent to the unit.
+    backend, script, units, events, shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
+    units.closes_while_hidden = False
+    stopped_at_s = script.now_s
+    assert backend.shutdown() is True
+    assert events == ["stop duotape-obs", "show window", "signal duotape-obs SIGINT"]
+    assert shown_at_s[0] >= stopped_at_s + OBS_HIDDEN_EXIT_TIMEOUT_S
+    assert OBS_WINDOW_SETTLE_S in script.sleeps
+
+
+def test_obs_that_stays_open_with_its_window_prepared_is_waited_for_no_longer(tmp_path: Path) -> None:
+    # systemd gives up on the unit's stop OBS_EXIT_TIMEOUT_S after it began, so the wait ends then too, as without a
+    # prepared window.
+    backend, script, units, _events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
+    units.closes_while_hidden = False
+    units.closes_on_a_second_sigint = False
+    stopped_at_s = script.now_s
+    assert backend.shutdown() is False
+    assert script.now_s - stopped_at_s <= OBS_EXIT_TIMEOUT_S + POLL_INTERVAL_S
+
+
+def test_obs_that_exits_as_its_window_is_shown_counts_as_closed(tmp_path: Path) -> None:
+    # Once OBS has exited, systemd refuses the second SIGINT; the stop still sees OBS gone.
+    backend, _script, units, _events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
+    units.closes_while_hidden = False
+
+    def refuse_as_obs_has_exited(unit: str, _signal_to_send: signal.Signals) -> None:
+        units.closes_while_hidden = True
+        raise UnitError(f"could not signal {unit}: No main process to kill")
+
+    units.signal = refuse_as_obs_has_exited
+    assert backend.shutdown() is True
+
+
+def test_a_report_without_a_prepared_window_shows_the_window_first(tmp_path: Path) -> None:
+    # An older control script, a failed call inside OBS, or an OBS outside duotape's unit: the stop is as before.
+    backend, _script, units, events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=False)
+    assert backend.shutdown() is True
+    assert events == ["show window", "stop duotape-obs"]
+    assert units.signalled == []
+
+
+def test_a_stale_report_of_a_prepared_window_shows_the_window_first(tmp_path: Path) -> None:
+    # A report that has not been rewritten for a while says nothing of the OBS that runs now.
+    backend, script, units, events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
+    stale_state = json.loads(RuntimePaths(tmp_path).obs_state_file.read_text(encoding="utf-8"))
+    script.now_s = stale_state["written_at"] + OBS_STATE_STALE_AFTER_S + 1
+    assert backend.shutdown() is True
+    assert events == ["show window", "stop duotape-obs"]
+    assert units.signalled == []
+
+
+def test_the_report_of_a_prepared_window_is_read(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"loaded": True, "window_prepared_for_close": True}), encoding="utf-8")
+    state = read_script_state(state_file)
+    assert state is not None
+    assert state.window_prepared_for_close is True
+    # A control script from before the prepared window does not write it.
+    state_file.write_text(json.dumps({"loaded": True}), encoding="utf-8")
+    state = read_script_state(state_file)
+    assert state is not None
+    assert state.window_prepared_for_close is False

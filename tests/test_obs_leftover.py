@@ -17,6 +17,7 @@ USER_SCOPE_CGROUP = (
     "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-com.obsproject.Studio-7.scope\n"
 )
 EXIT_TIMEOUT_S = 20.0
+HIDDEN_EXIT_TIMEOUT_S = 5.0
 WINDOW_SETTLE_S = 1.0
 POLL_INTERVAL_S = 0.25
 
@@ -52,14 +53,23 @@ def test_only_the_obs_in_duotapes_unit_is_left_over(tmp_path: Path) -> None:
 
 
 class FakeLeftoverWorld:
-    """A leftover OBS, its tray item and systemd's view of its unit, on a fake clock."""
+    """A leftover OBS, its tray item and systemd's view of its unit, on a fake clock.
 
-    def __init__(self, *, exits_on_sigint: bool = True, can_show_window: bool = True) -> None:
+    By default OBS closes on SIGINT with its window hidden, as one whose control script prepared that window does.
+    """
+
+    def __init__(
+        self, *, exits_on_sigint: bool = True, can_show_window: bool = True, closes_while_hidden: bool = True
+    ) -> None:
         self.now_s = 0.0
         self.events: list[str] = []
         self.running_process_ids = {PROCESS_ID}
         self.exits_on_sigint = exits_on_sigint
         self.can_show_window = can_show_window
+        # False plays an OBS whose hidden window was not prepared: it ignores SIGINT until its window is shown.
+        self.closes_while_hidden = closes_while_hidden
+        self.is_window_shown = False
+        self.shown_at_s: list[float] = []
 
     def clock(self) -> float:
         return self.now_s
@@ -74,11 +84,13 @@ class FakeLeftoverWorld:
 
     def show_window(self, process_id: int) -> bool:
         self.events.append(f"show:{process_id}")
+        self.shown_at_s.append(self.now_s)
+        self.is_window_shown = self.can_show_window
         return self.can_show_window
 
     def send_signal(self, process_id: int, signal_number: int) -> None:
         self.events.append(f"signal:{process_id}:{signal.Signals(signal_number).name}")
-        if self.exits_on_sigint:
+        if self.exits_on_sigint and (self.closes_while_hidden or self.is_window_shown):
             self.running_process_ids.discard(process_id)
 
     def is_unit_loaded(self) -> bool:
@@ -90,6 +102,7 @@ class FakeLeftoverWorld:
             clock=self.clock,
             sleep=self.sleep,
             exit_timeout_s=EXIT_TIMEOUT_S,
+            hidden_exit_timeout_s=HIDDEN_EXIT_TIMEOUT_S,
             window_settle_s=WINDOW_SETTLE_S,
             poll_interval_s=POLL_INTERVAL_S,
             find_process_ids=self.find,
@@ -106,18 +119,34 @@ def test_no_leftover_needs_nothing() -> None:
     assert world.events == []
 
 
-def test_a_hidden_leftover_is_shown_then_closed_like_its_close_button() -> None:
-    # A shown OBS answers SIGINT as it answers its close button.
+def test_a_leftover_is_sent_sigint_first_and_closes_with_its_window_hidden() -> None:
+    # Its control script's report may be stale, so SIGINT is tried first whatever it says: an OBS whose hidden window
+    # the script prepared closes at once, and nothing is shown.
     world = FakeLeftoverWorld()
     assert world.closer().close() is True
-    assert world.events == [f"show:{PROCESS_ID}", "settle", f"signal:{PROCESS_ID}:SIGINT"]
+    assert world.events == [f"signal:{PROCESS_ID}:SIGINT"]
+
+
+def test_a_hidden_leftover_that_ignores_sigint_is_shown_then_closed_like_its_close_button() -> None:
+    # A shown OBS answers SIGINT as it answers its close button.
+    world = FakeLeftoverWorld(closes_while_hidden=False)
+    assert world.closer().close() is True
+    assert world.events == [
+        f"signal:{PROCESS_ID}:SIGINT",
+        f"show:{PROCESS_ID}",
+        "settle",
+        f"signal:{PROCESS_ID}:SIGINT",
+    ]
+    assert world.shown_at_s[0] >= HIDDEN_EXIT_TIMEOUT_S
 
 
 def test_a_leftover_that_does_not_exit_is_reported_and_never_killed() -> None:
     world = FakeLeftoverWorld(exits_on_sigint=False, can_show_window=False)
     assert world.closer().close() is False
-    assert [event for event in world.events if event.startswith("signal:")] == [f"signal:{PROCESS_ID}:SIGINT"]
-    assert world.now_s >= EXIT_TIMEOUT_S
+    sigint_event = f"signal:{PROCESS_ID}:SIGINT"
+    assert [event for event in world.events if event.startswith("signal:")] == [sigint_event, sigint_event]
+    # The wait for its exit runs from the first signal, so the start waits no longer than before.
+    assert EXIT_TIMEOUT_S <= world.now_s <= EXIT_TIMEOUT_S + POLL_INTERVAL_S
 
 
 def test_a_leftover_that_exits_before_the_signal_counts_as_closed() -> None:

@@ -18,6 +18,8 @@ command line or the configuration, and says so here.
 ### Changed
 
 - Two recordings that end close together are transcribed one after the other, instead of both at once.
+- OBS's window no longer flashes on screen as a video recording ends: duotape closes OBS with its window hidden,
+  where OBS allows it (#7).
 - The "Play" and "Open transcript" buttons of the "Saved" and "Transcript ready" notices no longer open a file that
   is a link, and neither does "Recent recordings": duotape never writes links into a meeting folder, so one there was
   put there by something else.
