@@ -11,6 +11,10 @@ every meeting folder, newest first, by the rules of the tray's recent meetings, 
   transcript, transcription is turned off or whisper.cpp is not set up for its language;
 - or leaves it as it is: its job runs (only that job counts or removes it), or a newer duotape wrote it.
 
+Before it reads a folder's marks, it removes the work folders that killed transcriptions left there
+(``transcription_work_folder.py``): a transcription given up, or never due again, would otherwise keep that copy of
+the meeting's audio for good. The lock of a live transcription's work folder keeps it, a hand-typed one's too.
+
 It shows nothing of its own. A transcription it starts says what one started by a save says; a listening copy it
 starts shows no "Saved", which would announce a save that did not just happen, and appears as "Play" under "Recent
 recordings". The jobs start newest first, but nothing keeps that order after: transcripts take turns
@@ -69,6 +73,7 @@ from duotape.systemd_units import (
 )
 from duotape.transcription import default_transcript_path, missing_transcriber_files
 from duotape.transcription_job import launch_transcription_unit
+from duotape.transcription_work_folder import remove_leftover_work_folders
 
 __all__ = [
     "CATCH_UP_COMMAND",
@@ -136,6 +141,9 @@ class CatchUpDependencies:
     launch_listening_copy
         Starts the listening-copy unit for a job, as a save does (``launch_listening_copy_unit``); returns False
         when the folder's listening-copy unit was loaded already, so nothing was started.
+    remove_leftover_work_folders
+        Removes the work folders that killed transcriptions left in a meeting folder, and never one a live
+        transcription holds (``transcription_work_folder.remove_leftover_work_folders``); it logs its failures.
     sleep, monotonic_clock
         The sleep between two looks at a save under way, and seconds that only go forward.
     """
@@ -148,6 +156,7 @@ class CatchUpDependencies:
     is_transcriber_ready: Callable[[Settings, str], bool]
     launch_transcription: Callable[[Path, str], bool]
     launch_listening_copy: Callable[[ListeningCopyJob], bool]
+    remove_leftover_work_folders: Callable[[Path], None]
     sleep: Callable[[float], None]
     monotonic_clock: Callable[[], float]
 
@@ -242,6 +251,7 @@ def run_catch_up(dependencies: CatchUpDependencies) -> int:
         LOGGER.warning("cannot list the recordings folder, so nothing is caught up: %s", err.strerror)
         return 0
     for folder in meeting_folders:
+        _remove_leftover_work_folders(folder, dependencies)
         for kind in DUE_KINDS_IN_LAUNCH_ORDER:
             _catch_up_on_one_mark(folder, kind, settings, dependencies)
     return 0
@@ -294,6 +304,22 @@ def _session_state_once_a_save_ends(dependencies: CatchUpDependencies) -> str:
         dependencies.sleep(SAVE_END_POLL_INTERVAL_S)
         session_state = dependencies.read_session_state()
     return session_state
+
+
+def _remove_leftover_work_folders(folder: Path, dependencies: CatchUpDependencies) -> None:
+    """Remove the work folders that killed transcriptions left in a meeting folder; a failure is only logged.
+
+    Parameters
+    ----------
+    folder
+        The meeting folder.
+    dependencies
+        The removal of the leftovers.
+    """
+    try:
+        dependencies.remove_leftover_work_folders(folder)
+    except Exception:  # noqa: BLE001  (fault isolation: a leftover must never cost any folder's work)
+        LOGGER.exception("the removal of the leftover work folders of %s failed", _folder_label(folder))
 
 
 def _catch_up_on_one_mark(folder: Path, kind: DueKind, settings: Settings, dependencies: CatchUpDependencies) -> None:
@@ -668,6 +694,7 @@ def production_catch_up_dependencies(
         is_transcriber_ready=is_transcriber_ready,
         launch_transcription=launch_transcription,
         launch_listening_copy=launch_listening_copy,
+        remove_leftover_work_folders=remove_leftover_work_folders,
         sleep=time.sleep,
         monotonic_clock=time.monotonic,
     )
