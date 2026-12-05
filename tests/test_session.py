@@ -18,6 +18,7 @@ from duotape.audio_recorder import FFPROBE_TIMEOUT_S, ME_TRACK, METER_WINDOW_SAM
 from duotape.call_guard import GuardAction, SoftCapAutoStop
 from duotape.config import Settings
 from duotape.crash_recovery import CrashedVideo
+from duotape.due_work import DueKind, DueMark
 from duotape.listening_copy_job import ListeningCopyJob
 from duotape.notifications import Urgency
 from duotape.obs_backend import (
@@ -334,6 +335,9 @@ def test_stop_order_video(paths, settings, laptop_graph: PipeWireGraph, tmp_path
         "obs.shutdown",
         "recorder.interrupt",
         "notify:recording:Saved 00:01",
+        "due:listening-copy",
+        "due:transcript:en",
+        "shutting-down?",
         "listening-copy:.mka:4242",
         "transcribe:.mka:en",
         "tray.hide",
@@ -3741,3 +3745,158 @@ def test_a_failed_start_closes_the_question_and_ignores_a_late_discard(paths, se
     status = read_status(paths.status_file)
     assert status is not None and status.phase is SessionPhase.FAILED and not status.is_discard_requested
     assert "request_stop" not in events
+
+
+# --- the work marked due -------------------------------------------------------------------------------------------
+
+
+def due_mark_events(events: list[str]) -> list[str]:
+    """Return the events of the marks written, in order: ``due:transcript:<language>`` and ``due:listening-copy``."""
+    return [event for event in events if event.startswith("due:")]
+
+
+def job_launch_events(events: list[str]) -> list[str]:
+    """Return the events of the jobs started, in order: ``listening-copy:…`` and ``transcribe:…``."""
+    return [event for event in events if event.startswith(("listening-copy:", "transcribe:"))]
+
+
+def test_a_save_marks_each_job_due_before_it_starts(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor.stop()
+    assert events.index("notify:recording:Saved 00:01") < events.index("due:listening-copy")
+    assert events.index("due:listening-copy") < events.index("listening-copy:.mka:4242")
+    assert events.index("due:transcript:en") < events.index("transcribe:.mka:en")
+    recording_name = f"{folder.name}.mka"
+    assert dependencies.due_marks == [
+        (folder, DueKind.LISTENING_COPY, DueMark(recording_name, attempts=0)),
+        (folder, DueKind.TRANSCRIPT, DueMark(recording_name, language="en", attempts=0)),
+    ]
+
+
+def test_the_shutdown_is_asked_once_after_the_marks_and_before_the_launches(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    supervisor, events, _dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor.stop()
+    asked_at = events.index("shutting-down?")
+    assert events.count("shutting-down?") == 1
+    assert all(events.index(event) < asked_at for event in due_mark_events(events))
+    assert all(events.index(event) > asked_at for event in job_launch_events(events))
+
+
+def test_a_transcript_of_the_video_is_marked_due_on_the_video(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    assert due_mark_events(events) == ["due:transcript:en"]
+    assert dependencies.due_marks == [(folder, DueKind.TRANSCRIPT, DueMark(f"{folder.name}.mp4", "en", 0))]
+    assert job_launch_events(events) == ["listening-copy:none:4242", "transcribe:.mp4:en"]
+
+
+@pytest.mark.parametrize("no_transcript_by", ["the request", "the stop", "a missing whisper.cpp"])
+def test_no_transcript_is_marked_due_when_none_is_made(
+    paths, settings, laptop_graph, tmp_path, no_transcript_by: str
+) -> None:
+    options = {
+        "transcribe": no_transcript_by != "the request",
+        "transcriber_ready": no_transcript_by != "a missing whisper.cpp",
+    }
+    supervisor, events, _dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, **options)
+    if no_transcript_by == "the stop":
+        request_stop_without_transcription(paths)
+    supervisor.stop()
+    assert due_mark_events(events) == ["due:listening-copy"]
+    assert job_launch_events(events) == ["listening-copy:.mka:4242"]
+
+
+@pytest.mark.parametrize("stream_count", [1, 3])
+def test_no_listening_copy_is_marked_due_without_two_tracks(
+    paths, settings, laptop_graph, tmp_path, stream_count: int
+) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    dependencies.probe_audio_stream_count = lambda _recording: stream_count
+    supervisor.stop()
+    assert due_mark_events(events) == ["due:transcript:en"]
+    assert "listening-copy:none:4242" in events
+
+
+def test_nothing_is_marked_due_or_asked_when_nothing_was_saved(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    assert final_notification(dependencies)["summary"] == "Recording failed: no audio was saved"
+    assert due_mark_events(events) == [] and "shutting-down?" not in events
+
+
+def test_a_discard_marks_nothing_due(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    discard_from_the_tray(supervisor, dependencies)
+    supervisor.stop()
+    assert due_mark_events(events) == [] and "shutting-down?" not in events
+
+
+def test_a_start_that_failed_during_a_discard_marks_nothing_due(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+
+    def discard_then_fail() -> None:
+        supervisor.on_discard_request("")
+        raise RuntimeError("the OBS unit vanished")
+
+    run_while_obs_loads(dependencies, discard_then_fail)
+    assert supervisor.start_or_fail() is False
+    assert recording_notification_summaries(dependencies)[-1] == "Recording discarded"
+    assert due_mark_events(events) == [] and "shutting-down?" not in events
+
+
+@pytest.mark.parametrize("failure", [OSError(errno.EROFS, "Read-only file system"), ValueError("a bug in the mark")])
+def test_a_mark_that_cannot_be_written_never_costs_a_launch(
+    paths, settings, laptop_graph, tmp_path, caplog, failure: Exception
+) -> None:
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+
+    def fail_to_mark(_folder: Path, _kind: DueKind, _mark: DueMark) -> None:
+        raise failure
+
+    dependencies.mark_work_due = fail_to_mark
+    with caplog.at_level(logging.WARNING):
+        supervisor.stop()
+    assert job_launch_events(events) == ["listening-copy:.mka:4242", "transcribe:.mka:en"]
+    shown_summaries = [shown["summary"] for shown in dependencies.notifier.shown]
+    assert "Transcription did not start" not in shown_summaries and "No listening copy" not in shown_summaries
+    assert "the transcript mark could not be written" in caplog.text
+    assert "the listening-copy mark could not be written" in caplog.text
+    assert events[-1] == "tray.hide"
+
+
+def test_while_shutting_down_the_work_is_marked_due_and_no_job_starts(
+    paths, settings, laptop_graph, tmp_path, caplog
+) -> None:
+    # At a power-off the save runs while the system stops: a job started now is killed within seconds, and its
+    # refusal could not be shown. The marks keep the work due for the next start.
+    supervisor, events, dependencies, _folder = started_session(
+        paths, settings, laptop_graph, tmp_path, shutting_down=True
+    )
+    with caplog.at_level(logging.INFO):
+        supervisor.stop()
+    assert due_mark_events(events) == ["due:listening-copy", "due:transcript:en"]
+    assert job_launch_events(events) == []
+    shown_summaries = [shown["summary"] for shown in dependencies.notifier.shown]
+    assert "Transcription did not start" not in shown_summaries and "No listening copy" not in shown_summaries
+    final = final_notification(dependencies)
+    assert final["summary"] == "Saved 00:01" and TRANSCRIPT_FOLLOWS_NOTE in final["body"].splitlines()
+    assert "the user manager is stopping" in caplog.text
+    assert events[-1] == "tray.hide"
+    assert dependencies.session_controls[0].is_closed
+
+
+def test_a_shutdown_check_that_fails_still_starts_the_jobs(paths, settings, laptop_graph, tmp_path, caplog) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+
+    def fail_to_check() -> bool:
+        raise RuntimeError("a bug in the check")
+
+    dependencies.is_shutting_down = fail_to_check
+    with caplog.at_level(logging.ERROR):
+        supervisor.stop()
+    assert job_launch_events(events) == ["listening-copy:.mka:4242", "transcribe:.mka:en"]
+    assert "cannot tell whether the system is shutting down" in caplog.text

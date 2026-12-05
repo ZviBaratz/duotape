@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from duotape.audio_recorder import AudioRecordingPlan
+from duotape.due_work import DueKind, DueMark
 from duotape.listening_copy_job import ListeningCopyJob
 from duotape.obs_backend import ObsScriptState, ObsUnavailableError
 from duotape.package_data import ICON_RECORDING
@@ -263,6 +264,7 @@ def make_dependencies(
     transcriber_ready: bool = True,
     notifier_shows_buttons: bool = True,
     invocation_id: str = "",
+    shutting_down: bool = False,
 ) -> SessionDependencies:
     clock = FakeClock()
     recorders: list[FakeRecorder] = []
@@ -301,6 +303,17 @@ def make_dependencies(
         events.append(f"listening-copy:{recording_kind}:{job.saved_notice.replaces_id}")
         listening_copy_jobs.append(job)
 
+    due_marks: list[tuple[Path, DueKind, DueMark]] = []
+
+    def mark_work_due(folder: Path, kind: DueKind, mark: DueMark) -> None:
+        language_part = "" if mark.language is None else f":{mark.language}"
+        events.append(f"due:{kind}{language_part}")
+        due_marks.append((folder, kind, mark))
+
+    def is_shutting_down() -> bool:
+        events.append("shutting-down?")
+        return shutting_down
+
     dependencies = SessionDependencies(
         read_graph=read_graph or (lambda: graph),
         make_recorder=make_recorder,
@@ -309,6 +322,8 @@ def make_dependencies(
         make_tray=make_tray,
         launch_transcription=lambda recording, language: events.append(f"transcribe:{recording.suffix}:{language}"),
         launch_listening_copy=launch_listening_copy,
+        mark_work_due=mark_work_due,
+        is_shutting_down=is_shutting_down,
         request_stop=lambda: events.append("request_stop"),
         open_folder=lambda folder: events.append(f"open:{folder.name}"),
         probe_audio_stream_count=lambda _recording: 2,
@@ -323,6 +338,7 @@ def make_dependencies(
         invocation_id=invocation_id,
     )
     dependencies.listening_copy_jobs = listening_copy_jobs  # type: ignore[attr-defined]
+    dependencies.due_marks = due_marks  # type: ignore[attr-defined]
     dependencies.recorders = recorders  # type: ignore[attr-defined]
     dependencies.trays = trays  # type: ignore[attr-defined]
     dependencies.backends = backends  # type: ignore[attr-defined]

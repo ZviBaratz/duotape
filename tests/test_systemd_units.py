@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import re
 import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -332,3 +333,102 @@ def test_a_refused_unit_that_cannot_be_looked_up_does_not_run() -> None:
         raise UnitError("systemctl did not answer within 15 s")
 
     assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", fail_to_answer) is False
+
+
+# The commands that ask the system manager and the user manager what they are doing, in that order.
+SYSTEM_MANAGER_STATE_COMMAND = ["systemctl", "is-system-running"]
+USER_MANAGER_STATE_COMMAND = ["systemctl", "--user", "is-system-running"]
+# What ``systemctl is-system-running`` exits with for every state but "running".
+NOT_RUNNING_EXIT_CODE = 1
+
+
+def answer_manager_states(
+    system_state: str | BaseException, user_state: str | BaseException, asked: list[list[str]]
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Return a stand-in for ``_run_systemctl`` that says each manager's state, or raises for it, and notes the asks."""
+
+    def answer(arguments: Sequence[str], timeout_s: float = SYSTEMCTL_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+        asked.append(list(arguments))
+        state = user_state if "--user" in arguments else system_state
+        if isinstance(state, BaseException):
+            raise state
+        exit_code = 0 if state == "running" else NOT_RUNNING_EXIT_CODE
+        return subprocess.CompletedProcess(list(arguments), exit_code, stdout=f"{state}\n", stderr="")
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("system_state", "user_state"),
+    [
+        ("stopping", "running"),  # a power-off or reboot
+        ("running", "stopping"),  # the user manager heads for exit.target: the last login ends
+        ("degraded", "stopping"),
+    ],
+)
+def test_a_stopping_system_or_user_manager_is_a_shutdown(
+    monkeypatch: pytest.MonkeyPatch, system_state: str, user_state: str
+) -> None:
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(system_state, user_state, asked))
+    assert systemd_units.is_shutting_down()
+
+
+@pytest.mark.parametrize("state", ["running", "degraded", "starting", "initializing", "maintenance", "offline", ""])
+def test_managers_that_are_not_stopping_are_no_shutdown(monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    # The exit code is non-zero for every state but "running", "degraded" included: only the printed state counts.
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(state, state, asked))
+    assert not systemd_units.is_shutting_down()
+    assert asked == [SYSTEM_MANAGER_STATE_COMMAND, USER_MANAGER_STATE_COMMAND]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        systemd_units.SystemctlMissingError("systemctl is not installed"),
+        UnitError(f"systemctl did not answer within {SYSTEMCTL_TIMEOUT_S} s"),
+        PermissionError(13, "Permission denied"),
+    ],
+)
+def test_managers_that_cannot_be_asked_are_no_shutdown(monkeypatch: pytest.MonkeyPatch, failure: BaseException) -> None:
+    asked: list[list[str]] = []
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(failure, failure, asked))
+    assert not systemd_units.is_shutting_down()
+    assert asked == [SYSTEM_MANAGER_STATE_COMMAND, USER_MANAGER_STATE_COMMAND]
+
+
+def test_a_system_manager_that_cannot_be_asked_still_lets_a_stopping_user_manager_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[list[str]] = []
+    no_answer = UnitError(f"systemctl did not answer within {SYSTEMCTL_TIMEOUT_S} s")
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer_manager_states(no_answer, "stopping", asked))
+    assert systemd_units.is_shutting_down()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [FileNotFoundError(2, "No such file or directory"), subprocess.TimeoutExpired(["systemctl"], SYSTEMCTL_TIMEOUT_S)],
+)
+def test_a_missing_or_silent_systemctl_is_no_shutdown(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+    def fail(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
+        raise failure
+
+    monkeypatch.setattr(systemd_units.subprocess, "run", fail)
+    assert not systemd_units.is_shutting_down()
+
+
+def test_the_managers_are_asked_with_a_short_timeout_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The check runs between "Saved" and the jobs' start: a bus that does not answer must not hold them for 2 x 15 s.
+    timeouts_s: list[float] = []
+
+    def answer_running(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        timeouts_s.append(options["timeout"])  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(arguments, 0, stdout="running\n", stderr="")
+
+    monkeypatch.setattr(systemd_units.subprocess, "run", answer_running)
+    assert not systemd_units.is_shutting_down()
+    manager_state_timeout_s = systemd_units.MANAGER_STATE_TIMEOUT_S
+    assert timeouts_s == [manager_state_timeout_s, manager_state_timeout_s]
+    assert manager_state_timeout_s < SYSTEMCTL_TIMEOUT_S
