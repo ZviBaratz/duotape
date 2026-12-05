@@ -1692,6 +1692,51 @@ def test_a_saved_notice_without_an_id_is_not_shown_again(
     assert system.served == []
 
 
+def run_listening_copy_command_without_a_saved_notice(
+    paths: RuntimePaths, recording: Path, system: FakeSystem
+) -> tuple[int, list[str]]:
+    """Run ``_listening-copy`` on a job with no "Saved" notice, as the catch-up starts one; return the exit code and
+    the summaries of the notifications shown."""
+    recording.parent.mkdir(parents=True, exist_ok=True)
+    job_file = write_listening_copy_job_file(paths, ListeningCopyJob(recording, recording.parent, saved_notice=None))
+    shown: list[str] = []
+    dependencies = system.dependencies()
+    dependencies.notify = lambda summary, _body, *_urgency, **_options: shown.append(summary)
+    return main(["_listening-copy", "--job", str(job_file)], dependencies), shown
+
+
+def test_a_copy_without_a_saved_notice_is_made_quietly_and_serves_no_buttons(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "board-call"
+    copy = folder / "board-call_mixed.opus"
+
+    def write_copy(_recording: Path, **_options: object) -> Path:
+        copy.write_bytes(b"opus")
+        return copy
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", write_copy)
+    system = FakeSystem(paths)
+    exit_code, shown = run_listening_copy_command_without_a_saved_notice(paths, folder / "board-call.mka", system)
+    assert exit_code == 0
+    assert shown == [] and system.served == []
+    assert copy.exists()
+
+
+def test_a_failed_copy_without_a_saved_notice_still_says_no_listening_copy(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_to_write(*_arguments: object, **_options: object) -> Path:
+        raise ListeningCopyError("the disk is nearly full")
+
+    monkeypatch.setattr("duotape.listening_copy.write_listening_copy", fail_to_write)
+    system = FakeSystem(paths)
+    recording = tmp_path / "board-call" / "board-call.mka"
+    exit_code, shown = run_listening_copy_command_without_a_saved_notice(paths, recording, system)
+    assert exit_code == 1
+    assert shown == ["No listening copy"] and system.served == []
+
+
 def test_a_copy_gone_before_the_buttons_gets_open_folder_only(
     paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

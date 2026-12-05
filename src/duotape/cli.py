@@ -971,10 +971,11 @@ def _stop_signal_exits() -> Iterator[None]:
 
 
 def _serve_saved_buttons(job: ListeningCopyJob, copy_path: Path | None, dependencies: CliDependencies) -> None:
-    """Show "Saved" again with its buttons, unless there is nothing to replace or nowhere to open.
+    """Show "Saved" again with its buttons, unless there is no "Saved", nothing to replace or nowhere to open.
 
     The copy is written through a directory descriptor, so the meeting folder can be renamed while it is made. A
-    folder or a copy that is gone then gets no button: the plain "Saved" stays.
+    folder or a copy that is gone then gets no button: the plain "Saved" stays. A copy the catch-up of missed work
+    made has no "Saved" at all; it shows up as "Play" under "Recent recordings".
 
     Parameters
     ----------
@@ -985,13 +986,16 @@ def _serve_saved_buttons(job: ListeningCopyJob, copy_path: Path | None, dependen
     dependencies
         Where the buttons are served.
     """
-    if job.saved_notice.replaces_id == 0:
+    saved_notice = job.saved_notice
+    if saved_notice is None:
+        return
+    if saved_notice.replaces_id == 0:
         # The server never kept the notification (it came through notify-send), so there is none to replace.
         return
     if not job.folder.is_dir():
         return
     playable_copy = copy_path if copy_path is not None and copy_path.exists() else None
-    dependencies.serve_buttons(job.saved_notice, saved_buttons(job.folder, playable_copy))
+    dependencies.serve_buttons(saved_notice, saved_buttons(job.folder, playable_copy))
 
 
 def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
@@ -999,8 +1003,8 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
 
     This is the listening-copy unit's command. A recording with no two tracks has no copy to write. A stop signal
     during the copy deletes its part file and ends the process with ``TERMINATED_EXIT_CODE``. A job that cannot be
-    read has no notice to show again, so it serves no buttons; every other end serves them, with Play only when a
-    copy exists.
+    read, or one the catch-up of missed work started, has no notice to show again, so it serves no buttons; every
+    other end serves them, with Play only when a copy exists. A failed copy says "No listening copy" either way.
 
     The copy's mark in the meeting folder (``due_work.py``) gets an attempt counted as the copy begins, and is removed
     once the copy is written or its failure reported; a stop signal leaves it.

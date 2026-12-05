@@ -272,3 +272,43 @@ def test_a_job_with_a_red_icon_is_refused(paths: RuntimePaths) -> None:
     with pytest.raises(JobFileError, match="icon"):
         take_listening_copy_job(job_file)
     assert not job_file.exists()
+
+
+# --- a job without a "Saved" notice: the catch-up's, after the next start ------------------------------------------
+
+
+def test_a_job_without_a_saved_notice_round_trips(paths: RuntimePaths) -> None:
+    job = ListeningCopyJob(RECORDING, FOLDER, saved_notice=None)
+    start_unit = FakeUnitStarter()
+    launch_listening_copy_unit(job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit)
+    job_file = Path(start_unit.started[0][1][3])
+    assert json.loads(job_file.read_text(encoding="utf-8")) == {
+        "recording": str(RECORDING),
+        "folder": str(FOLDER),
+        "saved_summary": "",
+        "saved_body": "",
+        "saved_icon": "",
+        "saved_urgency": "",
+        "saved_notification_id": "0",
+    }
+    assert take_listening_copy_job(job_file) == job
+
+
+def test_a_job_without_a_saved_summary_that_names_a_notification_is_refused(paths: RuntimePaths) -> None:
+    fields = {**complete_job_fields(), SAVED_SUMMARY_KEY: ""}
+    job_file = write_private_job(paths, JOB_FILE_PREFIX, fields)
+    with pytest.raises(JobFileError, match="Saved"):
+        take_listening_copy_job(job_file)
+    assert not job_file.exists()
+
+
+def test_a_job_without_a_saved_summary_has_no_notice_whatever_its_other_fields(paths: RuntimePaths) -> None:
+    fields = {
+        **complete_job_fields(),
+        SAVED_SUMMARY_KEY: "",
+        SAVED_ICON_KEY: "",
+        SAVED_URGENCY_KEY: "",
+        SAVED_NOTIFICATION_ID_KEY: "0",
+    }
+    job_file = write_private_job(paths, JOB_FILE_PREFIX, fields)
+    assert take_listening_copy_job(job_file) == ListeningCopyJob(RECORDING, FOLDER, saved_notice=None)

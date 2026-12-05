@@ -300,7 +300,8 @@ def make_dependencies(
 
     def launch_listening_copy(job: ListeningCopyJob) -> None:
         recording_kind = job.recording.suffix if job.recording is not None else "none"
-        events.append(f"listening-copy:{recording_kind}:{job.saved_notice.replaces_id}")
+        saved_notice_id = job.saved_notice.replaces_id if job.saved_notice is not None else "no-saved"
+        events.append(f"listening-copy:{recording_kind}:{saved_notice_id}")
         listening_copy_jobs.append(job)
 
     due_marks: list[tuple[Path, DueKind, DueMark]] = []
