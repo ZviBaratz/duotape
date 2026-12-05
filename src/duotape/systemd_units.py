@@ -56,6 +56,14 @@ ACTIVE_STATE = "active"
 LOADED_STATE = "loaded"
 # systemd-run before 254 rejects this option, which every unit is started with.
 EXPAND_ENVIRONMENT_OPTION = "--expand-environment"
+# What ``systemctl is-system-running`` prints while a manager heads for its end: the system manager's power-off or
+# reboot, or the user manager's exit.target once the user's last login ends.
+MANAGER_STOPPING_STATE = "stopping"
+# Asked of the system manager, then of the user manager.
+MANAGER_STATE_COMMANDS = (
+    ("systemctl", "is-system-running"),
+    ("systemctl", "--user", "is-system-running"),
+)
 
 
 class UnitError(RuntimeError):
@@ -301,6 +309,26 @@ def is_refused_unit_running(unit: str, is_unit_loaded: Callable[[str], bool] = i
     except UnitError as err:
         LOGGER.warning("cannot tell whether %s is already running: %s", unit, err)
         return False
+
+
+def is_shutting_down() -> bool:
+    """Return whether the system's or the user's systemd manager is stopping, so a job started now would be killed.
+
+    ``systemctl is-system-running`` prints ``stopping`` while the system manager powers off or reboots, and
+    ``systemctl --user is-system-running`` prints it while the user manager heads for ``exit.target``, as the user's
+    last login ends. The printed state is read, not the exit code, which is non-zero for ``degraded`` too. A manager
+    that cannot be asked (no ``systemctl``, no answer within ``SYSTEMCTL_TIMEOUT_S``) counts as not stopping, so the
+    jobs start as they always did.
+    """
+    for state_command in MANAGER_STATE_COMMANDS:
+        try:
+            completed = _run_systemctl(state_command)
+        except (UnitError, OSError) as err:
+            LOGGER.warning("cannot tell whether a systemd manager is stopping: %s", err)
+            continue
+        if completed.stdout.strip() == MANAGER_STOPPING_STATE:
+            return True
+    return False
 
 
 def parse_main_pid(systemctl_output: str) -> int | None:
