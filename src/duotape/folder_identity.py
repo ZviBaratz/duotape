@@ -1,8 +1,11 @@
-"""Which folder a path names: its device, its inode, and the inode's generation number where the filesystem keeps one.
+"""Which folder a path names: its device, its inode, and the inode's generation number where the filesystem tells it.
 
 ext4 and XFS give a deleted folder's inode number to the next new file or folder at once. Those filesystems, and
 Btrfs, also give every new inode a generation number, which tells a new folder from the deleted one that had its
 inode number. All three stay the same when the folder is renamed on its drive.
+
+A filesystem that does not tell its generation (tmpfs, FAT, overlayfs, NFS, many FUSE filesystems) leaves the device
+and inode alone. overlayfs and NFS over ext4 or XFS give a deleted folder's inode number again at once, as those do.
 """
 
 from __future__ import annotations
@@ -39,7 +42,8 @@ FS_IOC_GETVERSION = (
 )
 GENERATION_FORMAT = "@I"
 # The machines (``uname -m``) whose ioctl numbers follow asm-generic/ioctl.h. Elsewhere (powerpc, mips, sparc,
-# alpha, parisc) the same number is another request (on powerpc, the one that sets the generation), so it is not sent.
+# alpha, parisc) the directions are coded otherwise, so the same number is a different request (a write, not this
+# read), and it is not sent.
 GENERIC_IOCTL_LAYOUT_MACHINES = frozenset({
     "x86_64", "i386", "i486", "i586", "i686", "aarch64", "arm64", "armv6l", "armv7l", "armv8l", "riscv64", "s390x",
     "loongarch64",
@@ -59,7 +63,7 @@ class FolderIdentity:
         Its inode number, which a folder made after this one is deleted can get.
     generation
         Its inode's generation number, which tells it from an earlier folder with the same inode number; None when
-        the filesystem keeps none (tmpfs, FAT, many network and FUSE filesystems).
+        the filesystem does not tell it (tmpfs, FAT, overlayfs, NFS, many FUSE filesystems).
     """
 
     device: int
@@ -75,7 +79,7 @@ def read_inode_generation(
 ) -> int | None:
     """Return the inode generation number of an open file or folder, or None when it cannot be told.
 
-    A filesystem that keeps none refuses the request; that is logged at info level, without the folder's path.
+    A filesystem that does not tell it refuses the request; that is logged at info level, without the folder's path.
 
     Parameters
     ----------

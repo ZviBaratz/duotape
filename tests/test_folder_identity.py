@@ -38,7 +38,8 @@ class FakeIoctl:
         self.calls.append((descriptor, request, argument))
         if self.refusal is not None:
             raise self.refusal
-        return struct.pack("@I", GENERATION).ljust(len(argument), b"\0")
+        # The tail is not zero, so that a decoder reading more than the kernel's int gets a different number.
+        return struct.pack("@I", GENERATION).ljust(len(argument), b"\xff")
 
 
 def test_the_request_is_the_kernels_fs_ioc_getversion() -> None:
@@ -63,7 +64,7 @@ def test_a_filesystem_without_generations_gives_none(refusal_errno: int, caplog:
 
 @pytest.mark.parametrize("machine", ["ppc64le", "mips64", "sparc64", "alpha", "parisc64"])
 def test_a_machine_whose_ioctl_numbers_differ_is_not_asked(machine: str) -> None:
-    # There the same number is another request: on powerpc, the one that sets the generation.
+    # There the same number is a different request: a write, not this read.
     ioctl = FakeIoctl()
     assert read_inode_generation(FOLDER_DESCRIPTOR, ioctl=ioctl, machine=machine) is None
     assert ioctl.calls == []

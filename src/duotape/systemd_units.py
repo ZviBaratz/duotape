@@ -244,8 +244,9 @@ def job_unit_name(
     running at once, whoever starts them. The name holds the folder's device, inode and inode generation numbers,
     in hex (``folder_identity.py``): they stay the same when the folder is renamed on its drive, and say nothing of
     the meeting's title or time. The generation keeps a folder made in the place of a deleted one, which ext4 and
-    XFS give the same inode number at once, from being taken for it; a filesystem that keeps no generation (tmpfs,
-    FAT, many network and FUSE ones) gets the device and inode only.
+    XFS give the same inode number at once, from being taken for it. A filesystem that does not tell its generation
+    (tmpfs, FAT, overlayfs, NFS, many FUSE filesystems) gets the device and inode only, so there such a folder can
+    still be taken for the deleted one (``is_refused_unit_running``).
 
     Parameters
     ----------
@@ -283,9 +284,10 @@ def is_refused_unit_running(unit: str, is_unit_loaded: Callable[[str], bool] = i
     """Return whether a unit that systemd just refused to start is loaded, so the job it was to run already runs.
 
     A job's unit is named after its meeting folder (``job_unit_name``), so a loaded unit of that name is the same job,
-    started earlier or elsewhere. On a filesystem that keeps no inode generation numbers, it can also be the job of a
-    deleted folder whose inode number this one got; those filesystems rarely give an inode number again at once. A
-    lookup that fails counts as not loaded, so the refusal stands.
+    started earlier or elsewhere. On a filesystem that does not tell its inode generation (tmpfs, FAT, overlayfs, NFS,
+    many FUSE filesystems), it can also be the job of a deleted folder whose inode number this one got. tmpfs and FAT
+    rarely give an inode number again at once; overlayfs and NFS over ext4 or XFS do, as those do. A lookup that
+    fails counts as not loaded, so the refusal stands.
 
     Parameters
     ----------
