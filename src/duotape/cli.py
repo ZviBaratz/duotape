@@ -65,6 +65,7 @@ from duotape.systemd_units import (
     unit_invocation_id,
 )
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, remove_phase, write_phase
+from duotape.transcription_turn import hold_transcription_turn
 from duotape.tray_command import launch_tray, start_resident_if_absent, tray_introduced_marker_file
 from duotape.watchdog import DeviceDescriptions, HealthWarning, describe_warning
 
@@ -151,7 +152,15 @@ class CliDependencies:
     # Whether a tray shows icons: True, False, or None when it cannot be told (no PyGObject, no session bus); no
     # default, so no test asks a real bus.
     read_tray_host_presence: Callable[[], bool | None]
+    # Whether another app captures a microphone now, a call (it raises PipeWireError when PipeWire cannot be read); no
+    # default, so no test reads the real audio graph.
+    is_call_running: Callable[[Settings], bool]
+    # Waits for the transcription turn, then holds it for a ``with`` block (``transcription_turn.py``). Only the
+    # transcription unit takes it, in the runtime folder it is given.
+    hold_transcription_turn: Callable[[RuntimePaths], contextlib.AbstractContextManager[None]] = hold_transcription_turn
     sleep: Callable[[float], None] = time.sleep
+    # Seconds that only go forward, for the transcription's wait for the call.
+    monotonic_clock: Callable[[], float] = time.monotonic
 
 
 def close_leftover_obs() -> bool:
@@ -170,6 +179,27 @@ def ask_on_terminal(prompt: str) -> str:
     """Show ``prompt`` on stderr and return the line typed on stdin; end of input returns an empty string."""
     print(prompt, end="", file=sys.stderr, flush=True)
     return sys.stdin.readline()
+
+
+def is_call_running(settings: Settings) -> bool:
+    """Return whether another app captures a microphone now: a call, which a transcription waits out.
+
+    The code that reads PipeWire is loaded only when this runs.
+
+    Parameters
+    ----------
+    settings
+        The apps whose microphone use is not a call (``[guard] ignored_capture_apps``).
+
+    Raises
+    ------
+    PipeWireError
+        If PipeWire cannot be read.
+    """
+    from duotape.audio_devices import is_call_in_progress
+    from duotape.pipewire_graph import read_graph
+
+    return is_call_in_progress(read_graph(), settings.ignored_capture_apps, ())
 
 
 def request_discard(invocation_id: str) -> str:
@@ -200,6 +230,7 @@ def production_cli_dependencies() -> CliDependencies:
         notify_replacing=notify_replacing,
         tray_introduced_marker_file=tray_introduced_marker_file(),
         read_tray_host_presence=read_tray_host_presence,
+        is_call_running=is_call_running,
     )
 
 
@@ -682,20 +713,40 @@ def command_status(arguments: argparse.Namespace, dependencies: CliDependencies)
     return 0
 
 
-def _wait_for_call_end(settings: Settings) -> None:
-    """Hold the transcription while another app captures a microphone, so it never shares the GPU with a call."""
-    from duotape.audio_devices import is_call_in_progress
-    from duotape.pipewire_graph import PipeWireError, read_graph
+def _wait_for_call_end(settings: Settings, wait_limit_s: float, dependencies: CliDependencies) -> float:
+    """Hold the transcription while another app captures a microphone, so it never shares the GPU with a call.
 
-    deadline_s = time.monotonic() + CALL_END_WAIT_LIMIT_S
-    while time.monotonic() < deadline_s:
+    It stops waiting after ``wait_limit_s``, and when PipeWire cannot be read; the transcription then goes on anyway.
+    A limit of 0 checks nothing.
+
+    Parameters
+    ----------
+    settings
+        The apps whose microphone use is not a call.
+    wait_limit_s
+        The longest wait, on ``dependencies.monotonic_clock``.
+    dependencies
+        The call check, the clock and the sleep between checks.
+
+    Returns
+    -------
+    float
+        The seconds this wait took, so that a later wait can be given what is left of the budget.
+    """
+    from duotape.pipewire_graph import PipeWireError
+
+    wait_start_s = dependencies.monotonic_clock()
+    deadline_s = wait_start_s + wait_limit_s
+    while dependencies.monotonic_clock() < deadline_s:
         try:
-            if not is_call_in_progress(read_graph(), settings.ignored_capture_apps, ()):
-                return
+            is_call = dependencies.is_call_running(settings)
         except PipeWireError as err:
             LOGGER.warning("cannot check for a call: %s", err)
-            return
-        time.sleep(CALL_END_POLL_INTERVAL_S)
+            break
+        if not is_call:
+            break
+        dependencies.sleep(CALL_END_POLL_INTERVAL_S)
+    return dependencies.monotonic_clock() - wait_start_s
 
 
 def _report_transcription_failure(failure: str, arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
@@ -712,7 +763,14 @@ def _print_progress(message: str) -> None:
 
 
 def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
-    """Transcribe a recording locally."""
+    """Transcribe a recording locally.
+
+    The transcription unit (``--job``) makes one transcript at a time: once the call has ended, it waits for the
+    transcription turn and holds it until its transcript is written or its failure reported, then lets it go before
+    "Transcript ready" serves its buttons. With the turn taken, it waits for a call that began meanwhile to end too.
+    Both waits for the call share one ``CALL_END_WAIT_LIMIT_S`` budget: the second gets what the first left. The wait
+    for the turn does not count against it.
+    """
     from duotape.transcription import TranscriptionError, transcribe_recording
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
 
@@ -737,25 +795,38 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     stop_signal_scope = _stop_signal_exits() if is_unit else contextlib.nullcontext()
     with stop_signal_scope:
         try:
+            # The waits for calls share one budget; once it is spent, the transcript is made.
+            first_call_wait_s = 0.0
             if arguments.wait_for_call_end:
                 if is_unit:
                     _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.WAITING, recording)
-                _wait_for_call_end(settings)
-            if is_unit:
-                _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
-            # The job runs in a unit whose output is the journal, where progress lines would only add noise.
-            progress_options = {} if is_unit else {"report_progress": _print_progress}
-            try:
-                transcript_path = transcribe_recording(
-                    recording, language, settings, arguments.output, **progress_options
-                )
-            except TranscriptionError as err:
-                return _report_transcription_failure(str(err), arguments, dependencies)
-            except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
-                # Its notification is the only way the job can say it failed; a traceback in the journal is not enough.
-                LOGGER.exception("the transcription failed unexpectedly")
-                unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
-                return _report_transcription_failure(unexpected_failure, arguments, dependencies)
+                first_call_wait_s = _wait_for_call_end(settings, CALL_END_WAIT_LIMIT_S, dependencies)
+            # One transcript at a time: a unit waits here, still saying it waits, while another makes its transcript.
+            # A transcription typed in a terminal takes no turn, because waiting there would need words of its own.
+            transcription_turn = (
+                dependencies.hold_transcription_turn(dependencies.paths) if is_unit else contextlib.nullcontext()
+            )
+            with transcription_turn:
+                if is_unit and arguments.wait_for_call_end:
+                    # A call may have begun while another transcription held the turn; this one still says it waits.
+                    # Only time spent waiting for calls is charged: the wait for the turn may be longer than 2 hours.
+                    call_wait_left_s = max(0.0, CALL_END_WAIT_LIMIT_S - first_call_wait_s)
+                    _wait_for_call_end(settings, call_wait_left_s, dependencies)
+                if is_unit:
+                    _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
+                # The job runs in a unit whose output is the journal, where progress lines would only add noise.
+                progress_options = {} if is_unit else {"report_progress": _print_progress}
+                try:
+                    transcript_path = transcribe_recording(
+                        recording, language, settings, arguments.output, **progress_options
+                    )
+                except TranscriptionError as err:
+                    return _report_transcription_failure(str(err), arguments, dependencies)
+                except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
+                    # Its notification is the only way the job can say it failed; a journal traceback is not enough.
+                    LOGGER.exception("the transcription failed unexpectedly")
+                    unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
+                    return _report_transcription_failure(unexpected_failure, arguments, dependencies)
         finally:
             if is_unit:
                 _remove_transcription_phase(dependencies, own_pid)

@@ -3,10 +3,13 @@
 The transcription unit waits up to two hours for the call to end before it starts, and every local user can read a
 process's arguments. A recording's path holds the meeting's title, so the unit's arguments carry only the path of
 a job file in the owner-only runtime folder. The job reads the file once and deletes it.
+
+The unit is named after the meeting folder, so a recording is never transcribed by two units at once.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -14,7 +17,15 @@ from pathlib import Path
 
 from duotape.job_files import JobFileError, take_private_job, write_private_job
 from duotape.runtime_paths import RuntimePaths
-from duotape.systemd_units import BACKGROUND_JOB_NICENESS, TRANSCRIBE_UNIT_PREFIX, UnitError, start_transient_unit
+from duotape.systemd_units import (
+    BACKGROUND_JOB_NICENESS,
+    TRANSCRIBE_UNIT_PREFIX,
+    UnitError,
+    is_refused_unit_running,
+    is_unit_loaded,
+    job_unit_name,
+    start_transient_unit,
+)
 
 __all__ = [
     "TRANSCRIBE_UNIT_PREFIX",
@@ -25,6 +36,7 @@ __all__ = [
     "write_transcription_job",
 ]
 
+LOGGER = logging.getLogger(__name__)
 JOB_FILE_PREFIX = "transcription-job-"
 RECORDING_KEY = "recording"
 LANGUAGE_KEY = "language"
@@ -74,27 +86,55 @@ def launch_transcription_unit(
     launcher: Path,
     environment: Mapping[str, str],
     start_unit: Callable[..., None] = start_transient_unit,
+    is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
     wall_clock: Callable[[], float] = time.time,
 ) -> None:
     """Start the transcription of a recording in a unit of its own, after the call ends.
 
+    The unit is named after the recording's meeting folder. When systemd refuses it because a unit of that name is
+    loaded, that unit already transcribes the recording: nothing more is started, and nothing is raised.
+
+    Parameters
+    ----------
+    recording
+        The recording to transcribe; it reaches the unit only through a job file.
+    language
+        The spoken language.
+    paths
+        The runtime folder the job file goes into.
+    launcher
+        The ``duotape`` launcher the unit runs.
+    environment
+        The variables the unit is given.
+    start_unit
+        Starts a transient unit; replaced in tests.
+    is_unit_loaded
+        Whether systemd holds a unit, asked after a refusal; replaced in tests.
+    wall_clock
+        The time in seconds, which names the unit when its folder cannot be looked at.
+
     Raises
     ------
     UnitError
-        If the unit cannot start; its job file is deleted first.
+        If the unit cannot start and no unit of its name is loaded; its job file is deleted first.
     OSError
         If the job file cannot be written.
     """
     job_file = write_transcription_job(paths, TranscriptionJob(recording, language))
+    unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, recording.parent, wall_clock=wall_clock)
     transcribe_command = [str(launcher), "transcribe", "--job", str(job_file), "--wait-for-call-end", "--notify"]
     try:
         start_unit(
-            f"{TRANSCRIBE_UNIT_PREFIX}{int(wall_clock())}",
+            unit,
             transcribe_command,
             properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
             environment=environment,
             description="duotape local transcription",
         )
     except UnitError:
+        # No unit reads this job file: none started, or the one already running has its own.
         job_file.unlink(missing_ok=True)
+        if is_refused_unit_running(unit, is_unit_loaded):
+            LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
+            return
         raise

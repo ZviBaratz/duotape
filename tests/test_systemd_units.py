@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import dataclasses
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from duotape import systemd_units
+from duotape.folder_identity import FolderIdentity, read_folder_identity
 from duotape.systemd_units import (
     LISTENING_COPY_UNIT_PREFIX,
     OBS_UNIT,
@@ -16,6 +19,8 @@ from duotape.systemd_units import (
     TRAY_UNIT,
     UnitError,
     build_systemd_run_command,
+    is_refused_unit_running,
+    job_unit_name,
     session_properties,
     start_transient_unit,
     stop_unit_command,
@@ -219,3 +224,111 @@ def test_the_tray_unit_ends_with_the_login_and_restarts_after_a_crash() -> None:
     assert "--collect" in command
     assert "UMask=0077" in command
     assert "Restart=on-failure" in command
+
+
+# A meeting folder's name, from its start and its title "Board call"; no job unit's name may hold any of it.
+MEETING_FOLDER_NAME = "2026-11-26_1000_board-call"
+MEETING_TITLE = "Board call"
+# The wall clock a fallback name is made from, in seconds since the epoch.
+FALLBACK_NOW_S = 1_800_000_000.5
+# The characters systemd allows in a unit name (systemd.unit(5)), without the "@" of templates.
+UNIT_NAME_PATTERN = re.compile(r"[A-Za-z0-9:_.\\-]+")
+
+
+def make_meeting_folder(parent: Path, name: str = MEETING_FOLDER_NAME) -> Path:
+    folder = parent / name
+    folder.mkdir(mode=0o700)
+    return folder
+
+
+def test_a_folder_gets_the_same_job_unit_name_every_time(tmp_path: Path) -> None:
+    folder = make_meeting_folder(tmp_path)
+    first_name = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder, wall_clock=lambda: FALLBACK_NOW_S)
+    second_name = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder, wall_clock=lambda: FALLBACK_NOW_S + 60)
+    assert first_name == second_name
+    assert first_name.startswith(TRANSCRIBE_UNIT_PREFIX)
+    assert UNIT_NAME_PATTERN.fullmatch(first_name)
+
+
+def test_two_folders_get_two_job_unit_names(tmp_path: Path) -> None:
+    first_folder = make_meeting_folder(tmp_path)
+    second_folder = make_meeting_folder(tmp_path, "2026-11-26_1100_board-call")
+    assert job_unit_name(TRANSCRIBE_UNIT_PREFIX, first_folder) != job_unit_name(TRANSCRIBE_UNIT_PREFIX, second_folder)
+
+
+def test_a_renamed_folder_keeps_its_job_unit_name(tmp_path: Path) -> None:
+    folder = make_meeting_folder(tmp_path)
+    name_before = job_unit_name(LISTENING_COPY_UNIT_PREFIX, folder)
+    renamed_folder = folder.rename(tmp_path / "2026-11-26_1000_budget-review")
+    assert job_unit_name(LISTENING_COPY_UNIT_PREFIX, renamed_folder) == name_before
+
+
+def test_a_job_unit_name_holds_nothing_of_the_folders_name(tmp_path: Path) -> None:
+    # Every local user can read which unit a process runs in (its cgroup), as they can read its arguments.
+    folder = make_meeting_folder(tmp_path)
+    unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, folder)
+    suffix = unit.removeprefix(TRANSCRIBE_UNIT_PREFIX)
+    assert "board" not in suffix.lower() and MEETING_TITLE not in unit
+
+
+def test_an_unreadable_folder_gets_a_job_unit_name_from_the_time(tmp_path: Path) -> None:
+    def refuse_to_open(_folder: Path) -> FolderIdentity:
+        raise PermissionError(13, "Permission denied", str(tmp_path / MEETING_FOLDER_NAME))
+
+    unit = job_unit_name(
+        TRANSCRIBE_UNIT_PREFIX,
+        tmp_path / MEETING_FOLDER_NAME,
+        wall_clock=lambda: FALLBACK_NOW_S,
+        read_identity=refuse_to_open,
+    )
+    assert unit == f"{TRANSCRIBE_UNIT_PREFIX}{int(FALLBACK_NOW_S)}"
+
+
+def test_a_folder_made_in_the_place_of_a_deleted_one_gets_a_job_unit_name_of_its_own(tmp_path: Path) -> None:
+    # ext4 and XFS give a deleted folder's inode number to the next new one at once: recording A's folder deleted
+    # during a call, and B's made, must not leave B's jobs refused as A's.
+    deleted_folder = make_meeting_folder(tmp_path)
+    deleted_folder_inode = deleted_folder.stat().st_ino
+    deleted_folder_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, deleted_folder)
+    deleted_folder.rmdir()
+    new_folder = make_meeting_folder(tmp_path, "2026-11-26_1100_budget-review")
+    if new_folder.stat().st_ino != deleted_folder_inode:
+        pytest.skip("this filesystem did not give the deleted folder's inode number to the new one")
+    # overlayfs (CI's containers) gives the inode number again, but tells no generation to tell the folders apart.
+    if read_folder_identity(new_folder).generation is None:
+        pytest.skip("this filesystem tells no inode generation")
+    assert job_unit_name(TRANSCRIBE_UNIT_PREFIX, new_folder) != deleted_folder_unit
+
+
+def test_two_folders_with_one_inode_number_and_two_generations_get_two_job_unit_names() -> None:
+    first_identity = FolderIdentity(device=0xFD01, inode=0x72A1B30, generation=0x9502A114)
+    second_identity = dataclasses.replace(first_identity, generation=0x182A3A27)
+    first_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, Path("first"), read_identity=lambda _folder: first_identity)
+    second_unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, Path("second"), read_identity=lambda _folder: second_identity)
+    assert first_unit == f"{TRANSCRIBE_UNIT_PREFIX}fd01-72a1b30-9502a114"
+    assert second_unit == f"{TRANSCRIBE_UNIT_PREFIX}fd01-72a1b30-182a3a27"
+
+
+def test_a_folder_whose_filesystem_keeps_no_generation_is_named_by_device_and_inode() -> None:
+    identity = FolderIdentity(device=0x2D, inode=0x1F4, generation=None)
+    unit = job_unit_name(LISTENING_COPY_UNIT_PREFIX, Path("folder"), read_identity=lambda _folder: identity)
+    assert unit == f"{LISTENING_COPY_UNIT_PREFIX}2d-1f4"
+
+
+@pytest.mark.parametrize("is_loaded", [True, False])
+def test_a_refused_unit_runs_when_systemd_still_holds_it(is_loaded: bool) -> None:
+    asked: list[str] = []
+
+    def answer_whether_loaded(unit: str) -> bool:
+        asked.append(unit)
+        return is_loaded
+
+    assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", answer_whether_loaded) is is_loaded
+    assert asked == [f"{TRANSCRIBE_UNIT_PREFIX}1"]
+
+
+def test_a_refused_unit_that_cannot_be_looked_up_does_not_run() -> None:
+    def fail_to_answer(_unit: str) -> bool:
+        raise UnitError("systemctl did not answer within 15 s")
+
+    assert is_refused_unit_running(f"{TRANSCRIBE_UNIT_PREFIX}1", fail_to_answer) is False

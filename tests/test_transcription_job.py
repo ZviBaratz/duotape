@@ -79,10 +79,125 @@ def test_the_transcription_units_arguments_hold_only_the_job_file(paths: Runtime
     assert options["properties"] == ["Nice=10"]
 
 
+class FakeLoadedUnits:
+    """Answers whether systemd holds a unit, noting each unit asked about."""
+
+    def __init__(self, loaded_units: set[str]) -> None:
+        self.loaded_units = loaded_units
+        self.asked: list[str] = []
+
+    def __call__(self, unit: str) -> bool:
+        self.asked.append(unit)
+        return unit in self.loaded_units
+
+
+NO_UNIT_LOADED = FakeLoadedUnits(set())
+
+
 def test_a_refused_transcription_unit_leaves_no_job_file(paths: RuntimePaths) -> None:
     start_unit = FakeUnitStarter(refusal=UnitError("could not start duotape-transcribe-1: refused"))
     with pytest.raises(UnitError):
         launch_transcription_unit(
-            RECORDING, "de", paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit
+            RECORDING,
+            "de",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=start_unit,
+            is_unit_loaded=NO_UNIT_LOADED,
+        )
+    assert list(paths.root.iterdir()) == []
+
+
+def make_recording(parent: Path, folder_name: str = "2026-11-26_1000_board-call") -> Path:
+    folder = parent / folder_name
+    folder.mkdir(mode=0o700)
+    recording = folder / f"{folder_name}.mka"
+    recording.write_bytes(b"flac")
+    return recording
+
+
+def launched_unit(recording: Path, paths: RuntimePaths, *, now_s: float) -> str:
+    start_unit = FakeUnitStarter()
+    launch_transcription_unit(
+        recording,
+        "en",
+        paths=paths,
+        launcher=LAUNCHER,
+        environment={},
+        start_unit=start_unit,
+        is_unit_loaded=NO_UNIT_LOADED,
+        wall_clock=lambda: now_s,
+    )
+    ((unit, _command, _options),) = start_unit.started
+    return unit
+
+
+def test_the_transcription_unit_is_named_after_its_meeting_folder(tmp_path: Path, paths: RuntimePaths) -> None:
+    # One name for one folder, whenever it is launched, so systemd never runs two transcriptions of one recording.
+    recording = make_recording(tmp_path)
+    another_recording = make_recording(tmp_path, "2026-11-26_1100_board-call")
+    first_unit = launched_unit(recording, paths, now_s=1000.0)
+    assert first_unit.startswith(TRANSCRIBE_UNIT_PREFIX)
+    assert launched_unit(recording, paths, now_s=2000.0) == first_unit
+    assert launched_unit(another_recording, paths, now_s=1000.0) != first_unit
+
+
+def test_a_refusal_while_the_folders_transcription_runs_starts_nothing_and_says_nothing(
+    tmp_path: Path, paths: RuntimePaths
+) -> None:
+    recording = make_recording(tmp_path)
+    running_unit = launched_unit(recording, paths, now_s=1000.0)
+    for job_file in paths.root.iterdir():
+        job_file.unlink()
+    start_unit = FakeUnitStarter(refusal=UnitError(f"could not start {running_unit}: Unit already exists"))
+    is_unit_loaded = FakeLoadedUnits({running_unit})
+    launch_transcription_unit(
+        recording,
+        "en",
+        paths=paths,
+        launcher=LAUNCHER,
+        environment={},
+        start_unit=start_unit,
+        is_unit_loaded=is_unit_loaded,
+    )
+    assert is_unit_loaded.asked == [running_unit]
+    assert list(paths.root.iterdir()) == []
+
+
+def test_a_refusal_while_the_unit_is_not_loaded_is_raised(tmp_path: Path, paths: RuntimePaths) -> None:
+    recording = make_recording(tmp_path)
+    start_unit = FakeUnitStarter(refusal=UnitError("could not start the unit: Transaction is destructive"))
+    is_unit_loaded = FakeLoadedUnits(set())
+    with pytest.raises(UnitError, match="Transaction is destructive"):
+        launch_transcription_unit(
+            recording,
+            "en",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=start_unit,
+            is_unit_loaded=is_unit_loaded,
+        )
+    assert len(is_unit_loaded.asked) == 1
+    assert list(paths.root.iterdir()) == []
+
+
+def test_a_refusal_whose_unit_cannot_be_looked_up_is_raised(tmp_path: Path, paths: RuntimePaths) -> None:
+    recording = make_recording(tmp_path)
+    start_unit = FakeUnitStarter(refusal=UnitError("could not start the unit: refused"))
+
+    def fail_to_answer(_unit: str) -> bool:
+        raise UnitError("systemctl did not answer within 15 s")
+
+    with pytest.raises(UnitError, match="refused"):
+        launch_transcription_unit(
+            recording,
+            "en",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=start_unit,
+            is_unit_loaded=fail_to_answer,
         )
     assert list(paths.root.iterdir()) == []
