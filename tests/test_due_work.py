@@ -30,6 +30,9 @@ RECORDING_NAME = f"{MEETING_FOLDER_NAME}.mka"
 TRANSCRIPT_MARK = DueMark(RECORDING_NAME, language="en", attempts=0)
 LISTENING_COPY_MARK = DueMark(RECORDING_NAME, attempts=0)
 MARK_NAMES = {DueKind.TRANSCRIPT: TRANSCRIPT_DUE_MARK_NAME, DueKind.LISTENING_COPY: LISTENING_COPY_DUE_MARK_NAME}
+# A name no file can have: a lone surrogate that is not one of the escapes os.fsdecode makes of undecodable bytes,
+# as a hand-edited mark's JSON can hold ("\ud800").
+UNENCODABLE_RECORDING_NAME = "\ud800.mka"
 # A valid transcript mark's fields, as a test changes them one at a time.
 VALID_TRANSCRIPT_FIELDS = {"version": DUE_MARK_VERSION, "recording": RECORDING_NAME, "language": "en", "attempts": 1}
 
@@ -122,6 +125,7 @@ def test_a_listening_copy_mark_holds_no_language(folder: Path) -> None:
         (DueKind.TRANSCRIPT, DueMark(RECORDING_NAME, language="English")),
         (DueKind.TRANSCRIPT, DueMark(RECORDING_NAME, language="en", attempts=-1)),
         (DueKind.LISTENING_COPY, DueMark(RECORDING_NAME, language="en")),
+        (DueKind.TRANSCRIPT, DueMark(UNENCODABLE_RECORDING_NAME, language="en")),
     ],
 )
 def test_a_mark_that_could_not_be_read_back_is_never_written(folder: Path, kind: DueKind, mark: DueMark) -> None:
@@ -169,6 +173,7 @@ def test_a_mark_that_is_not_a_json_object_is_invalid(folder: Path, mark_text: st
         {"recording": "."},
         {"recording": ""},
         {"recording": "meeting\u0000.mka"},
+        {"recording": UNENCODABLE_RECORDING_NAME},
         {"language": None},
         {"language": 7},
         {"language": "English"},
@@ -286,3 +291,7 @@ def test_a_due_recording_outside_its_folder_is_none(folder: Path) -> None:
     outside = folder.parent / RECORDING_NAME
     outside.write_bytes(b"flac")
     assert due_recording(folder, DueMark(f"../{RECORDING_NAME}", language="en")) is None
+
+
+def test_a_due_recording_whose_name_no_file_can_have_is_none(folder: Path) -> None:
+    assert due_recording(folder, DueMark(UNENCODABLE_RECORDING_NAME, language="en")) is None

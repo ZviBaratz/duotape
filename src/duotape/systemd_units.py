@@ -49,6 +49,10 @@ PASSTHROUGH_ENV = (
 # costs nothing: ffmpeg stops on the unit's first signal, and OBS stops itself once the heartbeat goes stale.
 SESSION_STOP_TIMEOUT_S = 120
 SYSTEMCTL_TIMEOUT_S = 15
+# How long each manager is given to say whether it is stopping. It is asked between "Saved" and the start of the
+# jobs, so a bus that does not answer must not hold them up for long; a manager that does not answer in time counts
+# as not stopping.
+MANAGER_STATE_TIMEOUT_S = 3
 # Every unit creates its files owner-only. A unit's first process is started by the systemd user manager, so it does
 # not inherit the umask duotape sets for itself; OBS, which is not duotape's code, relies on this property alone.
 PRIVATE_UMASK_PROPERTY = "UMask=0077"
@@ -157,25 +161,34 @@ def build_systemd_run_command(
     ]  # fmt: skip
 
 
-def _run_systemctl(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def _run_systemctl(
+    arguments: Sequence[str], timeout_s: float = SYSTEMCTL_TIMEOUT_S
+) -> subprocess.CompletedProcess[str]:
     """Run ``systemctl`` or ``systemd-run`` and return how it ended.
+
+    Parameters
+    ----------
+    arguments
+        The program and its arguments.
+    timeout_s
+        How long the program is given to answer.
 
     Raises
     ------
     SystemctlMissingError
         If the program is not installed.
     UnitError
-        If the program does not answer within ``SYSTEMCTL_TIMEOUT_S``. The message names the
+        If the program does not answer within ``timeout_s``. The message names the
         program only: the whole command line is long, and can name a job file and every variable passed on.
     """
     program = arguments[0]
     try:
-        return subprocess.run(list(arguments), capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_S)
+        return subprocess.run(list(arguments), capture_output=True, text=True, timeout=timeout_s)
     except FileNotFoundError as err:
         raise SystemctlMissingError(f"{program} is not installed") from err
     except subprocess.TimeoutExpired as err:
-        LOGGER.warning("%s did not answer within %s s", " ".join(arguments), SYSTEMCTL_TIMEOUT_S)
-        raise UnitError(f"{program} did not answer within {SYSTEMCTL_TIMEOUT_S} s") from err
+        LOGGER.warning("%s did not answer within %s s", " ".join(arguments), timeout_s)
+        raise UnitError(f"{program} did not answer within {timeout_s} s") from err
 
 
 def start_transient_unit(
@@ -317,12 +330,17 @@ def is_shutting_down() -> bool:
     ``systemctl is-system-running`` prints ``stopping`` while the system manager powers off or reboots, and
     ``systemctl --user is-system-running`` prints it while the user manager heads for ``exit.target``, as the user's
     last login ends. The printed state is read, not the exit code, which is non-zero for ``degraded`` too. A manager
-    that cannot be asked (no ``systemctl``, no answer within ``SYSTEMCTL_TIMEOUT_S``) counts as not stopping, so the
-    jobs start as they always did.
+    that cannot be asked (no ``systemctl``, no answer within ``MANAGER_STATE_TIMEOUT_S``) counts as not stopping, so
+    the jobs start as they always did.
+
+    Returns
+    -------
+    bool
+        True when either manager says it is stopping.
     """
     for state_command in MANAGER_STATE_COMMANDS:
         try:
-            completed = _run_systemctl(state_command)
+            completed = _run_systemctl(state_command, timeout_s=MANAGER_STATE_TIMEOUT_S)
         except (UnitError, OSError) as err:
             LOGGER.warning("cannot tell whether a systemd manager is stopping: %s", err)
             continue

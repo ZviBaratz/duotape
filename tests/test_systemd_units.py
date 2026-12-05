@@ -344,10 +344,10 @@ NOT_RUNNING_EXIT_CODE = 1
 
 def answer_manager_states(
     system_state: str | BaseException, user_state: str | BaseException, asked: list[list[str]]
-) -> Callable[[Sequence[str]], subprocess.CompletedProcess[str]]:
+) -> Callable[..., subprocess.CompletedProcess[str]]:
     """Return a stand-in for ``_run_systemctl`` that says each manager's state, or raises for it, and notes the asks."""
 
-    def answer(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def answer(arguments: Sequence[str], timeout_s: float = SYSTEMCTL_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
         asked.append(list(arguments))
         state = user_state if "--user" in arguments else system_state
         if isinstance(state, BaseException):
@@ -417,3 +417,18 @@ def test_a_missing_or_silent_systemctl_is_no_shutdown(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(systemd_units.subprocess, "run", fail)
     assert not systemd_units.is_shutting_down()
+
+
+def test_the_managers_are_asked_with_a_short_timeout_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The check runs between "Saved" and the jobs' start: a bus that does not answer must not hold them for 2 x 15 s.
+    timeouts_s: list[float] = []
+
+    def answer_running(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        timeouts_s.append(options["timeout"])  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(arguments, 0, stdout="running\n", stderr="")
+
+    monkeypatch.setattr(systemd_units.subprocess, "run", answer_running)
+    assert not systemd_units.is_shutting_down()
+    manager_state_timeout_s = systemd_units.MANAGER_STATE_TIMEOUT_S
+    assert timeouts_s == [manager_state_timeout_s, manager_state_timeout_s]
+    assert manager_state_timeout_s < SYSTEMCTL_TIMEOUT_S

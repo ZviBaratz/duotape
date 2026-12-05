@@ -2571,15 +2571,28 @@ def fail_with_a_read_only_folder(*_arguments: object) -> None:
     raise PermissionError(13, "Permission denied", "/home/user/Recordings/2026-12-02_0936_board-call")
 
 
+def fail_with_a_bug(*_arguments: object) -> None:
+    raise RuntimeError("a bug in the mark")
+
+
+# What counting or removing a mark can fail with: an I/O error, which names the folder, or anything else, a bug.
+MARK_FAILURES = [fail_with_a_read_only_folder, fail_with_a_bug]
+
+
+@pytest.mark.parametrize("mark_failure", MARK_FAILURES)
 def test_a_mark_that_cannot_be_counted_or_cleared_does_not_change_the_transcription(
-    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mark_failure: Callable[..., None],
 ) -> None:
     recording = make_dated_recording(tmp_path)
     transcript = recording.with_name("meeting_transcript.md")
     transcript.write_text("# Transcript", encoding="utf-8")
     note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
-    monkeypatch.setattr("duotape.cli.count_attempt", fail_with_a_read_only_folder)
-    monkeypatch.setattr("duotape.cli.clear_due_mark", fail_with_a_read_only_folder)
+    monkeypatch.setattr("duotape.cli.count_attempt", mark_failure)
+    monkeypatch.setattr("duotape.cli.clear_due_mark", mark_failure)
     system = FakeSystem(paths)
     with caplog.at_level(logging.WARNING, logger="duotape"):
         assert main(unit_transcription_command_line(paths, recording), system.dependencies()) == 0
@@ -2676,15 +2689,20 @@ def test_a_buttons_only_job_leaves_a_mark_in_its_folder_alone(
     assert attempts_on(recording, DueKind.LISTENING_COPY) == 0
 
 
+@pytest.mark.parametrize("mark_failure", MARK_FAILURES)
 def test_a_listening_copy_mark_that_cannot_be_counted_or_cleared_does_not_change_the_copy(
-    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mark_failure: Callable[..., None],
 ) -> None:
     recording = listening_copy_recording(tmp_path)
     copy = recording.with_name("2026-12-02_0936_board-call_mixed.opus")
     copy.write_bytes(b"opus")
     monkeypatch.setattr("duotape.listening_copy.write_listening_copy", lambda _recording, **_options: copy)
-    monkeypatch.setattr("duotape.cli.count_attempt", fail_with_a_read_only_folder)
-    monkeypatch.setattr("duotape.cli.clear_due_mark", fail_with_a_read_only_folder)
+    monkeypatch.setattr("duotape.cli.count_attempt", mark_failure)
+    monkeypatch.setattr("duotape.cli.clear_due_mark", mark_failure)
     system = FakeSystem(paths)
     with caplog.at_level(logging.WARNING, logger="duotape"):
         exit_code, shown = run_listening_copy_command(paths, recording, system=system)

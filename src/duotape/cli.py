@@ -870,6 +870,8 @@ def _say_transcription_phase(
 def _count_an_attempt(recording: Path, kind: DueKind) -> None:
     """Count an attempt on a job's mark as the job begins its work; a mark that cannot be counted is only logged.
 
+    A mark must never cost the job it marks, so no failure here reaches the job.
+
     Parameters
     ----------
     recording
@@ -882,10 +884,14 @@ def _count_an_attempt(recording: Path, kind: DueKind) -> None:
     except OSError as err:
         # The reason only: the error's own text names the meeting folder.
         LOGGER.warning("cannot count an attempt on the %s mark: %s", kind, err.strerror)
+    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
+        LOGGER.exception("cannot count an attempt on the %s mark", kind)
 
 
 def _clear_the_due_mark(recording: Path, kind: DueKind) -> None:
     """Remove a job's mark once its output is written or its failure reported; a failure to remove it is only logged.
+
+    A mark must never cost the job it marks, so no failure here reaches the job.
 
     Parameters
     ----------
@@ -899,6 +905,8 @@ def _clear_the_due_mark(recording: Path, kind: DueKind) -> None:
     except OSError as err:
         # The reason only: the error's own text names the meeting folder.
         LOGGER.warning("cannot remove the %s mark: %s", kind, err.strerror)
+    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
+        LOGGER.exception("cannot remove the %s mark", kind)
 
 
 def _remove_transcription_phase(dependencies: CliDependencies, pid: int) -> None:

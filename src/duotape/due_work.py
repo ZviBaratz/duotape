@@ -281,6 +281,11 @@ def due_recording(folder: Path, mark: DueMark) -> Path | None:
 def _read_mark_content(mark_file: Path) -> bytes | InvalidMark:
     """Return a mark file's bytes, or why they are not a mark's: a link, not a regular file, or too large.
 
+    Parameters
+    ----------
+    mark_file
+        The mark's file in the meeting folder.
+
     Raises
     ------
     FileNotFoundError
@@ -360,9 +365,22 @@ def _mark_problem(kind: DueKind, mark: DueMark) -> str | None:
 
 
 def _is_a_name_inside_a_folder(name: str) -> bool:
-    """Return whether ``name`` names a file inside a folder: not empty, not ``.`` or ``..``, and no path."""
+    """Return whether ``name`` names a file inside a folder: not empty, not ``.`` or ``..``, no path, and encodable."""
     has_a_separator = any(separator in name for separator in NAME_SEPARATORS)
-    return name not in NAMES_THAT_ARE_NO_FILE and not has_a_separator
+    return name not in NAMES_THAT_ARE_NO_FILE and not has_a_separator and _is_encodable_as_a_file_name(name)
+
+
+def _is_encodable_as_a_file_name(name: str) -> bool:
+    """Return whether the filesystem encoding can turn ``name`` into bytes, as it can every file's name.
+
+    A hand-edited mark's JSON can hold a lone surrogate, such as U+D800, that is none of the escapes ``os.fsdecode``
+    makes of undecodable bytes; looking a file up by that name would raise ``UnicodeEncodeError``.
+    """
+    try:
+        os.fsencode(name)
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _is_a_whole_number(value: object) -> TypeGuard[int]:
