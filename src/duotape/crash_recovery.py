@@ -30,6 +30,7 @@ from duotape.config import VIDEO_MODE
 from duotape.fs_utils import atomic_write_text
 from duotape.obs_backend import (
     OBS_EXIT_TIMEOUT_S,
+    OBS_HIDDEN_EXIT_TIMEOUT_S,
     OBS_STATE_STALE_AFTER_S,
     OBS_WINDOW_SETTLE_S,
     POLL_INTERVAL_S,
@@ -94,6 +95,7 @@ def close_leftover_obs() -> bool:
         clock=time.monotonic,
         sleep=time.sleep,
         exit_timeout_s=OBS_EXIT_TIMEOUT_S,
+        hidden_exit_timeout_s=OBS_HIDDEN_EXIT_TIMEOUT_S,
         window_settle_s=OBS_WINDOW_SETTLE_S,
         poll_interval_s=POLL_INTERVAL_S,
     )

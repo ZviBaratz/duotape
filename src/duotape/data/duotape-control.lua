@@ -6,7 +6,7 @@ network port):
 
   command.json  written by duotape: {"seq": N, "action": "start" | "stop", "desktop_device": ..., "mic_device": ...}
   state.json    written here:       {"loaded", "seq_handled", "recording", "started_by_duotape", "last_recording",
-                                     "error", "written_at"}
+                                     "error", "written_at", "window_prepared_for_close"}
   heartbeat     written by duotape every 2 s: epoch seconds
 
 Fail-closed: if a recording this script started is still running while the heartbeat is older than 15 s (the
@@ -16,6 +16,14 @@ suspend (a gap between two ticks), the supervisor gets the same 15 s to beat aga
 state.json is rewritten every 2 s, so a stale "written_at" tells duotape that OBS itself is gone.
 
 A manual OBS session is left alone: the script acts only on new commands.
+
+In duotape's own OBS unit (marked by DUOTAPE_OBS_UNIT=1 in its environment) and nowhere else, the script also prepares
+OBS's hidden window for close once OBS has loaded. An OBS minimized to its tray can ignore a close request while its
+window has never been shown (obsproject/obs-studio#13494, OBS 32.1 on Wayland). The script asks OBS for that window's
+handle, through OBS's documented obs_frontend_get_main_window_handle(), which obslua does not wrap, so it is called
+through LuaJIT's FFI. Qt then gives the window its platform window without showing it, and SIGINT closes OBS like
+its close button. state.json's "window_prepared_for_close" says whether that call returned a handle. If anything in it
+fails, OBS is left as it was, and duotape shows the window from OBS's tray menu before it closes OBS.
 --]]
 
 obs = obslua
@@ -25,6 +33,11 @@ local HEARTBEAT_STALE_S = 15
 local STATE_REFRESH_S = 2
 local DESKTOP_AUDIO_CHANNEL = 1
 local MIC_AUX_CHANNEL = 3
+-- Set in duotape's OBS unit only (obs_backend.py, OBS_UNIT_MARKER_VARIABLE and OBS_UNIT_MARKER_VALUE).
+local OBS_UNIT_MARKER_VARIABLE = "DUOTAPE_OBS_UNIT"
+local OBS_UNIT_MARKER_VALUE = "1"
+-- OBS's frontend call, declared as in obs-frontend-api.h; it gives the main window its platform window.
+local MAIN_WINDOW_HANDLE_DECLARATION = "void *obs_frontend_get_main_window_handle(void);"
 
 local control_dir = nil
 local last_handled_seq = 0
@@ -33,6 +46,7 @@ local last_error = ""
 local last_state_written_at = 0
 local last_tick_at = 0
 local heartbeat_grace_until = 0
+local window_prepared_for_close = false
 
 local function control_file(name)
   return control_dir .. "/" .. name
@@ -50,6 +64,7 @@ local function write_state()
   obs.obs_data_set_string(state, "last_recording", obs.obs_frontend_get_last_recording() or "")
   obs.obs_data_set_string(state, "error", last_error)
   obs.obs_data_set_int(state, "written_at", os.time())
+  obs.obs_data_set_bool(state, "window_prepared_for_close", window_prepared_for_close)
   local temporary_path = control_file("state.json.tmp")
   obs.obs_data_save_json(state, temporary_path)
   obs.obs_data_release(state)
@@ -150,11 +165,33 @@ local function tick()
   end
 end
 
+local function is_in_duotapes_obs_unit()
+  return os.getenv(OBS_UNIT_MARKER_VARIABLE) == OBS_UNIT_MARKER_VALUE
+end
+
+-- Ask OBS for its main window's handle, which gives the never-shown window its platform window, so that SIGINT closes
+-- OBS while the window stays hidden. Return whether OBS returned a handle. Any error (no FFI, no such function in this
+-- OBS) is caught, and OBS is left as it was. Call it on OBS's UI thread only: never from the timer, which runs on the
+-- graphics thread.
+local function prepare_hidden_window_for_close()
+  local is_called, main_window_handle = pcall(function()
+    local ffi = require("ffi")
+    ffi.cdef(MAIN_WINDOW_HANDLE_DECLARATION)
+    return ffi.C.obs_frontend_get_main_window_handle()
+  end)
+  -- A NULL pointer compares equal to nil.
+  return is_called and main_window_handle ~= nil
+end
+
 local function on_frontend_event(event)
   if event == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
     started_by_duotape = false
     write_state()
   elseif event == obs.OBS_FRONTEND_EVENT_RECORDING_STARTED then
+    write_state()
+  elseif event == obs.OBS_FRONTEND_EVENT_FINISHED_LOADING and is_in_duotapes_obs_unit() then
+    -- OBS sends this on its UI thread, once its main window is built.
+    window_prepared_for_close = prepare_hidden_window_for_close()
     write_state()
   end
 end
