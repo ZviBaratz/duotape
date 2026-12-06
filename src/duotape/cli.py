@@ -805,7 +805,7 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     is_unit = arguments.job is not None
     own_pid = os.getpid()
     # The unit is stopped with SIGTERM (logout, shutdown, a stop): as SystemExit it unwinds, so the phase file is
-    # removed, the recorder child is ended by subprocess.run and the work folder by its TemporaryDirectory.
+    # removed, the recorder child is ended by subprocess.run and the work folder is removed by hold_work_folder.
     stop_signal_scope = _stop_signal_exits() if is_unit else contextlib.nullcontext()
     with stop_signal_scope:
         try:

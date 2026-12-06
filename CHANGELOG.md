@@ -45,6 +45,9 @@ command line or the configuration, and says so here.
 - When a recording that went on audio only ends, an OBS that duotape started and could not close is named ("OBS could
   not be closed", or first "OBS may still be recording"), even one that recorded nothing for the meeting: it keeps the
   microphone in use. A save does not name it while a recording you started in it yourself is running.
+- A transcription that a crash or a power-off cut short no longer leaves a copy of the meeting's audio in a hidden
+  folder (`.transcribe-…`) in the meeting folder for good: it is deleted when the tray app next starts, after the
+  next recording, or when that recording is next transcribed.
 
 ## [0.1.0] - 2026-12-03
 
