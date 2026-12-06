@@ -18,7 +18,7 @@ state.json is rewritten every 2 s, so a stale "written_at" tells duotape that OB
 A manual OBS session is left alone: the script acts only on new commands.
 
 In duotape's own OBS unit (marked by DUOTAPE_OBS_UNIT=1 in its environment) and nowhere else, the script also prepares
-OBS's hidden window for close once OBS has loaded. OBS started minimized to its tray ignores a close request while its
+OBS's hidden window for close once OBS has loaded. An OBS minimized to its tray can ignore a close request while its
 window has never been shown (obsproject/obs-studio#13494, OBS 32.1 on Wayland). The script asks OBS for that window's
 handle, through OBS's documented obs_frontend_get_main_window_handle(), which obslua does not wrap, so it is called
 through LuaJIT's FFI. Qt then gives the window its platform window without showing it, and SIGINT closes OBS like

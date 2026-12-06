@@ -5,7 +5,7 @@ is never killed (a killed OBS offers Safe Mode on its next launch, which disable
 commands and a heartbeat; the Lua control script inside OBS answers through ``state.json``.
 
 OBS is closed the way its close button would close it, with SIGINT; SIGTERM would make OBS 32.1 segfault on its way
-out. A hidden OBS 32.1 ignores close requests while its window has never been shown (obsproject/obs-studio#13494), so
+out. A hidden OBS 32.1 can ignore close requests while its window has never been shown (obsproject/obs-studio#13494), so
 the control script, in duotape's unit only, gives that window its platform window once OBS has loaded, and says so in
 ``state.json``: SIGINT then closes OBS with its window still hidden. When a fresh report does not vouch for that, or
 OBS is still open ``OBS_HIDDEN_EXIT_TIMEOUT_S`` after SIGINT, its window is shown from its tray menu, which it needs to
