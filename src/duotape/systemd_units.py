@@ -57,6 +57,8 @@ PASSTHROUGH_ENV = (
 # costs nothing: ffmpeg stops on the unit's first signal, and OBS stops itself once the heartbeat goes stale.
 SESSION_STOP_TIMEOUT_S = 120
 SYSTEMCTL_TIMEOUT_S = 15
+# How every command to the user's own systemd manager begins.
+SYSTEMCTL_USER_ARGV_PREFIX = ("systemctl", "--user")
 # How long each manager is given to say whether it is stopping. It is asked between "Saved" and the start of the
 # jobs, so a bus that does not answer must not hold them up for long; a manager that does not answer in time counts
 # as not stopping there. A job stopped by a signal asks too, within the seconds a power-off leaves it.
@@ -65,6 +67,8 @@ MANAGER_STATE_TIMEOUT_S = 3
 # not inherit the umask duotape sets for itself; OBS, which is not duotape's code, relies on this property alone.
 PRIVATE_UMASK_PROPERTY = "UMask=0077"
 ACTIVE_STATE = "active"
+ACTIVATING_STATE = "activating"
+DEACTIVATING_STATE = "deactivating"
 LOADED_STATE = "loaded"
 # systemd-run before 254 rejects this option, which every unit is started with.
 EXPAND_ENVIRONMENT_OPTION = "--expand-environment"
@@ -77,7 +81,7 @@ UNANSWERED_MANAGER_STATES = frozenset({"", "unknown", "offline"})
 # Asked of the user manager, then of the system manager. The user manager answers over its own socket, without the
 # system bus, which a power-off may have stopped already.
 MANAGER_STATE_COMMANDS = (
-    ("systemctl", "--user", "is-system-running"),
+    (*SYSTEMCTL_USER_ARGV_PREFIX, "is-system-running"),
     ("systemctl", "is-system-running"),
 )
 
@@ -256,9 +260,27 @@ def start_transient_unit(
     raise UnitError(f"could not start {unit}: {refusal}")
 
 
+def show_unit_property_command(unit: str, property_name: str) -> list[str]:
+    """Build the ``systemctl --user show`` argv that prints one property of a unit's service, its value alone.
+
+    Parameters
+    ----------
+    unit
+        The unit name (without ``.service``).
+    property_name
+        The property to print, such as ``ActiveState``.
+
+    Returns
+    -------
+    list[str]
+        The argv.
+    """
+    return [*SYSTEMCTL_USER_ARGV_PREFIX, "show", f"--property={property_name}", "--value", f"{unit}.service"]
+
+
 def unit_active_state(unit: str) -> str:
     """Return a unit's ``ActiveState``: ``active``, ``activating``, ``deactivating``, ``inactive`` or ``failed``."""
-    completed = _run_systemctl(["systemctl", "--user", "show", "--property=ActiveState", "--value", f"{unit}.service"])
+    completed = _run_systemctl(show_unit_property_command(unit, "ActiveState"))
     return completed.stdout.strip() or "inactive"
 
 
@@ -267,7 +289,7 @@ def unit_invocation_id(unit: str) -> str | None:
 
     A new run of the same unit has a new ID, so an ID read earlier no longer matches once the run has ended.
     """
-    completed = _run_systemctl(["systemctl", "--user", "show", "--property=InvocationID", "--value", f"{unit}.service"])
+    completed = _run_systemctl(show_unit_property_command(unit, "InvocationID"))
     return completed.stdout.strip() or None
 
 
@@ -276,7 +298,7 @@ def is_unit_loaded(unit: str) -> bool:
 
     A unit started with ``--collect`` is unloaded once it has stopped and nothing runs in it, which frees its name.
     """
-    completed = _run_systemctl(["systemctl", "--user", "show", "--property=LoadState", "--value", f"{unit}.service"])
+    completed = _run_systemctl(show_unit_property_command(unit, "LoadState"))
     return completed.stdout.strip() == LOADED_STATE
 
 
@@ -410,19 +432,19 @@ def parse_main_pid(systemctl_output: str) -> int | None:
 
 def unit_main_pid(unit: str) -> int | None:
     """Return the process ID of a unit's main process, or None when it is not running."""
-    completed = _run_systemctl(["systemctl", "--user", "show", "--property=MainPID", "--value", f"{unit}.service"])
+    completed = _run_systemctl(show_unit_property_command(unit, "MainPID"))
     return parse_main_pid(completed.stdout)
 
 
 def stop_unit_command(unit: str, *, wait: bool) -> list[str]:
     """Build the ``systemctl --user stop`` argv; without ``wait`` it returns as soon as the stop is queued."""
     no_block = [] if wait else ["--no-block"]
-    return ["systemctl", "--user", "stop", *no_block, unit]
+    return [*SYSTEMCTL_USER_ARGV_PREFIX, "stop", *no_block, unit]
 
 
 def signal_unit_command(unit: str, signal_to_send: signal.Signals) -> list[str]:
     """Build the ``systemctl --user kill`` argv that sends a signal to every process of a unit."""
-    return ["systemctl", "--user", "kill", f"--signal={signal_to_send.name}", unit]
+    return [*SYSTEMCTL_USER_ARGV_PREFIX, "kill", f"--signal={signal_to_send.name}", unit]
 
 
 def signal_unit(unit: str, signal_to_send: signal.Signals) -> None:

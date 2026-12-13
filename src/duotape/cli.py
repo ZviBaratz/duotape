@@ -57,7 +57,9 @@ from duotape.session_state import (
     write_status,
 )
 from duotape.systemd_units import (
+    ACTIVATING_STATE,
     ACTIVE_STATE,
+    DEACTIVATING_STATE,
     SESSION_UNIT,
     ManagerStopState,
     UnitError,
@@ -90,8 +92,8 @@ COMMANDS_THAT_HANDLE_SIGINT_THEMSELVES = frozenset({"_session"})
 LOSSLESS_RECORDING_COMPLETE_MESSAGE = "The lossless recording is complete."
 UNEXPECTED_LISTENING_COPY_FAILURE_REASON = "An unexpected error stopped the listening copy"
 UNREADABLE_JOB_REASON = "The listening copy's job could not be read"
-STARTING_STATE = "activating"
-TRANSITIONAL_STATES = (STARTING_STATE, "deactivating")
+STARTING_STATE = ACTIVATING_STATE
+TRANSITIONAL_STATES = (STARTING_STATE, DEACTIVATING_STATE)
 CALL_END_POLL_INTERVAL_S = 15
 STOP_POLL_INTERVAL_S = 0.5
 STOP_WAIT_LIMIT_S = 180
@@ -99,7 +101,7 @@ STOP_WAIT_HELP = (
     "return only once the files are saved; exit 1 if the recording failed, was discarded with something left "
     f"behind, or is still saving after {STOP_WAIT_LIMIT_S} s"
 )
-STOPPING_STATE = "deactivating"
+STOPPING_STATE = DEACTIVATING_STATE
 # What a stopping session is still doing, in "already stopping; saving the recording" and "still saving after 180 s".
 SAVING_VERB = "saving"
 DISCARDING_VERB = "discarding"
