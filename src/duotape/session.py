@@ -32,7 +32,7 @@ from duotape.audio_recorder import (
 from duotape.button_notice import ButtonNotice
 from duotape.call_guard import CallEndGuard, GuardAction, describe_unanswered_soft_cap
 from duotape.catch_up import start_catch_up_unit
-from duotape.config import AUDIO_MODE, VIDEO_MODE, Settings
+from duotape.config import AUDIO_MODE, SECONDS_PER_MINUTE, VIDEO_MODE, Settings
 from duotape.discard import (
     DISCARD_ACTION,
     DISCARD_QUESTION_ACTIONS,
@@ -52,7 +52,7 @@ from duotape.discard import (
 )
 from duotape.due_work import DueKind, DueMark, write_due_mark
 from duotape.file_manager import open_folder
-from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, is_private
+from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
 from duotape.glib_signals import add_unix_signal_source
 from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob, launch_listening_copy_unit
@@ -106,6 +106,7 @@ from duotape.session_control import serve_session_control
 from duotape.session_state import (
     CANCELLED_BODY,
     CANCELLED_SUMMARY,
+    START_FAILED_SUMMARY,
     SessionPhase,
     SessionStatus,
     consume_stop_request,
@@ -186,7 +187,6 @@ SAVING_TOOLTIP = "duotape: saving…"
 SAVING_BODY = "Finishing the recording files."
 # Shown while OBS starts; the audio is already recording by then.
 VIDEO_STARTING_SUMMARY = "Starting the video…"
-SECONDS_PER_MINUTE = 60
 # The longest a video start waits: closing the OBS an earlier session left open, then OBS getting ready.
 OBS_START_NOTICE_SECONDS = round(OBS_WINDOW_SETTLE_S + OBS_EXIT_TIMEOUT_S + OBS_READY_TIMEOUT_S)
 # During a video session OBS is duotape's own and captures the microphone too; it is not "a call".
@@ -1917,7 +1917,7 @@ class SessionSupervisor:
         self._status.phase = SessionPhase.FAILED
         self._write_status()
         self._dependencies.notifier.show(
-            RECORDING_NOTIFICATION_KEY, "Recording did not start", reason, urgency=Urgency.CRITICAL, icon=ICON_WARNING
+            RECORDING_NOTIFICATION_KEY, START_FAILED_SUMMARY, reason, urgency=Urgency.CRITICAL, icon=ICON_WARNING
         )
         # The tray goes before the recorder and OBS are closed. That is safe, because the critical notice above stays on
         # screen in its place. Hiding it first also means its "Stop and save" cannot be clicked during the waits below,
@@ -1961,7 +1961,7 @@ class SessionSupervisor:
 
     def run(self) -> int:
         """Record until a stop signal arrives, then save; return the process exit code."""
-        os.umask(0o077)
+        os.umask(PRIVATE_UMASK)
         # Until the main loop runs, a stop signal only sets a flag, so it never interrupts the start halfway.
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
             signal.signal(stop_signal, self._remember_stop_signal)

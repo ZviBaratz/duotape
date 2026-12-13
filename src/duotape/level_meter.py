@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +35,7 @@ def latest_level_dbfs(path: Path) -> float | None:
     """
     try:
         with path.open("rb") as levels_file:
-            levels_file.seek(0, 2)
+            levels_file.seek(0, os.SEEK_END)
             file_size = levels_file.tell()
             levels_file.seek(max(0, file_size - LEVELS_TAIL_BYTES))
             tail_text = levels_file.read().decode("utf-8", errors="replace")

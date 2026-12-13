@@ -7,7 +7,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from duotape.config import xdg_data_home
-from duotape.fs_utils import ensure_private_dir
+from duotape.fs_utils import PRIVATE_FILE_MODE, ensure_private_dir
 from duotape.session_state import clock_time_of, read_status
 from duotape.systemd_units import (
     RESIDENT_RUNNING_STATES,
@@ -160,6 +160,6 @@ def _remember_first_launch(marker_file: Path) -> None:
     """Write the marker; a failure is logged, and the launch still succeeds."""
     try:
         ensure_private_dir(marker_file.parent)
-        marker_file.touch(mode=0o600)
+        marker_file.touch(mode=PRIVATE_FILE_MODE)
     except OSError as err:
         LOGGER.warning("could not remember that duotape introduced itself in %s: %s", marker_file, err)

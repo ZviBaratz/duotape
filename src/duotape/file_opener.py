@@ -19,12 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from duotape.file_manager import ignore_completion, open_in_scope, run_fallback_then_done
-from duotape.session_bus import connect, load_gio
+from duotape.session_bus import PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, connect, load_gio
 
 LOGGER = logging.getLogger(__name__)
 
-PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
-PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
 OPEN_URI_INTERFACE = "org.freedesktop.portal.OpenURI"
 OPEN_FILE_METHOD = "OpenFile"
 # Long enough for the bus to start the portal, as it does on the first call after login.

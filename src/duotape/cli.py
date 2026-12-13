@@ -30,6 +30,7 @@ from duotape.config import (
 )
 from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE, DISCARDING_STATUS
 from duotape.due_work import DueKind, clear_due_mark, count_attempt
+from duotape.fs_utils import PRIVATE_UMASK
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import Urgency, notify_once, notify_replacing
@@ -1312,7 +1313,7 @@ def interruption_message(arguments: argparse.Namespace) -> str:
 
 def main(argv: list[str] | None = None, dependencies: CliDependencies | None = None) -> int:
     """Run the command line and return the process exit code (``INTERRUPTED_EXIT_CODE`` after a Ctrl-C)."""
-    os.umask(0o077)
+    os.umask(PRIVATE_UMASK)
     parser = build_parser()
     arguments = parser.parse_args(argv)
     logging.basicConfig(level=log_level_for(arguments), format="%(levelname)s %(name)s: %(message)s")

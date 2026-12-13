@@ -21,7 +21,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from duotape.session_bus import connect, load_gio
+from duotape.session_bus import DBUS_PROPERTIES_INTERFACE, connect, load_gio
 from duotape.systemd_units import SESSION_UNIT, TRANSCRIBE_UNIT_PREFIX
 
 LOGGER = logging.getLogger(__name__)
@@ -42,7 +42,6 @@ SYSTEMD_BUS_NAME = "org.freedesktop.systemd1"
 MANAGER_OBJECT_PATH = "/org/freedesktop/systemd1"
 MANAGER_INTERFACE = "org.freedesktop.systemd1.Manager"
 UNIT_INTERFACE = "org.freedesktop.systemd1.Unit"
-PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
 ACTIVE_STATE_PROPERTY = "ActiveState"
 NO_SUCH_UNIT_ERROR = "org.freedesktop.systemd1.NoSuchUnit"
 ALREADY_SUBSCRIBED_ERROR = "org.freedesktop.systemd1.AlreadySubscribed"
@@ -380,7 +379,7 @@ class UnitWatch:
         self._drop_session_properties_subscription()
         self._session_unit_path = unit_path
         self._session_properties_subscription_id = self._connection.signal_subscribe(
-            SYSTEMD_BUS_NAME, PROPERTIES_INTERFACE, "PropertiesChanged", unit_path, UNIT_INTERFACE,
+            SYSTEMD_BUS_NAME, DBUS_PROPERTIES_INTERFACE, "PropertiesChanged", unit_path, UNIT_INTERFACE,
             self._gio.DBusSignalFlags.NONE, self._on_session_properties_changed,
         )  # fmt: skip
 
@@ -395,7 +394,7 @@ class UnitWatch:
         """Read a unit's ``ActiveState`` with ``Properties.Get``; None when systemd did not answer."""
         parameters = self._glib.Variant("(ss)", (UNIT_INTERFACE, ACTIVE_STATE_PROPERTY))
         try:
-            reply = self._call(unit_path, PROPERTIES_INTERFACE, "Get", parameters)
+            reply = self._call(unit_path, DBUS_PROPERTIES_INTERFACE, "Get", parameters)
         except _CallFailedError as err:
             self._log_trouble(str(err))
             return None

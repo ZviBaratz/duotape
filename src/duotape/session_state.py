@@ -20,6 +20,8 @@ TOGGLE_DEBOUNCE_S = 2.0
 
 
 CANCELLED_SUMMARY = "Recording cancelled"
+# The summary of the notification that says a session ended before it recorded anything.
+START_FAILED_SUMMARY = "Recording did not start"
 CANCELLED_BODY = "Stopped as it began; nothing was saved."
 
 

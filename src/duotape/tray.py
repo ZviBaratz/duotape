@@ -19,7 +19,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402  (versions must be required first)
 
 from duotape.package_data import ICON_RECORDING  # noqa: E402
-from duotape.session_bus import connect  # noqa: E402
+from duotape.session_bus import DBUS_PROPERTIES_INTERFACE, connect  # noqa: E402
 from duotape.tray_menu import (  # noqa: E402
     MenuItem,
     MenuNode,
@@ -36,6 +36,7 @@ from duotape.tray_protocol import (  # noqa: E402
     MENU_INTERFACE,
     MENU_OBJECT_PATH,
     MILLISECONDS_PER_SECOND,
+    ROOT_MENU_ID,
     SNI_BUS_NAME_PREFIX,
     SNI_INTERFACE,
     SNI_OBJECT_PATH,
@@ -54,7 +55,6 @@ HOST_REGISTERED_SIGNAL = "StatusNotifierHostRegistered"
 # attempt adds its own 3 s).
 REGISTER_RETRY_INTERVAL_S = 5.0
 REGISTER_RETRY_LIMIT = 6
-ROOT_MENU_ID = 0
 INVALID_ARGS_ERROR = "org.freedesktop.DBus.Error.InvalidArgs"
 
 INTROSPECTION_XML = f"""
@@ -325,7 +325,7 @@ class TrayIcon:
             return False
         try:
             reply = self._connection.call_sync(
-                WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get",
+                WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, DBUS_PROPERTIES_INTERFACE, "Get",
                 GLib.Variant("(ss)", (WATCHER_BUS_NAME, "IsStatusNotifierHostRegistered")),
                 None, Gio.DBusCallFlags.NONE, WATCHER_TIMEOUT_MS, None,
             )  # fmt: skip
