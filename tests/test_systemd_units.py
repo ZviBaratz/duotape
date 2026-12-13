@@ -23,6 +23,7 @@ from duotape.systemd_units import (
     UnitError,
     build_systemd_run_command,
     is_refused_unit_running,
+    is_unit_gone,
     is_unit_loaded,
     job_unit_name,
     session_properties,
@@ -99,6 +100,7 @@ def test_signal_unit_command_signals_every_process_of_the_unit() -> None:
         (unit_active_state, "ActiveState"),
         (unit_invocation_id, "InvocationID"),
         (is_unit_loaded, "LoadState"),
+        (is_unit_gone, "LoadState"),
         (unit_main_pid, "MainPID"),
     ],
 )
@@ -207,6 +209,35 @@ def test_a_unit_is_loaded_until_systemd_lets_go_of_it(
     monkeypatch.setattr(systemd_units, "_run_systemctl", answer)
     assert systemd_units.is_unit_loaded("duotape-obs") is is_loaded
     assert asked == [["systemctl", "--user", "show", "--property=LoadState", "--value", "duotape-obs.service"]]
+
+
+@pytest.mark.parametrize(
+    ("load_state", "is_gone"),
+    [("not-found", True), ("loaded", False), ("", False)],
+    ids=["not-found", "loaded", "empty"],
+)
+def test_a_unit_is_gone_only_when_systemd_reports_it_not_found(
+    monkeypatch: pytest.MonkeyPatch, load_state: str, is_gone: bool
+) -> None:
+    # A failed unit with OBS still in its cgroup stays loaded, so it is not gone.
+    def answer(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(arguments, 0, stdout=f"{load_state}\n", stderr="")
+
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer)
+    assert is_unit_gone(OBS_UNIT) is is_gone
+
+
+def test_a_failed_systemctl_never_reads_as_a_unit_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With the bus or the manager gone, systemctl prints nothing and exits with an error: that is no answer.
+    def fail(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(arguments, 1, stdout="", stderr="Failed to connect to bus: No medium found")
+
+    monkeypatch.setattr(systemd_units, "_run_systemctl", fail)
+    with pytest.raises(
+        UnitError, match="could not ask whether duotape-obs is gone: Failed to connect to bus"
+    ) as raised:
+        is_unit_gone(OBS_UNIT)
+    assert "systemctl" not in str(raised.value)
 
 
 def test_a_systemd_run_that_does_not_answer_is_named_without_its_command_line(monkeypatch: pytest.MonkeyPatch) -> None:

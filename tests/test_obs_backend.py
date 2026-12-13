@@ -142,7 +142,7 @@ def make_backend(
     installation_problem: str | None = None,
     is_obs_running: Callable[[], bool] | None = None,
     close_leftover_obs: Callable[[], bool] = lambda: True,
-    is_unit_loaded: Callable[[str], bool] = lambda _unit: True,
+    is_unit_gone: Callable[[str], bool] = lambda _unit: False,
 ):
     paths = RuntimePaths(tmp_path)
     paths.obs_dir.mkdir(parents=True, exist_ok=True)
@@ -163,7 +163,7 @@ def make_backend(
         stop_unit=units.stop,
         signal_unit=lambda unit, signal_to_send: units.signal(unit, signal_to_send),
         unit_state=units.state,
-        is_unit_loaded=is_unit_loaded,
+        is_unit_gone=is_unit_gone,
         show_window=show_window,
         close_leftover_obs=close_leftover_obs,
         environment={},
@@ -328,25 +328,32 @@ def test_shutdown_reports_obs_as_open_when_the_state_query_keeps_failing(tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("unit_state", "is_unit_loaded", "has_left"),
-    [("failed", True, False), ("active", True, False), ("inactive", False, True)],
+    ("unit_state", "is_unit_gone", "has_left"),
+    [("failed", False, False), ("active", False, False), ("inactive", True, True)],
     ids=["failed-but-still-loaded", "running", "unloaded"],
 )
 def test_obs_has_left_its_unit_only_once_systemd_unloaded_it(
-    tmp_path: Path, unit_state: str, is_unit_loaded: bool, has_left: bool
+    tmp_path: Path, unit_state: str, is_unit_gone: bool, has_left: bool
 ) -> None:
     # systemd gives up a stop it cannot finish (it never sends SIGKILL), so the unit reads "failed" while OBS still
     # runs in it: only an unloaded unit (it is started with --collect) holds nothing any more.
-    backend, _script, units = make_backend(tmp_path, is_unit_loaded=lambda _unit: is_unit_loaded)
+    backend, _script, units = make_backend(tmp_path, is_unit_gone=lambda _unit: is_unit_gone)
     units.scripted_states = [unit_state]
     assert backend.has_obs_left_its_unit() is has_left
 
 
-def test_a_failed_query_reads_as_obs_not_having_left_its_unit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    def is_unit_loaded_that_times_out(_unit: str) -> bool:
-        raise systemctl_timeout()
+@pytest.mark.parametrize(
+    "query_failure",
+    [systemctl_timeout(), OSError("fork failed: Resource temporarily unavailable")],
+    ids=["systemctl-failed", "systemctl-could-not-be-run"],
+)
+def test_a_failed_query_reads_as_obs_not_having_left_its_unit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, query_failure: Exception
+) -> None:
+    def is_unit_gone_that_fails(_unit: str) -> bool:
+        raise query_failure
 
-    backend, _script, _units = make_backend(tmp_path, is_unit_loaded=is_unit_loaded_that_times_out)
+    backend, _script, _units = make_backend(tmp_path, is_unit_gone=is_unit_gone_that_fails)
     with caplog.at_level(logging.WARNING):
         assert backend.has_obs_left_its_unit() is False
     assert "could not ask whether OBS has left its unit" in caplog.text
