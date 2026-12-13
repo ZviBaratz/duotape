@@ -142,7 +142,9 @@ def launch_transcription_unit(
             description="duotape local transcription",
         )
     except UnitError:
-        # No unit reads this job file: none started, or the one already running has its own.
+        # A refusal, a missing systemd-run, or a systemd-run that did not answer in time. After a refusal or a missing
+        # systemd-run no unit reads this job file (one already running has its own); after a timeout a unit may have
+        # started, and it will find no job.
         discard_private_job(job_file)
         if is_refused_unit_running(unit, is_unit_loaded):
             LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
