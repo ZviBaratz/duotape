@@ -17,10 +17,12 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from duotape.obs_installation import ENGLISH_TRAY_LABELS, TrayLabels, find_obs_locale_dir, read_tray_labels
+from duotape.session_bus import DBUS_BUS_NAME, DBUS_OBJECT_PATH, DBUS_PROPERTIES_INTERFACE
 from duotape.systemd_units import OBS_UNIT, UnitError, unit_main_pid
 from duotape.tray_protocol import (
     CLICKED_EVENT,
     MENU_INTERFACE,
+    ROOT_MENU_ID,
     SNI_INTERFACE,
     SNI_OBJECT_PATH,
     WATCHER_BUS_NAME,
@@ -30,10 +32,6 @@ from duotape.tray_protocol import (
 
 LOGGER = logging.getLogger(__name__)
 MNEMONIC_MARKER = "_"
-DBUS_BUS_NAME = "org.freedesktop.DBus"
-DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
-PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
-ROOT_MENU_ID = 0
 TOP_LEVEL_ONLY_DEPTH = 1
 GNOME_ADDRESS_SEPARATOR = "@"
 
@@ -174,7 +172,7 @@ class GioTrayMenuBus:
 
     def _get_property(self, bus_name: str, object_path: str, interface: str, property_name: str) -> Any:
         parameters = self._glib.Variant("(ss)", (interface, property_name))
-        reply = self._call(bus_name, object_path, PROPERTIES_INTERFACE, "Get", parameters, "(v)")
+        reply = self._call(bus_name, object_path, DBUS_PROPERTIES_INTERFACE, "Get", parameters, "(v)")
         return None if reply is None else reply[0]
 
     def registered_items(self) -> list[str]:

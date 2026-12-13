@@ -12,6 +12,8 @@ from pathlib import Path
 
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_DIR_MODE = 0o700
+# The umask under which every new file and folder is owner-only.
+PRIVATE_UMASK = 0o077
 # The permission bits that let anyone but the owner read, write or enter a file or folder.
 GROUP_AND_OTHER_BITS = 0o077
 # What chmod fails with on a filesystem without Unix permissions: FAT and exFAT refuse it, some FUSE ones lack it.

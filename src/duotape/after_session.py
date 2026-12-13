@@ -36,6 +36,7 @@ from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import (
     CANCELLED_BODY,
     CANCELLED_SUMMARY,
+    START_FAILED_SUMMARY,
     SessionPhase,
     SessionStatus,
     read_status,
@@ -262,7 +263,7 @@ def _report_unclean_end(folder: str, phase: SessionPhase, notify: Notify, collec
         notify(CANCELLED_SUMMARY, CANCELLED_BODY, icon=ICON_IDLE)
     else:
         notify(
-            "Recording did not start",
+            START_FAILED_SUMMARY,
             f"duotape stopped before it could record anything. See 'journalctl --user -u {SESSION_UNIT}'.",
             Urgency.CRITICAL,
             icon=ICON_WARNING,

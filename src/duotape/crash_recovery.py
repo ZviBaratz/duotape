@@ -49,17 +49,14 @@ STOP_ACTION = "stop"
 
 @dataclass(frozen=True)
 class CollectedVideo:
-    """Where a crashed session's video ended up.
+    """Where a crashed session's video was left, when it could not be moved into the meeting folder.
 
     Attributes
     ----------
-    collected_file
-        The video, moved into the meeting folder; None when there was none, or it was not moved.
     left_file
         The video where OBS wrote it, when it could not be collected; None otherwise.
     """
 
-    collected_file: Path | None = None
     left_file: Path | None = None
 
 
@@ -148,9 +145,10 @@ class CrashedVideo:
         Returns
         -------
         CollectedVideo
-            Where the video is now. Empty for an audio-only session, for a session without a meeting folder, for a
-            recording someone started by hand that is still running, and for a file older than the session. A file
-            that a rename cannot bring into the meeting folder (on another filesystem, say) is named where it is.
+            Where the video was left, when it is not in the meeting folder. Empty for a video moved into the meeting
+            folder, for an audio-only session, for a session without a meeting folder, for a recording someone started
+            by hand that is still running, and for a file older than the session. A file that a rename cannot bring
+            into the meeting folder (on another filesystem, say) is named where it is.
         """
         located_video = self.stop_and_locate(status)
         if located_video.file is None:
@@ -162,7 +160,7 @@ class CrashedVideo:
         collected_file = rename_video_into_meeting_folder(located_video.file, Path(status.folder))
         if collected_file is None:
             return CollectedVideo(left_file=located_video.file)
-        return CollectedVideo(collected_file=collected_file)
+        return CollectedVideo()
 
     def stop_and_locate(self, status: SessionStatus) -> LocatedVideo:
         """Stop the session's OBS recording, and say where its video is, without moving it.

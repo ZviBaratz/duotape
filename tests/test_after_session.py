@@ -200,7 +200,7 @@ def test_after_session_keeps_calling_a_stopped_recording_that_was_not_saved_unex
 
 def test_a_crashed_video_is_collected_before_the_report_and_obs_closed_after_it(paths) -> None:
     write_status(paths.status_file, SessionStatus(SessionPhase.RECORDING, "video", "2026-11-30T16:28", "/r/x"))
-    events, bodies = run_with_events(paths, collected=CollectedVideo(collected_file=Path("/r/x/x.mp4")))
+    events, bodies = run_with_events(paths, collected=CollectedVideo())
     assert events == ["collect the video session's video", "notify Recording stopped unexpectedly", "close OBS"]
     assert bodies == ["duotape exited before saving cleanly. What was recorded is in /r/x."]
 

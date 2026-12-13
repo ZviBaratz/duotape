@@ -58,7 +58,10 @@ from duotape.recent_recordings import list_meeting_folders
 from duotape.recording_folder import FOLDER_TIMESTAMP_LENGTH, listening_copy_of
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import (
+    ACTIVATING_STATE,
+    ACTIVE_STATE,
     CATCH_UP_UNIT,
+    DEACTIVATING_STATE,
     LISTENING_COPY_UNIT_PREFIX,
     SESSION_STOP_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
@@ -99,9 +102,9 @@ LOGGER = logging.getLogger(__name__)
 CATCH_UP_COMMAND = "_catch-up"
 CATCH_UP_DESCRIPTION = "duotape catch-up"
 # The session unit's states while a recording starts or runs: the catch-up then does nothing.
-RECORDING_STATES = frozenset({"activating", "active", "reloading"})
+RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, "reloading"})
 # The session unit's state while a save (or a discard) ends: the catch-up waits for the unit to end.
-SAVING_STATE = "deactivating"
+SAVING_STATE = DEACTIVATING_STATE
 # A save's unit ends after its stop sequence, which systemd gives SESSION_STOP_TIMEOUT_S, and after its after-session
 # step, which closes an OBS left open within this allowance.
 AFTER_SESSION_ALLOWANCE_S = 60

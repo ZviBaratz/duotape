@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from duotape.config import Settings, TranscriberSettings
+from duotape.config import SECONDS_PER_MINUTE, Settings, TranscriberSettings
 from duotape.fs_utils import atomic_write_text
 from duotape.media_descriptors import descriptor_input_arguments, descriptor_url_arguments, open_for_reading
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, is_listening_copy
@@ -84,7 +84,6 @@ LOOP_PATTERN = re.compile(
 BLEED_SIMILARITY_MIN = 0.6
 BLEED_MARKER = "*(echo?)* "
 WORD_PATTERN = re.compile(r"\w+")
-SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600
 TRANSCRIPT_SUFFIX = "_transcript.md"
 

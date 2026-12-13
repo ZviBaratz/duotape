@@ -7,6 +7,14 @@ from __future__ import annotations
 
 from typing import Any
 
+# The freedesktop names that more than one module calls on the bus: the message bus itself, its standard Properties
+# interface, and the desktop portal.
+DBUS_BUS_NAME = "org.freedesktop.DBus"
+DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
+DBUS_PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
+PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
+PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
+
 
 def load_gio() -> tuple[Any, Any] | None:
     """Return PyGObject's Gio and GLib, or None when PyGObject is missing."""

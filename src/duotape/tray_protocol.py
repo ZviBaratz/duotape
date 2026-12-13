@@ -1,8 +1,9 @@
-"""The D-Bus names of the StatusNotifierItem and dbusmenu protocols, and two numbers the tray code shares.
+"""The D-Bus names of the StatusNotifierItem and dbusmenu protocols, and three numbers the tray code shares.
 
 The names are shared by the tray icon (``tray.py``), by the helper that finds OBS's tray item (``obs_tray_window.py``)
 and by ``doctor``. The numbers are ``FIRST_EXPORT_NUMBER`` (the first bus name's suffix, which ``tray.py`` and
-``resident_runtime.py`` use) and ``MILLISECONDS_PER_SECOND`` (``tray.py`` and ``resident_runtime.py``). This module
+``resident_runtime.py`` use), ``MILLISECONDS_PER_SECOND`` (``tray.py`` and ``resident_runtime.py``) and
+``ROOT_MENU_ID`` (the dbusmenu root item, which ``tray.py`` serves and ``obs_tray_window.py`` asks for). This module
 holds constants only and imports no PyGObject, so those modules can be imported without it.
 """
 
@@ -25,3 +26,5 @@ RESIDENT_ITEM_ID = "duotape-tray"
 # The number the first export of a process's icon takes in its bus name.
 FIRST_EXPORT_NUMBER = 1
 MILLISECONDS_PER_SECOND = 1000
+# The id of a dbusmenu's root item, the parent of the top-level items.
+ROOT_MENU_ID = 0
