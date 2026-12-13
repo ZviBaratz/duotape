@@ -140,6 +140,30 @@ def test_without_libnotify_there_are_no_buttons(monkeypatch: pytest.MonkeyPatch)
     assert Notifier().can_show_buttons() is False
 
 
+def test_a_libnotify_that_fails_to_initialize_falls_back_to_notify_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    class UninitializableNotification(FakeNotification):
+        def show(self) -> None:
+            raise AssertionError("libnotify was used although it did not initialize")
+
+    class UninitializableNotify(FakeNotify):
+        Notification = UninitializableNotification
+
+        @staticmethod
+        def init(_app_name: str) -> bool:
+            return False
+
+        @staticmethod
+        def get_server_caps() -> list[str]:
+            return ["actions"]
+
+    sent_commands = record_notify_send(monkeypatch)
+    notifier = Notifier(notify_module=UninitializableNotify, glib_error=RuntimeError)
+    notifier.show("recording", "Saved 01:00", "…")
+    assert [command[0] for command in sent_commands] == ["notify-send"]
+    assert notifier.can_show_buttons() is False
+    assert notifier.notification_id("recording") == 0
+
+
 def test_close_closes_and_forgets() -> None:
     notifier = Notifier(notify_module=FakeNotify, glib_error=RuntimeError)
     notifier.show("warning:mic-silent", "Mic", "…", urgency=Urgency.CRITICAL)
