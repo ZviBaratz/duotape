@@ -18,6 +18,9 @@ command line or the configuration, and says so here.
 ### Changed
 
 - Two recordings that end close together are transcribed one after the other, instead of both at once.
+- A transcription whose whisper.cpp is still working after four times the length of its audio, and at least 30
+  minutes, is stopped and reported as "Transcription failed", so a stuck one no longer holds up every later
+  transcript. It is not tried again; `duotape transcribe` typed in a terminal has no time limit (#24).
 - OBS's window no longer flashes on screen as a video recording ends: duotape closes OBS with its window hidden,
   where OBS allows it (#7).
 - The "Play" and "Open transcript" buttons of the "Saved" and "Transcript ready" notices no longer open a file that
