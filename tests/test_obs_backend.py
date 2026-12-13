@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import signal
 from collections.abc import Callable
@@ -322,6 +323,25 @@ def test_shutdown_reports_obs_as_open_when_the_state_query_keeps_failing(tmp_pat
     polls_until_the_deadline = int(OBS_EXIT_TIMEOUT_S / POLL_INTERVAL_S)
     units.scripted_states = [systemctl_timeout() for _poll in range(2 * polls_until_the_deadline)]
     assert backend.shutdown() is False
+
+
+@pytest.mark.parametrize(
+    ("unit_state", "has_stopped"),
+    [("active", False), ("deactivating", False), ("inactive", True), ("failed", True)],
+)
+def test_whether_obs_unit_has_stopped_is_asked_of_systemd(tmp_path: Path, unit_state: str, has_stopped: bool) -> None:
+    # The end of a recording asks it of an OBS the start gave up on: an exit later in the meeting counts as one.
+    backend, _script, units = make_backend(tmp_path)
+    units.scripted_states = [unit_state]
+    assert backend.has_obs_unit_stopped() is has_stopped
+
+
+def test_a_failed_query_of_obs_unit_reads_as_not_yet_stopped(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    backend, _script, units = make_backend(tmp_path)
+    units.scripted_states = [systemctl_timeout()]
+    with caplog.at_level(logging.WARNING):
+        assert backend.has_obs_unit_stopped() is False
+    assert "could not ask whether OBS has exited" in caplog.text
 
 
 def test_stop_recording_returns_none_when_the_command_cannot_be_written(tmp_path: Path) -> None:

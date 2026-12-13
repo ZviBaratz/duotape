@@ -111,6 +111,8 @@ class FakeObs:
         self.fail_with = fail_with
         self.leftover_closes = leftover_closes
         self.state: ObsScriptState | None = None
+        # What systemd says of duotape's OBS unit; a test sets it to play an OBS that exited after the start gave it up.
+        self.has_unit_stopped = False
 
     def close_leftover(self) -> bool:
         self.events.append("obs.close_leftover")
@@ -143,6 +145,9 @@ class FakeObs:
     def shutdown(self) -> bool:
         self.events.append("obs.shutdown")
         return True
+
+    def has_obs_unit_stopped(self) -> bool:
+        return self.has_unit_stopped
 
 
 class FakeNotifier:

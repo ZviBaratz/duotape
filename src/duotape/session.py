@@ -75,6 +75,7 @@ from duotape.obs_stop import (
     close_a_given_up_obs,
     find_the_video_of_a_given_up_obs,
     has_obs_confirmed_the_stop,
+    has_the_given_up_obs_stopped_writing_this_recording,
     is_a_recording_started_by_hand,
     no_video_file_problem,
     stop_obs_for_a_discard,
@@ -1093,7 +1094,8 @@ class SessionSupervisor:
         if status is None or not self._can_still_be_discarded():
             return
         # The question must not name less than is deleted: while OBS starts, the video may begin before the answer.
-        # It must not name more either: a given-up OBS's video is deleted only when OBS named it as it exited.
+        # It must not name more either: a given-up OBS's video is sure to be deleted only when OBS named it as it
+        # exited. One noted by an OBS that stayed open is deleted only if that OBS has stopped writing it by the end.
         given_up_obs = self._given_up_obs
         has_a_given_up_video_to_delete = given_up_obs is not None and given_up_obs.has_a_video_to_delete
         has_video = self._is_video_active or self._is_video_starting or has_a_given_up_video_to_delete
@@ -1252,7 +1254,9 @@ class SessionSupervisor:
                 self._obs, started_at=started_at, recordings_dir=recordings_dir, now=self._dependencies.now
             )
         if self._given_up_obs is not None:
-            return find_the_video_of_a_given_up_obs(self._given_up_obs, recordings_dir=recordings_dir)
+            return find_the_video_of_a_given_up_obs(
+                self._given_up_obs, recordings_dir=recordings_dir, now=self._dependencies.now()
+            )
         return VideoToDiscard()
 
     def _delete_the_recordings_files(self, video_to_discard: VideoToDiscard) -> DiscardOutcome:
@@ -1503,9 +1507,9 @@ class SessionSupervisor:
         start closed it is collected (``obs_stop.close_a_given_up_obs``): a later report may name a recording the user
         made by hand. An OBS that exited then writes nothing more, so its video is moved like any video. An OBS that
         did not exit may still hold its file, so its video is only renamed into the meeting folder (safe while OBS has
-        it open), never copied, and the end names that OBS unless someone records in it by hand
-        (``_name_the_given_up_obs_left_open``). A video that cannot be moved is named where it is. Nothing of OBS's is
-        collected when it named nothing of this recording's.
+        it open), never copied, and the end names that OBS unless it has stopped writing this recording since: its unit
+        stopped, or someone records in it by hand (``_name_the_given_up_obs_left_open``). A video that cannot be moved
+        is named where it is. Nothing of OBS's is collected when it named nothing of this recording's.
 
         The video collected holds only the seconds OBS recorded late, so it is never taken for the recording (it is not
         ``_video_file``): it is never transcribed, and never makes an end without audio a save.
@@ -1533,18 +1537,21 @@ class SessionSupervisor:
     def _name_the_given_up_obs_left_open(self, given_up_obs: GivenUpObs) -> None:
         """Say that the given-up OBS, which did not exit, could not be closed, or first that it may still be recording.
 
-        Its report is read now only to choose between the two: it may still be recording unless a fresh report
-        confirms the stop. Neither is said while a fresh report says someone records by hand: the OBS that refreshes
-        it may be the user's own.
+        Neither is said once it has stopped writing this recording
+        (``obs_stop.has_the_given_up_obs_stopped_writing_this_recording``): its unit has stopped since, as when OBS
+        exited later in the meeting, or a fresh report says someone records by hand, in an OBS that may be the user's
+        own. Otherwise its report, read now once, chooses between the two: it may still be recording unless a fresh
+        report confirms the stop.
 
         Parameters
         ----------
         given_up_obs
             The OBS the start asked to record, then gave up on and closed, and that did not exit.
         """
-        state = given_up_obs.report.read_state()
+        report = given_up_obs.report
+        state = report.read_state()
         now = self._dependencies.now()
-        if is_a_recording_started_by_hand(state, now):
+        if has_the_given_up_obs_stopped_writing_this_recording(report, state, now):
             return
         if has_obs_confirmed_the_stop(state, now):
             self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)

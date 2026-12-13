@@ -404,13 +404,18 @@ class ObsBackend:
     def _wait_until_obs_unit_stops(self, deadline_s: float) -> bool:
         """Poll until systemd reports the OBS unit as stopped; return whether it did by the deadline."""
         while self._clock() < deadline_s:
-            if self._has_obs_unit_stopped():
+            if self.has_obs_unit_stopped():
                 return True
             self._sleep(POLL_INTERVAL_S)
         return False
 
-    def _has_obs_unit_stopped(self) -> bool:
-        """Return whether systemd reports the OBS unit as stopped; a failed query reads as "not yet"."""
+    def has_obs_unit_stopped(self) -> bool:
+        """Return whether systemd reports the OBS unit as stopped; a failed query reads as "not yet".
+
+        The unit holds only the OBS duotape launched, so an OBS the user opened never answers it. Besides the waits
+        here, the end of a recording asks it of an OBS the start gave up on and could not close: one that exited later
+        in the meeting has stopped writing (``obs_stop.has_the_given_up_obs_stopped_writing_this_recording``).
+        """
         try:
             return self._unit_state(OBS_UNIT) in STOPPED_UNIT_STATES
         except RuntimeError as err:

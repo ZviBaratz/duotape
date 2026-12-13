@@ -12,11 +12,13 @@ from duotape.obs_backend import OBS_STATE_STALE_AFTER_S, ObsScriptState
 from duotape.obs_stop import (
     OBS_MAY_BE_RECORDING_PROBLEM,
     OBS_STILL_OPEN_PROBLEM,
+    GivenUpObs,
     VideoToDiscard,
     close_a_given_up_obs,
     decide_the_video_to_discard,
     find_the_video_of_a_given_up_obs,
     has_obs_confirmed_the_stop,
+    has_the_given_up_obs_stopped_writing_this_recording,
     is_a_recording_started_by_hand,
     no_video_file_problem,
     stop_obs_for_a_discard,
@@ -60,12 +62,15 @@ class FakeObsToStop:
         report_after_closing: ObsScriptState | None = None,
         exits: bool = True,
         stop_failure: Exception | None = None,
+        has_unit_stopped: bool = False,
     ) -> None:
         self.handed_back_video = handed_back_video
         self.report = report
         self.report_after_closing = report_after_closing if report_after_closing is not None else report
         self.exits = exits
         self.stop_failure = stop_failure
+        # What systemd says of duotape's OBS unit at the end: False plays an OBS still running, or a failed query.
+        self.has_unit_stopped = has_unit_stopped
         self.calls: list[str] = []
 
     def stop_recording(self) -> Path | None:
@@ -82,6 +87,10 @@ class FakeObsToStop:
         self.calls.append("shutdown")
         self.report = self.report_after_closing
         return self.exits
+
+    def has_obs_unit_stopped(self) -> bool:
+        self.calls.append("unit")
+        return self.has_unit_stopped
 
 
 def stop_for_a_discard(obs: FakeObsToStop, recordings_dir: Path) -> VideoToDiscard:
@@ -257,7 +266,7 @@ def test_the_video_of_a_given_up_obs_is_deleted_only_once_obs_exited(tmp_path, h
     video = write_video(tmp_path)
     obs = FakeObsToStop(report=obs_report(recording=False, last_recording=video), exits=has_exited)
     given_up_obs = close_a_given_up_obs(obs, started_at=STARTED_AT)
-    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path)
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
     expected = VideoToDiscard(file_to_delete=video) if has_exited else VideoToDiscard(file_left_unconfirmed=video)
     assert decision == expected
     assert given_up_obs.has_a_video_to_delete is has_exited
@@ -268,7 +277,7 @@ def test_a_given_up_obs_without_this_recordings_video_is_never_clean(tmp_path, h
     earlier_video = write_video(tmp_path, is_from_before_the_start=True)
     obs = FakeObsToStop(report=obs_report(recording=False, last_recording=earlier_video), exits=has_exited)
     given_up_obs = close_a_given_up_obs(obs, started_at=STARTED_AT)
-    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path)
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
     where_to_look = no_video_file_problem(tmp_path)
     expected_problems = (where_to_look,) if has_exited else (OBS_MAY_BE_RECORDING_PROBLEM, where_to_look)
     assert decision == VideoToDiscard(problems=expected_problems)
@@ -283,7 +292,7 @@ def test_a_report_written_after_a_given_up_obs_exited_is_never_used(tmp_path, ha
     obs = FakeObsToStop(report=report_at_exit)
     given_up_obs = close_a_given_up_obs(obs, started_at=STARTED_AT)
     obs.report = obs_report(recording=True, last_recording=write_users_own_recording(tmp_path))
-    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path)
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
     if has_named_its_video:
         assert decision == VideoToDiscard(file_to_delete=video)
     else:
@@ -293,17 +302,137 @@ def test_a_report_written_after_a_given_up_obs_exited_is_never_used(tmp_path, ha
 
 
 @pytest.mark.parametrize("is_running", [True, False], ids=["still-recording", "finished"])
-def test_a_given_up_obs_that_stayed_open_is_read_only_as_it_is_closed_and_its_video_only_named(
-    tmp_path, is_running
-) -> None:
-    # A later report may be another OBS's: the user records the screen by hand once told the video is unavailable.
+def test_a_given_up_obs_that_stayed_open_names_only_the_video_noted_as_it_was_closed(tmp_path, is_running) -> None:
+    # A later report may be another OBS's: the user records the screen by hand once told the video is unavailable. It
+    # is read at the discard only to tell whether that recording runs, never for a file name.
     video = write_video(tmp_path)
     obs = FakeObsToStop(report=obs_report(recording=False, last_recording=video), exits=False)
     given_up_obs = close_a_given_up_obs(obs, started_at=STARTED_AT)
     users_own_recording = write_users_own_recording(tmp_path)
     obs.report = obs_report(recording=is_running, started_by_duotape=False, last_recording=users_own_recording)
-    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path)
-    assert decision == VideoToDiscard(file_left_unconfirmed=video)
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
+    # While the recording by hand runs, the clip noted at the close is finished (OBS records one thing at a time).
+    expected = VideoToDiscard(file_to_delete=video) if is_running else VideoToDiscard(file_left_unconfirmed=video)
+    assert decision == expected
     assert not given_up_obs.has_a_video_to_delete
-    # Read once, just after the start closed it, and never at the discard.
-    assert obs.calls == ["shutdown", "read"]
+    # Read just after the start closed it, then once at the discard, after systemd is asked about its unit.
+    assert obs.calls == ["shutdown", "read", "read", "unit"]
+
+
+def given_up_obs_left_open(
+    tmp_path: Path, *, has_noted_its_video: bool, report_at_the_end: ObsScriptState, has_unit_stopped: bool
+) -> tuple[FakeObsToStop, GivenUpObs, Path]:
+    """Return the backend of an OBS the start gave up on and that did not exit, what the start kept of it, and a video.
+
+    Parameters
+    ----------
+    tmp_path
+        Where OBS writes.
+    has_noted_its_video
+        Whether the report read just after the start closed OBS named this recording's video.
+    report_at_the_end
+        The report as the end reads it.
+    has_unit_stopped
+        Whether systemd says duotape's OBS unit has stopped by the end.
+
+    Returns
+    -------
+    tuple[FakeObsToStop, GivenUpObs, Path]
+        The backend, holding the report as the end reads it; what the start kept of OBS; and this recording's video,
+        on disk whether or not it was noted.
+    """
+    video = write_video(tmp_path)
+    report_at_close = obs_report(recording=True, last_recording=video if has_noted_its_video else None)
+    obs = FakeObsToStop(report=report_at_close, exits=False, has_unit_stopped=has_unit_stopped)
+    given_up_obs = close_a_given_up_obs(obs, started_at=STARTED_AT)
+    obs.report = report_at_the_end
+    return obs, given_up_obs, video
+
+
+ONE_MINUTE_S = 60
+# A report that says OBS stopped, too old to trust: OBS exited later in the meeting, so nothing refreshes it.
+STALE_REPORT_OF_A_STOP = obs_report(recording=False, age_s=ONE_MINUTE_S)
+FRESH_REPORT_OF_A_RECORDING_BY_HAND = obs_report(recording=True, started_by_duotape=False)
+STALE_REPORT_OF_A_RECORDING_BY_HAND = obs_report(recording=True, started_by_duotape=False, age_s=ONE_MINUTE_S)
+
+
+@pytest.mark.parametrize(
+    ("report_at_the_end", "has_unit_stopped", "has_stopped_writing"),
+    [
+        (STALE_REPORT_OF_A_STOP, True, True),
+        (FRESH_REPORT_OF_A_RECORDING_BY_HAND, False, True),
+        (STALE_REPORT_OF_A_STOP, False, False),
+        (STALE_REPORT_OF_A_RECORDING_BY_HAND, False, False),
+        (obs_report(recording=True), False, False),
+        (obs_report(recording=False), False, False),
+        (None, False, False),
+    ],
+    ids=[
+        "unit-stopped",
+        "recording-by-hand",
+        "unit-running-report-stale",
+        "recording-by-hand-but-stale",
+        "recording-for-duotape",
+        "stop-confirmed-but-open",
+        "no-report",
+    ],
+)
+def test_a_given_up_obs_left_open_stopped_writing_this_recording_only_once_its_unit_stopped_or_one_by_hand_runs(
+    tmp_path, report_at_the_end, has_unit_stopped, has_stopped_writing
+) -> None:
+    # A fresh report of a confirmed stop is not enough here: OBS stays open, and the caller says so.
+    obs, _given_up_obs, _video = given_up_obs_left_open(
+        tmp_path, has_noted_its_video=True, report_at_the_end=report_at_the_end, has_unit_stopped=has_unit_stopped
+    )
+    answer = has_the_given_up_obs_stopped_writing_this_recording(obs, report_at_the_end, NOW)
+    assert answer is has_stopped_writing
+
+
+def test_whether_the_unit_of_a_given_up_obs_stopped_is_asked_first(tmp_path) -> None:
+    obs, _given_up_obs, _video = given_up_obs_left_open(
+        tmp_path,
+        has_noted_its_video=True,
+        report_at_the_end=FRESH_REPORT_OF_A_RECORDING_BY_HAND,
+        has_unit_stopped=True,
+    )
+    obs.calls.clear()
+    assert has_the_given_up_obs_stopped_writing_this_recording(obs, FRESH_REPORT_OF_A_RECORDING_BY_HAND, NOW)
+    assert obs.calls == ["unit"]
+
+
+@pytest.mark.parametrize("has_noted_its_video", [True, False], ids=["noted-its-video", "noted-nothing"])
+@pytest.mark.parametrize(
+    ("report_at_the_end", "has_unit_stopped"),
+    [(STALE_REPORT_OF_A_STOP, True), (FRESH_REPORT_OF_A_RECORDING_BY_HAND, False)],
+    ids=["unit-stopped-later", "recording-by-hand-runs"],
+)
+def test_a_discard_deletes_the_video_of_a_given_up_obs_that_has_stopped_writing_it_and_says_nothing_of_obs(
+    tmp_path, has_noted_its_video, report_at_the_end, has_unit_stopped
+) -> None:
+    _obs, given_up_obs, video = given_up_obs_left_open(
+        tmp_path,
+        has_noted_its_video=has_noted_its_video,
+        report_at_the_end=report_at_the_end,
+        has_unit_stopped=has_unit_stopped,
+    )
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
+    if has_noted_its_video:
+        assert decision == VideoToDiscard(file_to_delete=video)
+    else:
+        assert decision == VideoToDiscard(problems=(no_video_file_problem(tmp_path),))
+
+
+@pytest.mark.parametrize("has_noted_its_video", [True, False], ids=["noted-its-video", "noted-nothing"])
+def test_a_discard_still_says_a_given_up_obs_whose_unit_runs_may_be_recording(tmp_path, has_noted_its_video) -> None:
+    _obs, given_up_obs, video = given_up_obs_left_open(
+        tmp_path,
+        has_noted_its_video=has_noted_its_video,
+        report_at_the_end=STALE_REPORT_OF_A_STOP,
+        has_unit_stopped=False,
+    )
+    decision = find_the_video_of_a_given_up_obs(given_up_obs, recordings_dir=tmp_path, now=NOW)
+    if has_noted_its_video:
+        assert decision == VideoToDiscard(file_left_unconfirmed=video)
+    else:
+        expected_problems = (OBS_MAY_BE_RECORDING_PROBLEM, no_video_file_problem(tmp_path))
+        assert decision == VideoToDiscard(problems=expected_problems)
