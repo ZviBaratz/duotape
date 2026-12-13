@@ -66,6 +66,7 @@ from duotape.systemd_units import (
     SESSION_STOP_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
     UnitError,
+    UnitStarter,
     build_systemd_run_command,
     catch_up_unit_properties,
     is_refused_unit_running,
@@ -580,7 +581,7 @@ def start_catch_up_unit(
     launcher: Path,
     environment: Mapping[str, str],
     *,
-    start_unit: Callable[..., None] = start_transient_unit,
+    start_unit: UnitStarter = start_transient_unit,
     is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
 ) -> None:
     """Start the catch-up in its unit and return once systemd has started it; one that runs already does the work.
@@ -638,7 +639,7 @@ def production_catch_up_dependencies(
     *,
     load_settings: Callable[[], Settings],
     read_session_state: Callable[[], str],
-    start_unit: Callable[..., None] = start_transient_unit,
+    start_unit: UnitStarter = start_transient_unit,
     is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
 ) -> CatchUpDependencies:
     """Build the real dependencies: systemd, the recordings folder and the job units.

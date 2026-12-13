@@ -9,6 +9,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from duotape.folder_identity import FolderIdentity, read_folder_identity
 from duotape.tool_versions import read_systemd_version, too_old_systemd_message
@@ -221,6 +222,21 @@ def _run_systemctl(
     except subprocess.TimeoutExpired as err:
         LOGGER.warning("%s did not answer within %s s", " ".join(arguments), timeout_s)
         raise UnitError(f"{program} did not answer within {timeout_s} s") from err
+
+
+class UnitStarter(Protocol):
+    """What starts a transient user unit (``start_transient_unit``); tests pass a stand-in."""
+
+    def __call__(
+        self,
+        unit: str,
+        command: Sequence[str],
+        *,
+        properties: Sequence[str],
+        environment: Mapping[str, str],
+        description: str,
+    ) -> None:
+        """Start ``unit`` running ``command``; raise ``UnitError`` when systemd refuses it."""
 
 
 def start_transient_unit(
