@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import re
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,8 +29,26 @@ from duotape.transcription import (
     whisper_supports_vad,
 )
 from system_requirements import needs_ffmpeg
+from whisper_fakes import (
+    WhisperRunNotes,
+    fake_the_steps_before_whisper,
+    whisper_that_finishes,
+    whisper_that_reaches_its_limit,
+    write_silent_wav,
+)
 
 ME, THEM = "Me", "Them"
+TEN_MINUTES_S = 10 * 60
+FORTY_MINUTES_S = 40 * 60
+HALF_AN_HOUR_S = 30 * 60
+TEN_MINUTE_STOP_MESSAGE = (
+    "whisper.cpp was still working after 40 minutes on 10 minutes of audio, so it was stopped. "
+    "To try again without a time limit, run duotape transcribe on the recording."
+)
+TRANSCRIPTION_LOGGER = "duotape.transcription"
+# Small enough to keep the test well under a second, large enough for the fake whisper-cli to start under load.
+TINY_TIME_LIMIT_S = 0.3
+SLOWEST_STOP_S = 5.0
 
 
 def track_arguments(tracks: list, label: str) -> tuple[str, ...]:
@@ -155,7 +176,7 @@ def test_an_unrunnable_whisper_binary_is_a_transcription_error(tmp_path: Path) -
     whisper_cli.chmod(0o644)
     transcriber = TranscriberSettings(whisper_cli, tmp_path, tmp_path / "vad.bin", tmp_path / "model.bin")
     with pytest.raises(TranscriptionError, match="whisper.cpp could not be run"):
-        run_whisper(transcriber, tmp_path / "model.bin", tmp_path / "track0.wav", "en", tmp_path / "track0")
+        run_whisper_on_ten_minutes(transcriber, tmp_path)
 
 
 def test_unreadable_whisper_output_is_a_transcription_error(tmp_path: Path) -> None:
@@ -189,13 +210,23 @@ def make_fake_whisper(tmp_path: Path, script_body: str) -> TranscriberSettings:
     return TranscriberSettings(whisper_cli, tmp_path, tmp_path / "vad.bin", tmp_path / "model.bin")
 
 
+def run_whisper_on_ten_minutes(
+    transcriber: TranscriberSettings, work_dir: Path, time_limit_s: float | None = None
+) -> Path:
+    """Run whisper.cpp on ``track0.wav`` in ``work_dir``, said to hold 10 minutes of audio."""
+    return run_whisper(
+        transcriber, work_dir / "model.bin", work_dir / "track0.wav", "en", work_dir / "track0",
+        audio_duration_s=TEN_MINUTES_S, time_limit_s=time_limit_s,
+    )  # fmt: skip
+
+
 def test_a_whisper_too_old_for_vad_is_named(tmp_path: Path) -> None:
     # An older whisper-cli exits 0 on an unknown option and prints its usage; the error used to quote the end of the
     # usage text, which cut off the one useful line.
     (tmp_path / "usage.txt").write_text(f"error: unknown argument: --vad{USAGE_TEXT}", encoding="utf-8")
     transcriber = make_fake_whisper(tmp_path, f"cat '{tmp_path / 'usage.txt'}' >&2; exit 0")
     with pytest.raises(TranscriptionError, match=r"unknown argument: --vad.*1\.7\.6"):
-        run_whisper(transcriber, tmp_path / "model.bin", tmp_path / "track0.wav", "en", tmp_path / "track0")
+        run_whisper_on_ten_minutes(transcriber, tmp_path)
 
 
 def test_whisper_is_asked_whether_it_knows_vad(tmp_path: Path) -> None:
@@ -219,8 +250,10 @@ def test_progress_is_reported_for_each_track(tmp_path: Path, monkeypatch: pytest
     two_streams = [StreamInfo(1, ""), StreamInfo(1, "")]
     monkeypatch.setattr(transcription, "check_prerequisites", lambda *_arguments: tmp_path / "model.bin")
     monkeypatch.setattr(transcription, "read_stream_layout", lambda _recording: two_streams)
-    monkeypatch.setattr(transcription, "extract_speaker_audio", lambda *_arguments: None)
-    monkeypatch.setattr(transcription, "run_whisper", lambda *_arguments: tmp_path / "unused.json")
+    monkeypatch.setattr(
+        transcription, "extract_speaker_audio", lambda _recording, _track, wav_path: write_silent_wav(wav_path, 1.0)
+    )
+    monkeypatch.setattr(transcription, "run_whisper", lambda *_arguments, **_options: tmp_path / "unused.json")
     monkeypatch.setattr(transcription, "read_whisper_segments", lambda *_arguments: [])
     progress_messages: list[str] = []
     transcribe_recording(recording, "en", Settings(), report_progress=progress_messages.append)
@@ -250,3 +283,124 @@ def test_a_file_named_like_a_listening_copy_without_its_mka_is_not_refused(tmp_p
     with pytest.raises(TranscriptionError) as raised:
         transcribe_recording(other_tools_recording, "en", settings_without_a_transcriber(tmp_path))
     assert "listening copy" not in str(raised.value)
+
+
+def test_a_whisper_run_past_its_time_limit_is_stopped_and_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_reaches_its_limit(noted_runs))
+    transcriber = make_fake_whisper(tmp_path, "exit 0")
+    with pytest.raises(TranscriptionError) as raised:
+        run_whisper_on_ten_minutes(transcriber, tmp_path, time_limit_s=FORTY_MINUTES_S)
+    assert str(raised.value) == TEN_MINUTE_STOP_MESSAGE
+    assert [time_limit_s for _command, time_limit_s in noted_runs] == [FORTY_MINUTES_S]
+
+
+def test_a_hung_whisper_is_ended_at_its_time_limit(tmp_path: Path) -> None:
+    # exec, so the process ended is sleep itself and no orphan is left holding the pipes.
+    hung_whisper = make_fake_whisper(tmp_path, "exec sleep 60")
+    started_s = time.monotonic()
+    with pytest.raises(TranscriptionError) as raised:
+        run_whisper(
+            hung_whisper, tmp_path / "model.bin", tmp_path / "track0.wav", "en", tmp_path / "track0",
+            audio_duration_s=1.0, time_limit_s=TINY_TIME_LIMIT_S,
+        )  # fmt: skip
+    assert time.monotonic() - started_s < SLOWEST_STOP_S
+    assert str(raised.value) == (
+        "whisper.cpp was still working after less than a minute on less than a minute of audio, so it was stopped. "
+        "To try again without a time limit, run duotape transcribe on the recording."
+    )
+
+
+def test_each_whisper_run_says_how_long_it_took_on_how_much_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=TRANSCRIPTION_LOGGER)
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_finishes([]))
+    transcriber = make_fake_whisper(tmp_path, "exit 0")
+    run_whisper_on_ten_minutes(transcriber, tmp_path, time_limit_s=FORTY_MINUTES_S)
+    run_whisper_on_ten_minutes(transcriber, tmp_path)
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_reaches_its_limit([]))
+    with pytest.raises(TranscriptionError):
+        run_whisper_on_ten_minutes(transcriber, tmp_path, time_limit_s=FORTY_MINUTES_S)
+    messages = [record.getMessage() for record in caplog.records if record.name == TRANSCRIPTION_LOGGER]
+    expected_patterns = [
+        r"whisper\.cpp exited with status 0 after \d+ s on 600 s of audio \(time limit: 2400 s\)",
+        r"whisper\.cpp exited with status 0 after \d+ s on 600 s of audio \(time limit: none\)",
+        r"whisper\.cpp was stopped after \d+ s on 600 s of audio, at its time limit of 2400 s",
+    ]
+    assert len(messages) == len(expected_patterns), messages
+    for message, expected_pattern in zip(messages, expected_patterns, strict=True):
+        assert re.fullmatch(expected_pattern, message), message
+        # Privacy: a log line never names the meeting, its folder or any path.
+        assert str(tmp_path) not in message and "track0" not in message
+
+
+def test_an_automatic_transcription_limits_each_whisper_run_by_its_own_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    # Four times 10 minutes is above the floor; four times 5 minutes is below it.
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {ME: TEN_MINUTES_S, THEM: 5 * 60})
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_finishes(noted_runs))
+    transcribe_recording(recording, "en", Settings(), limit_whisper_time=True)
+    assert sorted(time_limit_s for _command, time_limit_s in noted_runs) == [HALF_AN_HOUR_S, FORTY_MINUTES_S]
+
+
+def test_a_transcription_typed_in_a_terminal_has_no_time_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {ME: TEN_MINUTES_S, THEM: TEN_MINUTES_S})
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_finishes(noted_runs))
+    transcribe_recording(recording, "en", Settings())
+    assert [time_limit_s for _command, time_limit_s in noted_runs] == [None, None]
+
+
+def test_a_transcription_stopped_at_its_time_limit_removes_its_work_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meeting_folder = tmp_path / "2026-12-13_1000_weekly-sync"
+    meeting_folder.mkdir()
+    recording = meeting_folder / "weekly-sync.mka"
+    recording.write_bytes(b"flac")
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {ME: TEN_MINUTES_S, THEM: TEN_MINUTES_S})
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_reaches_its_limit(noted_runs))
+    with pytest.raises(TranscriptionError) as raised:
+        transcribe_recording(recording, "en", Settings(), limit_whisper_time=True)
+    assert str(raised.value) == TEN_MINUTE_STOP_MESSAGE
+    # The first side's stop ends the transcription: the second side is never started.
+    assert len(noted_runs) == 1
+    assert sorted(entry.name for entry in meeting_folder.iterdir()) == [recording.name]
+
+
+def test_audio_whose_length_cannot_be_read_is_a_transcription_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {ME: TEN_MINUTES_S, THEM: TEN_MINUTES_S})
+
+    def write_a_broken_wav(_recording: Path, _track: object, wav_path: Path) -> None:
+        wav_path.write_bytes(b"not a wav")
+
+    monkeypatch.setattr(transcription, "extract_speaker_audio", write_a_broken_wav)
+    with pytest.raises(TranscriptionError, match="the length of .*'s audio could not be read"):
+        transcribe_recording(recording, "en", Settings(), limit_whisper_time=True)
+
+
+def test_audio_that_cannot_be_opened_is_reported_without_its_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The message goes to stderr, the unit's journal, where the WAV's path would name the meeting folder.
+    recording = tmp_path / "meeting.mka"
+    recording.write_bytes(b"flac")
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {ME: TEN_MINUTES_S, THEM: TEN_MINUTES_S})
+    monkeypatch.setattr(transcription, "extract_speaker_audio", lambda *_arguments: None)
+    with pytest.raises(TranscriptionError) as raised:
+        transcribe_recording(recording, "en", Settings(), limit_whisper_time=True)
+    assert re.fullmatch(r"the length of \w+'s audio could not be read: No such file or directory", str(raised.value))

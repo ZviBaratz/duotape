@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,21 +41,27 @@ def holds_the_meeting(argument: str) -> bool:
 
 
 class CommandLog:
-    """Wraps subprocess.run, noting each command and its working folder before running it for real."""
+    """The commands started through subprocess.Popen (which subprocess.run uses too), each with its working folder."""
 
-    def __init__(self, real_run: Callable[..., Any]) -> None:
+    def __init__(self) -> None:
         self.runs: list[tuple[list[str], object]] = []
-        self._real_run = real_run
 
-    def __call__(self, command: list[str], *arguments: object, **options: object) -> Any:
+    def note(self, command: Sequence[object], options: dict[str, Any]) -> None:
+        """Note a command and its working folder, before it is run for real."""
         self.runs.append(([str(argument) for argument in command], options.get("cwd")))
-        return self._real_run(command, *arguments, **options)
 
 
 @pytest.fixture
 def command_log(monkeypatch: pytest.MonkeyPatch) -> CommandLog:
-    log = CommandLog(subprocess.run)
-    monkeypatch.setattr(subprocess, "run", log)
+    log = CommandLog()
+    real_popen = subprocess.Popen
+
+    class LoggedPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, command: Sequence[object], *arguments: Any, **options: Any) -> None:
+            log.note(command, options)
+            super().__init__(command, *arguments, **options)
+
+    monkeypatch.setattr(subprocess, "Popen", LoggedPopen)
     return log
 
 

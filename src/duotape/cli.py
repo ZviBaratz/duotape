@@ -787,6 +787,10 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     begins to make the transcript, after both waits, and removes it once the transcript is written or its failure
     reported. A recording that is not a file leaves the mark as it is, and so does a stop signal, unless the job was
     stopped by hand (``_settle_the_mark_after_a_stop``). A terminal transcription has no mark.
+
+    Only the unit's whisper.cpp runs have a time limit (``whisper_time_limit.py``): one still working after four times
+    the length of its audio, and at least 30 minutes, is stopped and reported as "Transcription failed", and its mark
+    removed like any reported failure's, so it is not tried again. A terminal transcription has no limit.
     """
     from duotape.transcription import TranscriptionError, transcribe_recording
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
@@ -808,7 +812,8 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     is_unit = arguments.job is not None
     own_pid = os.getpid()
     # The unit is stopped with SIGTERM (logout, shutdown, a stop): as SystemExit it unwinds, so the phase file is
-    # removed, the recorder child is ended by subprocess.run and the work folder is removed by hold_work_folder.
+    # removed, a running ffmpeg is ended by subprocess.run and a running whisper.cpp by run_with_time_limit (both
+    # reaped first), and the work folder is removed by hold_work_folder.
     stop_signal_scope = _stop_signal_exits() if is_unit else contextlib.nullcontext()
     with stop_signal_scope:
         try:
@@ -833,16 +838,20 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                     # The run begins its work now, so it costs an attempt; a run stopped while it waited cost none.
                     _count_an_attempt(recording, DueKind.TRANSCRIPT)
                     _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
-                # The job runs in a unit whose output is the journal, where progress lines would only add noise.
-                progress_options = {} if is_unit else {"report_progress": _print_progress}
+                # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only
+                # its whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a
+                # transcription typed in a terminal can be stopped with Ctrl+C.
+                unit_options = {"limit_whisper_time": True}
+                terminal_options = {"report_progress": _print_progress}
+                transcription_options = unit_options if is_unit else terminal_options
                 try:
                     transcript_path = transcribe_recording(
-                        recording, language, settings, arguments.output, **progress_options
+                        recording, language, settings, arguments.output, **transcription_options
                     )
                 except TranscriptionError as err:
                     if is_unit:
                         # A reported failure is final, as after a stop: a retry could say "Transcription failed"
-                        # again at every start.
+                        # again at every start. A whisper.cpp run stopped at its time limit is one too.
                         _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
                     return _report_transcription_failure(str(err), arguments, dependencies)
                 except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
