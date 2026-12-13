@@ -14,6 +14,7 @@ SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.cli",
     "duotape.session",
+    "duotape.session_dependencies",
     "duotape.obs_backend",
     "duotape.obs_stop",
     "duotape.obs_tray_window",
