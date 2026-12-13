@@ -47,10 +47,9 @@ from duotape.session import (
     RECORDER_SETTLE_S,
     STOP_ACTION,
     TRANSCRIPT_FOLLOWS_NOTE,
-    SessionRequest,
-    SessionStartError,
     SessionSupervisor,
 )
+from duotape.session_dependencies import SessionRequest, SessionStartError
 from duotape.session_state import (
     SessionPhase,
     SessionStatus,
