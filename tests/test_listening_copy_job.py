@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -217,6 +220,87 @@ def test_a_unit_whose_command_cannot_run_leaves_no_job_file(paths: RuntimePaths)
     with pytest.raises(FileNotFoundError):
         launch_listening_copy_unit(JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=fail_to_run)
     assert list(paths.root.iterdir()) == []
+
+
+def test_an_interrupt_while_the_unit_is_named_leaves_no_job_file(paths: RuntimePaths) -> None:
+    # FOLDER does not exist, so the unit is named after the time, which is where the interrupt comes.
+    interrupt = KeyboardInterrupt()
+
+    def interrupt_the_clock() -> float:
+        raise interrupt
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        launch_listening_copy_unit(
+            JOB,
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=FakeUnitStarter(),
+            is_unit_loaded=FakeLoadedUnits(set()),
+            wall_clock=interrupt_the_clock,
+        )
+    assert raised.value is interrupt
+    assert list(paths.root.iterdir()) == []
+
+
+@pytest.fixture
+def job_files_cannot_be_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
+
+
+def assert_the_deletion_was_warned_of_without_the_meeting(caplog: pytest.LogCaptureFixture) -> None:
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(JOB_FILE_PREFIX in warning for warning in warnings)
+    for warning in warnings:
+        assert str(FOLDER) not in warning and str(RECORDING) not in warning
+
+
+@pytest.mark.usefixtures("job_files_cannot_be_deleted")
+@pytest.mark.parametrize(
+    "failure_to_start",
+    [
+        UnitError("could not start the unit: refused"),
+        PermissionError(errno.EACCES, "Permission denied", "systemd-run"),
+        BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+        KeyboardInterrupt(),
+    ],
+    ids=["refused", "not-executable", "fork-fails", "interrupt"],
+)
+def test_a_job_file_that_cannot_be_deleted_does_not_hide_why_the_unit_did_not_start(
+    paths: RuntimePaths, caplog: pytest.LogCaptureFixture, failure_to_start: BaseException
+) -> None:
+    def fail_to_start(_unit: str, _command: list[str], **_options: object) -> None:
+        raise failure_to_start
+
+    with pytest.raises(type(failure_to_start)) as raised:
+        launch_listening_copy_unit(
+            JOB,
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=fail_to_start,
+            is_unit_loaded=FakeLoadedUnits(set()),
+        )
+    assert raised.value is failure_to_start
+    assert_the_deletion_was_warned_of_without_the_meeting(caplog)
+
+
+@pytest.mark.usefixtures("job_files_cannot_be_deleted")
+def test_a_job_file_that_cannot_be_deleted_after_a_refusal_while_the_copy_runs_starts_nothing(
+    paths: RuntimePaths, caplog: pytest.LogCaptureFixture
+) -> None:
+    def every_unit_is_loaded(_unit: str) -> bool:
+        return True
+
+    start_unit = FakeUnitStarter(refusal=UnitError("could not start the unit: Unit already exists"))
+    is_started = launch_listening_copy_unit(
+        JOB, paths=paths, launcher=LAUNCHER, environment={}, start_unit=start_unit, is_unit_loaded=every_unit_is_loaded
+    )
+    assert is_started is False
+    assert_the_deletion_was_warned_of_without_the_meeting(caplog)
 
 
 def complete_job_fields() -> dict[str, str]:

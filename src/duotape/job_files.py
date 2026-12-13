@@ -8,6 +8,7 @@ deletes it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -15,8 +16,9 @@ from pathlib import Path
 
 from duotape.runtime_paths import RuntimePaths
 
-__all__ = ["JobFileError", "take_private_job", "write_private_job"]
+__all__ = ["JobFileError", "discard_private_job", "take_private_job", "write_private_job"]
 
+LOGGER = logging.getLogger(__name__)
 JOB_FILE_SUFFIX = ".json"
 
 
@@ -63,6 +65,25 @@ def write_private_job(paths: RuntimePaths, prefix: str, fields: Mapping[str, str
         job_file.unlink(missing_ok=True)
         raise
     return job_file
+
+
+def discard_private_job(job_file: Path) -> None:
+    """Delete a job file no unit will read, and warn instead of raising when it cannot be deleted.
+
+    A launch calls it while it handles the error that stopped its unit from starting: a failed deletion must not take
+    that error's place.
+
+    Parameters
+    ----------
+    job_file
+        The file `write_private_job` returned; a file already gone is not an error.
+    """
+    try:
+        job_file.unlink(missing_ok=True)
+    except OSError as err:
+        # The job file's own path is in the runtime folder and says nothing of the meeting; the error's text is left
+        # out, so nothing else can be named.
+        LOGGER.warning("cannot delete the job file %s (%s); it stays in the runtime folder", job_file, err.strerror)
 
 
 def take_private_job(job_file: Path, required_keys: Sequence[str]) -> dict[str, str]:

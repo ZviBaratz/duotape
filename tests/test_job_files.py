@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import os
 import stat
 from pathlib import Path
 
 import pytest
 
-from duotape.job_files import JobFileError, take_private_job, write_private_job
+from duotape.job_files import JobFileError, discard_private_job, take_private_job, write_private_job
 from duotape.runtime_paths import RuntimePaths
 
 JOB_PREFIX = "example-job-"
@@ -91,3 +93,29 @@ def test_a_job_file_that_cannot_be_opened_for_writing_leaves_nothing_behind(
         write_private_job(paths, JOB_PREFIX, JOB_FIELDS)
     assert sorted(os.listdir(OPEN_DESCRIPTORS_FOLDER)) == descriptors_open_before
     assert list(paths.root.iterdir()) == []
+
+
+def test_a_discarded_job_file_is_deleted(paths: RuntimePaths) -> None:
+    job_file = write_private_job(paths, JOB_PREFIX, JOB_FIELDS)
+    discard_private_job(job_file)
+    assert list(paths.root.iterdir()) == []
+
+
+def test_discarding_a_job_file_that_is_gone_says_nothing(paths: RuntimePaths, caplog: pytest.LogCaptureFixture) -> None:
+    discard_private_job(paths.root / f"{JOB_PREFIX}gone.json")
+    assert caplog.records == []
+
+
+def test_a_job_file_that_cannot_be_discarded_is_warned_of_without_raising(
+    paths: RuntimePaths, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_file = write_private_job(paths, JOB_PREFIX, JOB_FIELDS)
+
+    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
+    discard_private_job(job_file)
+    (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert str(job_file) in warning.getMessage()
+    assert JOB_FIELDS["recording"] not in warning.getMessage()
