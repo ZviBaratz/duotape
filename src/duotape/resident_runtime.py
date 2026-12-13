@@ -130,7 +130,7 @@ class QuitCoordinator:
         ``call_later(delay_s, callback)``, running the callback once.
     """
 
-    def __init__(self, stop_main_loop: Callable[[], None], call_later: CallLater):
+    def __init__(self, stop_main_loop: Callable[[], None], call_later: CallLater) -> None:
         self._stop_main_loop = stop_main_loop
         self._call_later = call_later
         self._running_children = 0
