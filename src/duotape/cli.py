@@ -841,13 +841,15 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                 # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only
                 # its whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a
                 # transcription typed in a terminal can be stopped with Ctrl+C.
-                unit_options = {"limit_whisper_time": True}
-                terminal_options = {"report_progress": _print_progress}
-                transcription_options = unit_options if is_unit else terminal_options
                 try:
-                    transcript_path = transcribe_recording(
-                        recording, language, settings, arguments.output, **transcription_options
-                    )
+                    if is_unit:
+                        transcript_path = transcribe_recording(
+                            recording, language, settings, arguments.output, limit_whisper_time=True
+                        )
+                    else:
+                        transcript_path = transcribe_recording(
+                            recording, language, settings, arguments.output, report_progress=_print_progress
+                        )
                 except TranscriptionError as err:
                     if is_unit:
                         # A reported failure is final, as after a stop: a retry could say "Transcription failed"

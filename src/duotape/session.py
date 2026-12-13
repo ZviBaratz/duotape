@@ -1281,7 +1281,9 @@ class SessionSupervisor:
         should_transcribe, transcript_note = self._decide_transcription(transcript_source)
         saved_notice = self._announce_end_state(audio_file, transcript_note)
         listening_copy_job: ListeningCopyJob | None = None
-        if saved_notice is not None:
+        # A notice means something was saved, which only happens in a meeting folder (the audio and video steps need
+        # one), so the folder is always set when there is a notice.
+        if saved_notice is not None and self._folder is not None:
             recording = audio_file if self._has_both_audio_tracks else None
             listening_copy_job = ListeningCopyJob(recording, self._folder, saved_notice)
         recording_to_transcribe = transcript_source if should_transcribe else None

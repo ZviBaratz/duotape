@@ -205,13 +205,14 @@ class CrashedVideo:
             is_stop_confirmed = stopped_state is not None
             if stopped_state is not None:
                 state = stopped_state
-        located_state = {"is_stop_confirmed": is_stop_confirmed, "is_recording_reported": is_recording_reported}
         if not state.last_recording:
-            return LocatedVideo(**located_state)
+            return LocatedVideo(is_stop_confirmed=is_stop_confirmed, is_recording_reported=is_recording_reported)
         video_file = Path(state.last_recording)
         if not was_written_since(video_file, status.started_at):
-            return LocatedVideo(**located_state)
-        return LocatedVideo(file=video_file, **located_state)
+            return LocatedVideo(is_stop_confirmed=is_stop_confirmed, is_recording_reported=is_recording_reported)
+        return LocatedVideo(
+            file=video_file, is_stop_confirmed=is_stop_confirmed, is_recording_reported=is_recording_reported
+        )
 
     def close_obs(self) -> bool:
         """Close the OBS the session left open, unless it is still recording; return whether none is left."""
