@@ -121,9 +121,11 @@ def launch_transcription_unit(
     Raises
     ------
     UnitError
-        If the unit cannot start and no unit of its name is loaded; its job file is deleted first.
+        If the unit cannot start and no unit of its name is loaded.
     OSError
-        If the job file cannot be written.
+        If the job file cannot be written, or the unit's command cannot run.
+
+    Whenever the unit does not start, its job file is deleted before the error is raised or the call returns.
     """
     job_file = write_transcription_job(paths, TranscriptionJob(recording, language))
     unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, recording.parent, wall_clock=wall_clock)
@@ -142,5 +144,10 @@ def launch_transcription_unit(
         if is_refused_unit_running(unit, is_unit_loaded):
             LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
             return False
+        raise
+    except BaseException:
+        # Whatever stopped the unit from starting (a missing systemd-run, a refused fork, an interrupt), no unit will
+        # read the job; it is re-raised.
+        job_file.unlink(missing_ok=True)
         raise
     return True
