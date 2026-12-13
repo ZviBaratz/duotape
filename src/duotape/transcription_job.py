@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from duotape.job_files import JobFileError, take_private_job, write_private_job
+from duotape.job_files import JobFileError, discard_private_job, take_private_job, write_private_job
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import (
     BACKGROUND_JOB_NICENESS,
@@ -125,7 +125,8 @@ def launch_transcription_unit(
     OSError
         If the job file cannot be written, or systemd-run cannot be run (it is not executable, or the fork fails).
 
-    Whenever the unit does not start, its job file is deleted before the error is raised or the call returns.
+    Whenever the unit does not start, its job file is deleted before the error is raised or the call returns; a
+    deletion that fails is logged as a warning, and the error that stopped the start is still the one raised.
     """
     # Named before the job file is written: naming looks at the meeting folder, which can hang or be interrupted, and
     # nothing would delete a job file written before it.
@@ -142,7 +143,7 @@ def launch_transcription_unit(
         )
     except UnitError:
         # No unit reads this job file: none started, or the one already running has its own.
-        job_file.unlink(missing_ok=True)
+        discard_private_job(job_file)
         if is_refused_unit_running(unit, is_unit_loaded):
             LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
             return False
@@ -150,6 +151,6 @@ def launch_transcription_unit(
     except BaseException:
         # Whatever stopped the unit from starting (a systemd-run that cannot be executed, a failed fork, an interrupt),
         # no unit will read the job; it is re-raised.
-        job_file.unlink(missing_ok=True)
+        discard_private_job(job_file)
         raise
     return True
