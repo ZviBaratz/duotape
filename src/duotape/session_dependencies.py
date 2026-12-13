@@ -1,20 +1,25 @@
 """The supervisor's request, its start errors and ``SessionDependencies``, the side effects it performs.
 
+The Protocols here name what the supervisor needs of each object those dependencies build or hand over.
+
 Kept apart from ``session.py`` so the command line, the tests and their fakes can name them apart from the supervisor.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Protocol
 
 from duotape.audio_recorder import AudioRecordingPlan
 from duotape.due_work import DueKind, DueMark
 from duotape.listening_copy_job import ListeningCopyJob
+from duotape.notifications import Urgency
+from duotape.obs_stop import ObsToStop
 from duotape.pipewire_graph import PipeWireGraph
+from duotape.tray_menu import MenuItem
 from duotape.wireplumber import WirePlumberVersion
 
 
@@ -24,6 +29,106 @@ class SessionStartError(RuntimeError):
 
 class SessionCancelledError(SessionStartError):
     """Raised when a stop request arrives before the recording has begun (by ffmpeg's first second): nothing is kept."""
+
+
+class SessionRecorder(Protocol):
+    """What the supervisor needs of its audio recorder (``audio_recorder.AudioRecorder``)."""
+
+    @property
+    def pid(self) -> int | None:
+        """The recorder's process id, once started."""
+        ...
+
+    @property
+    def returncode(self) -> int | None:
+        """The recorder's exit status, once it has exited."""
+        ...
+
+    def start(self) -> None:
+        """Start recording; raise ``AudioRecorderError`` when it cannot start."""
+
+    def is_alive(self) -> bool:
+        """Return whether the recorder is still running."""
+        ...
+
+    def log_tail(self) -> str:
+        """Return the last lines the recorder logged."""
+        ...
+
+    def interrupt(self) -> None:
+        """Ask the recorder to finish its file and exit."""
+
+    def kill(self) -> None:
+        """Stop the recorder at once."""
+
+
+class SessionObsBackend(ObsToStop, Protocol):
+    """What the supervisor needs of its OBS backend (``obs_backend.ObsBackend``), beyond what a discard needs."""
+
+    def close_leftover(self) -> bool:
+        """Close the OBS an earlier recording left open; return whether none is left."""
+        ...
+
+    def launch(self) -> None:
+        """Start OBS; raise ``ObsUnavailableError`` when it cannot."""
+
+    def wait_until_ready(self) -> None:
+        """Wait for OBS's control script to report in; raise ``ObsUnavailableError`` when it does not."""
+
+    def start_recording(self, desktop_device: str, mic_device: str) -> None:
+        """Point OBS's audio sources at the session's devices and start recording."""
+
+    def write_heartbeat(self) -> None:
+        """Tell OBS's control script that the session is still alive."""
+
+
+class SessionNotifier(Protocol):
+    """What the supervisor needs of the notifier (``notifications.Notifier``)."""
+
+    def show(
+        self,
+        key: str,
+        summary: str,
+        body: str,
+        *,
+        urgency: Urgency = ...,
+        icon: str = ...,
+        actions: Sequence[tuple[str, str]] = ...,
+        on_action: Callable[[str], None] | None = ...,
+    ) -> None:
+        """Show a notification under ``key``, replacing the one shown under it before."""
+
+    def can_show_buttons(self) -> bool:
+        """Return whether the notification server shows buttons."""
+        ...
+
+    def notification_id(self, key: str) -> int:
+        """Return the server's id of the notification shown under ``key``, or 0 when there is none."""
+        ...
+
+    def close(self, key: str) -> None:
+        """Close the notification under ``key``."""
+
+
+class SessionTray(Protocol):
+    """What the supervisor needs of its tray icon (``tray.TrayIcon``)."""
+
+    def show(self) -> bool:
+        """Show the icon; return whether a tray host shows it now."""
+        ...
+
+    def set_state(self, icon_name: str, tooltip: str, menu: Sequence[MenuItem]) -> None:
+        """Draw the icon, its tooltip and its menu."""
+
+    def hide(self) -> None:
+        """Take the icon off the bus."""
+
+
+class ServedSessionControl(Protocol):
+    """The session's control while it is served (``session_control.SessionControl``)."""
+
+    def close(self) -> None:
+        """Stop serving the session's control."""
 
 
 @dataclass(frozen=True)
@@ -106,10 +211,10 @@ class SessionDependencies:
     """
 
     read_graph: Callable[[], PipeWireGraph]
-    make_recorder: Callable[[AudioRecordingPlan, Path], Any]
-    make_obs_backend: Callable[[Callable[[float], None]], Any]
-    notifier: Any
-    make_tray: Callable[[Callable[[int], None], Callable[[], None], Callable[[], None]], Any]
+    make_recorder: Callable[[AudioRecordingPlan, Path], SessionRecorder]
+    make_obs_backend: Callable[[Callable[[float], None]], SessionObsBackend]
+    notifier: SessionNotifier
+    make_tray: Callable[[Callable[[int], None], Callable[[], None], Callable[[], None]], SessionTray]
     launch_transcription: Callable[[Path, str], None]
     launch_listening_copy: Callable[[ListeningCopyJob], None]
     mark_work_due: Callable[[Path, DueKind, DueMark], None]
@@ -125,6 +230,6 @@ class SessionDependencies:
     sleep: Callable[[float], None]
     read_wireplumber_version: Callable[[], WirePlumberVersion | None]
     is_transcriber_ready: Callable[[str], bool]
-    serve_control: Callable[[Callable[[str], str]], Any]
+    serve_control: Callable[[Callable[[str], str]], ServedSessionControl]
     recorder_gets_stop_signal: bool = False
     invocation_id: str = ""

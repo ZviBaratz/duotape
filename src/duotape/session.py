@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TypeVar, cast
 
 from duotape.audio_devices import DeviceResolutionError, ResolvedDevices, is_call_in_progress, resolve_devices
 from duotape.audio_recorder import (
@@ -104,10 +104,14 @@ from duotape.recording_folder import (
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_control import serve_session_control
 from duotape.session_dependencies import (
+    ServedSessionControl,
     SessionCancelledError,
     SessionDependencies,
+    SessionObsBackend,
+    SessionRecorder,
     SessionRequest,
     SessionStartError,
+    SessionTray,
 )
 from duotape.session_state import (
     CANCELLED_BODY,
@@ -224,8 +228,8 @@ class SessionSupervisor:
         self._dependencies = dependencies
         self._folder: Path | None = None
         self._devices: ResolvedDevices | None = None
-        self._recorder: Any = None
-        self._obs: Any = None
+        self._recorder: SessionRecorder | None = None
+        self._obs: SessionObsBackend | None = None
         # Whether OBS was asked to record is kept in the status (``is_obs_asked_to_record``), where a crash leaves it.
         # An OBS asked to record, then given up and closed by the start: the end still looks for its video, which a
         # discard deletes or names and a save collects.
@@ -236,7 +240,7 @@ class SessionSupervisor:
         # True while the start waits for OBS (its launch and load, or closing one an earlier session left open):
         # the polls of those waits show a stop that has only set the flag.
         self._is_waiting_for_obs = False
-        self._tray: Any = None
+        self._tray: SessionTray | None = None
         self._is_tray_shown = False
         self._status: SessionStatus | None = None
         self._started_at_s = 0.0
@@ -255,7 +259,7 @@ class SessionSupervisor:
         self._can_discard = False
         self._is_discard_question_shown = False
         # What answers `duotape discard`: served once the status exists, until the session ends.
-        self._session_control: Any = None
+        self._session_control: ServedSessionControl | None = None
         self._video_note = ""
         self._far_side_warning = ""
         # False on a FAT or exFAT drive, or a share, where the meeting folder keeps the permissions it is shown with.
@@ -498,11 +502,13 @@ class SessionSupervisor:
         SessionStartError
             If the recorder has exited and no stop was requested.
         """
+        # Only called once the recorder has started (`_start_audio` sets it); `cast` tells the type checker so.
+        recorder = cast(SessionRecorder, self._recorder)
         # Under systemd a stop signal reaches ffmpeg as well, so after a stop request its exit is the stop working.
-        if self._recorder.is_alive() or self._is_stop_requested:
+        if recorder.is_alive() or self._is_stop_requested:
             return
         failure = "the audio recorder exited at once"
-        log_tail = self._recorder.log_tail()
+        log_tail = recorder.log_tail()
         raise SessionStartError(f"{failure}: {log_tail}" if log_tail else failure)
 
     def _show_tray(self) -> None:
@@ -914,7 +920,9 @@ class SessionSupervisor:
             describe_warning(warning, device_descriptions)[0] for warning in sorted(self._warning_latch.active)
         ]
         menu = recording_menu(status_line, warning_lines, can_discard=self._can_discard)
-        self._tray.set_state(icon_name, f"duotape: {status_line}", menu)
+        # A shown tray is a made one (`_show_tray`); `cast` tells the type checker so.
+        tray = cast(SessionTray, self._tray)
+        tray.set_state(icon_name, f"duotape: {status_line}", menu)
 
     def _hide_tray(self) -> None:
         """Remove the tray icon, and stop watching for the tray, whenever one was made.
@@ -1326,10 +1334,12 @@ class SessionSupervisor:
 
     def _draw_the_stopping_state(self) -> None:
         """Draw the working icon and the stopping menu, which has no stop items: "Saving…", or "Discarding…"."""
+        # Only drawn on a shown tray, which is a made one (`_show_tray`); `cast` tells the type checker so.
+        tray = cast(SessionTray, self._tray)
         if self._is_discarding:
-            self._tray.set_state(ICON_WORKING, DISCARDING_TOOLTIP, stopping_menu(DISCARDING_STATUS))
+            tray.set_state(ICON_WORKING, DISCARDING_TOOLTIP, stopping_menu(DISCARDING_STATUS))
         else:
-            self._tray.set_state(ICON_WORKING, SAVING_TOOLTIP, stopping_menu(SAVING_STATUS))
+            tray.set_state(ICON_WORKING, SAVING_TOOLTIP, stopping_menu(SAVING_STATUS))
 
     def _show_the_stopping_notice(self) -> None:
         """Say that the recording's files are being finished, or deleted, under the key of the notice it replaces.
@@ -1572,27 +1582,31 @@ class SessionSupervisor:
         int | None
             Its exit code, or None when it had to be killed.
         """
+        # Only called once the recorder has started (`_start_audio` sets it); `cast` tells the type checker so.
+        recorder = cast(SessionRecorder, self._recorder)
         if not self._dependencies.recorder_gets_stop_signal:
-            self._recorder.interrupt()
+            recorder.interrupt()
         exit_code = self._wait_for_recorder_exit(RECORDER_EXIT_TIMEOUT_S)
         if exit_code is None and self._dependencies.recorder_gets_stop_signal:
             # The stop came as a signal to this process alone (e.g. `kill`), or before ffmpeg existed, so ffmpeg never
             # got one.
-            self._recorder.interrupt()
+            recorder.interrupt()
             exit_code = self._wait_for_recorder_exit(RECORDER_EXIT_TIMEOUT_S)
         if exit_code is None:
             LOGGER.warning("the audio recorder did not exit in %s s; killing it", RECORDER_EXIT_TIMEOUT_S)
-            self._recorder.kill()
+            recorder.kill()
         return exit_code
 
     def _wait_for_recorder_exit(self, timeout_s: float) -> int | None:
         """Poll until the recorder exits, sleeping through the dependency sleep (which keeps the tray answering)."""
+        # Only called once the recorder has started (`_start_audio` sets it); `cast` tells the type checker so.
+        recorder = cast(SessionRecorder, self._recorder)
         deadline_s = self._dependencies.monotonic() + timeout_s
-        while self._recorder.is_alive():
+        while recorder.is_alive():
             if self._dependencies.monotonic() >= deadline_s:
                 return None
             self._dependencies.sleep(RECORDER_POLL_INTERVAL_S)
-        return self._recorder.returncode
+        return recorder.returncode
 
     def _check_audio_file(self) -> Path | None:
         """Return the audio file if it exists and can be read, noting a wrong number of tracks as a problem."""

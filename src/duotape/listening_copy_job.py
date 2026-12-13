@@ -29,6 +29,7 @@ from duotape.systemd_units import (
     BACKGROUND_JOB_NICENESS,
     LISTENING_COPY_UNIT_PREFIX,
     UnitError,
+    UnitStarter,
     is_refused_unit_running,
     is_unit_loaded,
     job_unit_name,
@@ -106,7 +107,7 @@ def launch_listening_copy_unit(
     paths: RuntimePaths,
     launcher: Path,
     environment: Mapping[str, str],
-    start_unit: Callable[..., None] = start_transient_unit,
+    start_unit: UnitStarter = start_transient_unit,
     is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
     wall_clock: Callable[[], float] = time.time,
 ) -> bool:

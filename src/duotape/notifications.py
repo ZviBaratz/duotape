@@ -15,7 +15,7 @@ import sys
 from collections.abc import Callable, Sequence
 from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from duotape.fs_utils import atomic_write_text
 from duotape.package_data import ICON_APP, ICON_RECORDING, ICON_RECORDING_WARNING, ICON_WARNING
@@ -210,6 +210,13 @@ class Notifier:
                 on_action(action_id)
 
         return handle_action
+
+
+class OneOffNotifier(Protocol):
+    """What shows a one-off notification (``notify_once``); tests pass a stand-in."""
+
+    def __call__(self, summary: str, body: str, urgency: Urgency = ..., *, icon: str = ...) -> None:
+        """Show a notification that nothing replaces or closes later."""
 
 
 def notify_once(

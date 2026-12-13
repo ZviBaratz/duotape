@@ -33,7 +33,7 @@ from duotape.due_work import DueKind, clear_due_mark, count_attempt
 from duotape.fs_utils import PRIVATE_UMASK
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
-from duotape.notifications import Urgency, notify_once, notify_replacing
+from duotape.notifications import OneOffNotifier, Urgency, notify_once, notify_replacing
 from duotape.package_data import ICON_APP, ICON_WARNING
 from duotape.recording_folder import folder_started_at
 from duotape.runtime_paths import RuntimeDirError, RuntimePaths, runtime_paths
@@ -63,6 +63,7 @@ from duotape.systemd_units import (
     SESSION_UNIT,
     ManagerStopState,
     UnitError,
+    UnitStarter,
     read_manager_stop_state,
     session_properties,
     start_transient_unit,
@@ -133,9 +134,9 @@ class CliDependencies:
     paths: RuntimePaths
     load_settings: Callable[[], Settings]
     unit_state: Callable[[str], str]
-    start_unit: Callable[..., None]
+    start_unit: UnitStarter
     stop_unit: Callable[..., None]
-    notify: Callable[..., None]
+    notify: OneOffNotifier
     wall_clock: Callable[[], float]
     # Looked up only by the commands that start a unit, so status, stop and doctor work without a launcher.
     find_launcher: Callable[[], Path]
@@ -1342,7 +1343,7 @@ def main(argv: list[str] | None = None, dependencies: CliDependencies | None = N
     if arguments.command in SETUP_COMMAND_HANDLERS:
         return SETUP_COMMAND_HANDLERS[arguments.command](arguments)
     # Until the dependencies exist (building them can fail), an error is reported straight through notify_once.
-    notify: Callable[..., None] = notify_once
+    notify: OneOffNotifier = notify_once
     try:
         cli_dependencies = dependencies or production_cli_dependencies()
         notify = cli_dependencies.notify
