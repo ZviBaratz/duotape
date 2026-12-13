@@ -414,11 +414,6 @@ def unit_main_pid(unit: str) -> int | None:
     return parse_main_pid(completed.stdout)
 
 
-def is_unit_active(unit: str) -> bool:
-    """Return whether a unit is running."""
-    return unit_active_state(unit) == ACTIVE_STATE
-
-
 def stop_unit_command(unit: str, *, wait: bool) -> list[str]:
     """Build the ``systemctl --user stop`` argv; without ``wait`` it returns as soon as the stop is queued."""
     no_block = [] if wait else ["--no-block"]
