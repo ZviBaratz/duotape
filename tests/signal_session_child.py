@@ -22,7 +22,8 @@ from duotape import session as session_module  # noqa: E402
 from duotape.config import Settings  # noqa: E402
 from duotape.pipewire_graph import parse_pw_dump  # noqa: E402
 from duotape.runtime_paths import RuntimePaths  # noqa: E402
-from duotape.session import SessionRequest, SessionSupervisor, sleep_serving_events  # noqa: E402
+from duotape.session import SessionSupervisor, sleep_serving_events  # noqa: E402
+from duotape.session_dependencies import SessionRequest  # noqa: E402
 from duotape.session_state import read_status  # noqa: E402
 from fakes import make_dependencies  # noqa: E402
 

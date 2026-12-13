@@ -12,7 +12,7 @@ from duotape.listening_copy_job import ListeningCopyJob
 from duotape.obs_backend import ObsScriptState, ObsUnavailableError
 from duotape.package_data import ICON_RECORDING
 from duotape.pipewire_graph import PipeWireGraph
-from duotape.session import SessionDependencies
+from duotape.session_dependencies import SessionDependencies
 from duotape.tray_menu import FIRST_WARNING_ITEM_ID, MenuItem
 
 FIXED_NOW = datetime(2026, 11, 24, 15, 0)
