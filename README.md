@@ -419,7 +419,10 @@ folder, that is "Recording stopped unexpectedly". Without one, it is "Recording 
 video recording, it also stops OBS's recording, moves the video into the meeting folder, and closes OBS; after any such
 end, it closes an OBS that is not recording. If OBS does not confirm the stop within 15 s, the notification names where
 the video is, and OBS is left for the next start to close. The video is only renamed into the meeting folder, never
-copied, which could take minutes: one on another filesystem stays where it is, and the notification names it.
+copied, which could take minutes: one on another filesystem stays where it is, and the notification names it. After a
+recording that went on audio only because OBS began recording late, the short video OBS named as duotape closed it is
+renamed into the meeting folder in the same way, or named in the notification when it cannot be; a crashed discard
+leaves it where it is.
 
 **Missed work.** A save that makes a transcript or a listening copy first marks it due in the meeting folder, with a
 hidden file: `.transcript-due.json` or `.listening-copy-due.json`. The job removes its mark once its file is written,

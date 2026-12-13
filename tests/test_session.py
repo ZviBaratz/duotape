@@ -3364,6 +3364,74 @@ def test_a_status_written_before_the_late_clip_was_kept_crashes_as_before(
     assert not meeting_video_of(folder).exists()
 
 
+def test_a_crash_during_the_stop_renames_the_late_clip_into_the_meeting_folder(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    # The supervisor dies after it wrote "stopping", before its save collected the clip.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
+    supervisor.start()
+    supervisor._status.phase = SessionPhase.STOPPING
+    supervisor._write_status()
+    folder = supervisor._folder
+    late_clip = dependencies.backends[0].recording_file
+    clip_inode = late_clip.stat().st_ino
+    assert notices_after_the_crash(paths) == [plain_crash_notice(folder)]
+    assert meeting_video_of(folder).read_bytes() == b"mp4"
+    assert meeting_video_of(folder).stat().st_ino == clip_inode
+    assert not late_clip.exists()
+
+
+def test_a_discard_confirmed_while_the_given_up_obs_closes_keeps_the_late_clip_in_the_status(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    # The discard replaces the status with a copy while the close waits: the late clip goes into the copy.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
+    make_obs_backend = dependencies.make_obs_backend
+
+    def make_obs_backend_discarded_while_it_closes(sleep):
+        obs = make_obs_backend(sleep)
+        shut_down = obs.shutdown
+
+        def shut_down_while_a_discard_is_confirmed() -> bool:
+            discard_from_the_tray(supervisor, dependencies)
+            return shut_down()
+
+        obs.shutdown = shut_down_while_a_discard_is_confirmed
+        return obs
+
+    dependencies.make_obs_backend = make_obs_backend_discarded_while_it_closes
+    supervisor.start_or_fail()
+    status = read_status(paths.status_file)
+    assert status is not None and status.is_discard_requested
+    assert status.late_video_file == str(dependencies.backends[0].recording_file)
+
+
+def test_a_failed_status_write_after_the_give_up_does_not_close_obs_twice(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # The write of the late clip fails (a full runtime folder, say), so the start fails. Its cleanup must not close
+    # the given-up OBS a second time, nor read its report again for a video.
+    supervisor, events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=False)
+    failed_writes: list[str] = []
+
+    def write_status_failing_once_with_the_late_clip(path: Path, status: SessionStatus) -> None:
+        if status.late_video_file and not failed_writes:
+            failed_writes.append(status.late_video_file)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        write_status(path, status)
+
+    monkeypatch.setattr(session_module, "write_status", write_status_failing_once_with_the_late_clip)
+    assert supervisor.start_or_fail() is False
+    late_clip = dependencies.backends[0].recording_file
+    assert failed_writes == [str(late_clip)]
+    assert events.count("obs.shutdown") == 1
+    assert supervisor._given_up_obs is not None
+    assert supervisor._given_up_obs.video_at_close == late_clip
+
+
 def meeting_video_of(folder: Path) -> Path:
     """Return where a save puts the meeting's video: in its folder, under the folder's name."""
     return folder / f"{folder.name}.mp4"
