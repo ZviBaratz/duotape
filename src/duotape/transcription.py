@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import time
+import wave
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,7 +29,11 @@ from duotape.config import Settings, TranscriberSettings
 from duotape.fs_utils import atomic_write_text
 from duotape.media_descriptors import descriptor_input_arguments, descriptor_url_arguments, open_for_reading
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, is_listening_copy
+from duotape.time_limited_process import run_with_time_limit
 from duotape.transcription_work_folder import hold_work_folder
+from duotape.whisper_time_limit import describe_duration, read_audio_duration_s, whisper_time_limit_s
+
+LOGGER = logging.getLogger(__name__)
 
 WHISPER_SAMPLE_RATE_HZ = 16000
 WHISPER_BEAM_SIZE = 5
@@ -44,6 +50,16 @@ WHISPER_VAD_OPTION = "--vad"
 # The first release with voice activity detection (--vad), from 2025-06.
 MINIMUM_WHISPER_CPP_VERSION = "1.7.6"
 WHISPER_UPDATE_ADVICE = f"update whisper.cpp to {MINIMUM_WHISPER_CPP_VERSION} or later, for voice activity detection"
+# The "Transcription failed" notification's body when a run reaches its time limit (whisper_time_limit.py).
+WHISPER_STOPPED_MESSAGE_FORMAT = (
+    "whisper.cpp was still working after {time_limit} on {audio_length} of audio, so it was stopped. "
+    "To try again without a time limit, run duotape transcribe on the recording."
+)
+# One journal line per run, so the time limit's factor can be checked against real runs. It gives times only: a log
+# line never names the meeting, its folder or a path.
+WHISPER_EXITED_LOG_FORMAT = "whisper.cpp exited with status %d after %.0f s on %.0f s of audio (time limit: %s)"
+WHISPER_STOPPED_LOG_FORMAT = "whisper.cpp was stopped after %.0f s on %.0f s of audio, at its time limit of %.0f s"
+NO_TIME_LIMIT_LOG_TEXT = "none"
 # Fill timestamp gaps with silence and start at 0, so both tracks share one timeline even after a dropout.
 GAP_PRESERVING_RESAMPLE = "aresample=async=1:first_pts=0"
 STEREO_FAR_SIDE_FILTER = "pan=mono|c0=c0"
@@ -411,17 +427,46 @@ def whisper_supports_vad(transcriber: TranscriberSettings) -> bool | None:
 
 
 def run_whisper(
-    transcriber: TranscriberSettings, model_path: Path, wav_path: Path, language: str, output_base: Path
+    transcriber: TranscriberSettings,
+    model_path: Path,
+    wav_path: Path,
+    language: str,
+    output_base: Path,
+    *,
+    audio_duration_s: float,
+    time_limit_s: float | None = None,
 ) -> Path:
     """Transcribe one WAV with whisper.cpp and return the path of its JSON output.
 
     whisper-cli runs in the WAV's folder, which must also hold ``output_base``, and is given both by name only, so its
-    arguments do not name the meeting.
+    arguments do not name the meeting. Each run logs one line with how long it took on how much audio.
+
+    Parameters
+    ----------
+    transcriber
+        whisper.cpp's program, libraries and VAD model, and its thread count.
+    model_path
+        The model to transcribe with.
+    wav_path
+        The 16 kHz mono WAV to transcribe.
+    language
+        The spoken language.
+    output_base
+        The JSON output's path without its suffix, in the WAV's folder.
+    audio_duration_s
+        The WAV's length in seconds, for the log line and the message of a run stopped at its time limit.
+    time_limit_s
+        How long whisper.cpp may run, in seconds, before it is ended (``time_limited_process.py``); None for no limit.
+
+    Returns
+    -------
+    Path
+        whisper.cpp's JSON output.
 
     Raises
     ------
     TranscriptionError
-        If whisper.cpp cannot be run, fails, or writes no output.
+        If whisper.cpp cannot be run, fails, writes no output, or is still working at its time limit.
     """
     whisper_command = [
         str(transcriber.whisper_cli), "-m", str(model_path), "-f", wav_path.name, "-l", language,
@@ -429,17 +474,25 @@ def run_whisper(
         "-oj", "-of", output_base.name, "-np",
         "--vad", "-vm", str(transcriber.vad_model), "-vt", str(VAD_THRESHOLD), "-vsd", str(VAD_MIN_SILENCE_MS),
     ]  # fmt: skip
+    started_s = time.monotonic()
     try:
-        completed = subprocess.run(
-            whisper_command,
-            env=_whisper_environment(transcriber),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            cwd=wav_path.parent,
+        completed = run_with_time_limit(
+            whisper_command, time_limit_s=time_limit_s, cwd=wav_path.parent, env=_whisper_environment(transcriber)
         )
     except OSError as err:
         raise TranscriptionError(f"whisper.cpp could not be run ({transcriber.whisper_cli}): {err}") from err
+    except subprocess.TimeoutExpired as err:
+        # Only a run with a limit can reach it, and it has been ended and reaped by now. The limit reported is the
+        # caller's: an older Python's TimeoutExpired can give the time that was left instead.
+        reached_time_limit_s = err.timeout if time_limit_s is None else time_limit_s
+        LOGGER.info(WHISPER_STOPPED_LOG_FORMAT, time.monotonic() - started_s, audio_duration_s, reached_time_limit_s)
+        stopped_message = WHISPER_STOPPED_MESSAGE_FORMAT.format(
+            time_limit=describe_duration(reached_time_limit_s), audio_length=describe_duration(audio_duration_s)
+        )
+        raise TranscriptionError(stopped_message) from err
+    time_limit_text = NO_TIME_LIMIT_LOG_TEXT if time_limit_s is None else f"{time_limit_s:.0f} s"
+    elapsed_s = time.monotonic() - started_s
+    LOGGER.info(WHISPER_EXITED_LOG_FORMAT, completed.returncode, elapsed_s, audio_duration_s, time_limit_text)
     json_path = output_base.with_suffix(".json")
     if completed.returncode != 0 or not json_path.exists():
         # The line naming the unknown option comes before the whole usage text, which the tail below would keep.
@@ -449,6 +502,26 @@ def run_whisper(
         stderr_tail = completed.stderr[-WHISPER_ERROR_TAIL_CHARS:].strip()
         raise TranscriptionError(f"whisper.cpp failed (exit {completed.returncode}): {stderr_tail}")
     return json_path
+
+
+def _read_speaker_audio_duration_s(wav_path: Path, track: SpeakerTrack) -> float:
+    """Return the length of one speaker's extracted audio, in seconds.
+
+    Raises
+    ------
+    TranscriptionError
+        If the WAV's header cannot be read. Its message gives the reason only: an OSError's own text names the WAV,
+        in the meeting folder, and the message goes to stderr, which is the journal for the unit.
+    """
+    unreadable_message_start = f"the length of {track.label}'s audio could not be read"
+    try:
+        return read_audio_duration_s(wav_path)
+    except (wave.Error, EOFError) as err:
+        # Their texts name no file.
+        raise TranscriptionError(f"{unreadable_message_start}: {err}") from err
+    except OSError as err:
+        reason = err.strerror or type(err).__name__
+        raise TranscriptionError(f"{unreadable_message_start}: {reason}") from err
 
 
 def _ignore_progress(_message: str) -> None:
@@ -462,6 +535,7 @@ def transcribe_recording(
     output_path: Path | None = None,
     *,
     report_progress: Callable[[str], None] = _ignore_progress,
+    limit_whisper_time: bool = False,
 ) -> Path:
     """Transcribe both speakers of a recording into one private Markdown file.
 
@@ -477,6 +551,10 @@ def transcribe_recording(
         Where to write; ``default_transcript_path(recording)`` when omitted.
     report_progress
         Called with a short message before each track is transcribed and before the transcript is written.
+    limit_whisper_time
+        Whether each whisper.cpp run is ended once it has taken four times the length of its audio, and at least 30
+        minutes (``whisper_time_limit.py``). The automatic transcription sets it: transcripts are made one at a time,
+        so a hung run would hold up every later one. Without it, a run has no limit.
 
     Returns
     -------
@@ -487,7 +565,8 @@ def transcribe_recording(
     ------
     TranscriptionError
         If the file is duotape's listening copy (its ``.mka`` is beside it), a tool or model is missing, the layout
-        is unsupported, or a step fails.
+        is unsupported, a step fails, or whisper.cpp is still working at its time limit. The work folder is removed
+        all the same, and a whisper.cpp stopped at its limit is reaped before it is.
     """
     if is_listening_copy(recording):
         lossless_recording = recording.with_name(f"{recording.name.removesuffix(LISTENING_COPY_SUFFIX)}.mka")
@@ -509,9 +588,12 @@ def transcribe_recording(
             report_progress(f"transcribing {track.label} ({track_position} of {track_count})…")
             wav_path = work_dir / f"track{track_number}.wav"
             extract_speaker_audio(recording, track, wav_path)
+            audio_duration_s = _read_speaker_audio_duration_s(wav_path, track)
+            time_limit_s = whisper_time_limit_s(audio_duration_s) if limit_whisper_time else None
             json_path = run_whisper(
-                settings.transcriber, model_path, wav_path, language, work_dir / f"track{track_number}"
-            )
+                settings.transcriber, model_path, wav_path, language, work_dir / f"track{track_number}",
+                audio_duration_s=audio_duration_s, time_limit_s=time_limit_s,
+            )  # fmt: skip
             all_segments.extend(read_whisper_segments(json_path, track.label))
     report_progress("writing the transcript…")
     marked_segments = mark_speaker_bleed(all_segments, settings.my_label, settings.their_label)

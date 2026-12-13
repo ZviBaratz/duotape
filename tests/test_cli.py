@@ -56,6 +56,12 @@ from duotape.transcription import TranscriptionError
 from duotape.transcription_job import TranscriptionJob, launch_transcription_unit, write_transcription_job
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, read_live_phases
 from fake_desktop_tools import NO_GNOME_ENV_VAR, TrialDesktop, read_duotape_shortcut_key, set_custom_list
+from whisper_fakes import (
+    WhisperRunNotes,
+    fake_the_steps_before_whisper,
+    whisper_that_finishes,
+    whisper_that_reaches_its_limit,
+)
 
 LAUNCHER = Path("/opt/duotape/bin/duotape")
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -1254,7 +1260,8 @@ def test_a_job_prints_no_progress(paths: RuntimePaths, tmp_path: Path, monkeypat
 
     monkeypatch.setattr("duotape.transcription.transcribe_recording", transcribe)
     assert main(["transcribe", "--job", str(job_file)], FakeSystem(paths).dependencies()) == 0
-    assert options_received == [{}]
+    # No report_progress: only the time limit on whisper.cpp, which a job has and a terminal transcription has not.
+    assert options_received == [{"limit_whisper_time": True}]
 
 
 @pytest.mark.parametrize("command_line", [["setup-obs"], ["transcribe", "x.mka"]])
@@ -2606,6 +2613,54 @@ def test_a_failed_unit_transcription_clears_its_mark_and_says_so(
     assert main(unit_transcription_command_line(paths, recording), dependencies) == 1
     assert system.notifications == ["Transcription failed"]
     assert attempts_at_the_notice == [None]
+
+
+TEN_MINUTES_S = 10 * 60
+FORTY_MINUTES_S = 40 * 60
+TEN_MINUTE_STOP_MESSAGE = (
+    "whisper.cpp was still working after 40 minutes on 10 minutes of audio, so it was stopped. "
+    "To try again without a time limit, run duotape transcribe on the recording."
+)
+
+
+def test_a_unit_transcription_stopped_at_its_time_limit_is_reported_and_not_tried_again(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A hung whisper.cpp would hold up every later transcript, since they are made one at a time.
+    recording = make_dated_recording(tmp_path)
+    mark_due(recording, DueKind.TRANSCRIPT)
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {"Me": TEN_MINUTES_S, "Them": TEN_MINUTES_S})
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr("duotape.transcription.run_with_time_limit", whisper_that_reaches_its_limit(noted_runs))
+    monkeypatch.setattr("duotape.cli._wait_for_call_end", lambda *_arguments: 0.0)
+    system = FakeSystem(paths)
+    notification_bodies: list[str] = []
+    dependencies = system.dependencies()
+
+    def notify_and_note(summary: str, body: str, *urgency: object, **options: object) -> None:
+        notification_bodies.append(body)
+        system.record_notification(summary, body, *urgency, **options)
+
+    dependencies.notify = notify_and_note
+    assert main(unit_transcription_command_line(paths, recording), dependencies) == 1
+    assert [time_limit_s for _command, time_limit_s in noted_runs] == [FORTY_MINUTES_S]
+    assert system.notifications == ["Transcription failed"]
+    assert notification_bodies == [TEN_MINUTE_STOP_MESSAGE]
+    # Not tried again: its mark is gone, so no catch-up starts it.
+    assert attempts_on(recording, DueKind.TRANSCRIPT) is None
+    # Its work folder, with the copy of the meeting's audio, went with it.
+    assert sorted(entry.name for entry in recording.parent.iterdir()) == [recording.name]
+
+
+def test_a_transcription_typed_in_a_terminal_runs_whisper_without_a_time_limit(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = make_dated_recording(tmp_path)
+    fake_the_steps_before_whisper(monkeypatch, tmp_path / "model.bin", {"Me": TEN_MINUTES_S, "Them": TEN_MINUTES_S})
+    noted_runs: WhisperRunNotes = []
+    monkeypatch.setattr("duotape.transcription.run_with_time_limit", whisper_that_finishes(noted_runs))
+    assert main(["transcribe", str(recording)], FakeSystem(paths).dependencies()) == 0
+    assert [time_limit_s for _command, time_limit_s in noted_runs] == [None, None]
 
 
 # Where a stop signal finds the transcription unit, and the attempts its mark holds then.

@@ -19,6 +19,7 @@ from duotape import transcription
 from duotape.config import Settings
 from duotape.transcription import StreamInfo, TranscriptionError, default_transcript_path, transcribe_recording
 from duotape.transcription_work_folder import WORK_FOLDER_ATTEMPTS
+from whisper_fakes import write_silent_wav
 
 MEETING_NAME = "2026-12-05_1000_weekly-sync"
 WORK_FOLDER_PREFIX = ".transcribe-"
@@ -26,6 +27,8 @@ WORK_FOLDER_PREFIX = ".transcribe-"
 LEFTOVER_NAME = f"{WORK_FOLDER_PREFIX}killed_1"
 WORK_FOLDER_LOGGER = "duotape.transcription_work_folder"
 DIRECTORY_LOCK_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+# Each side's audio, as the fake ffmpeg writes it: its length only sets whisper.cpp's time limit.
+WAV_DURATION_S = 1.0
 
 
 def make_recording(tmp_path: Path) -> Path:
@@ -44,9 +47,11 @@ def fake_the_transcription_steps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
     def write_the_wav(_recording: Path, _track: object, wav_path: Path) -> None:
         used_work_folders.append(wav_path.parent)
-        wav_path.write_bytes(b"RIFF")  # fails, as ffmpeg would, when the work folder is gone
+        write_silent_wav(wav_path, WAV_DURATION_S)  # fails, as ffmpeg would, when the work folder is gone
 
-    def write_the_json(_transcriber: object, _model: Path, _wav: Path, _language: str, output_base: Path) -> Path:
+    def write_the_json(
+        _transcriber: object, _model: Path, _wav: Path, _language: str, output_base: Path, **_options: object
+    ) -> Path:
         json_path = output_base.with_suffix(".json")
         json_path.write_text('{"transcription": []}', encoding="utf-8")
         return json_path
@@ -314,7 +319,7 @@ def test_the_runs_own_work_folder_is_removed_when_it_fails(tmp_path: Path, monke
     recording = make_recording(tmp_path)
     used_work_folders = fake_the_transcription_steps(monkeypatch, tmp_path)
 
-    def fail_like_whisper(*_arguments: object) -> Path:
+    def fail_like_whisper(*_arguments: object, **_options: object) -> Path:
         raise TranscriptionError("whisper.cpp failed (exit 1): out of memory")
 
     monkeypatch.setattr(transcription, "run_whisper", fail_like_whisper)
@@ -333,7 +338,9 @@ def test_a_work_folder_gone_before_the_run_ends_leaves_the_runs_own_error_to_say
     recording = make_recording(tmp_path)
     fake_the_transcription_steps(monkeypatch, tmp_path)
 
-    def lose_the_work_folder_and_fail(_transcriber: object, _model: Path, wav_path: Path, *_arguments: object) -> Path:
+    def lose_the_work_folder_and_fail(
+        _transcriber: object, _model: Path, wav_path: Path, *_arguments: object, **_options: object
+    ) -> Path:
         shutil.rmtree(wav_path.parent)
         raise TranscriptionError("whisper.cpp failed (exit 2): cannot open track0.wav")
 
@@ -351,8 +358,8 @@ def test_a_meeting_folder_moved_during_the_run_has_its_work_folder_removed_where
     moved_meeting_folder = recording.parent.with_name("2026-12-05_1000_renamed-by-hand")
     write_the_json = transcription.run_whisper
 
-    def write_the_json_then_move_the_meeting_folder(*arguments: object) -> Path:
-        json_path = write_the_json(*arguments)
+    def write_the_json_then_move_the_meeting_folder(*arguments: object, **options: object) -> Path:
+        json_path = write_the_json(*arguments, **options)
         recording.parent.rename(moved_meeting_folder)
         return json_path
 
