@@ -35,7 +35,14 @@ from duotape.obs_setup import (
 )
 from duotape.obs_tray_window import show_obs_unit_window
 from duotape.runtime_paths import RuntimePaths
-from duotape.systemd_units import OBS_UNIT, signal_unit, start_transient_unit, stop_unit, unit_active_state
+from duotape.systemd_units import (
+    OBS_UNIT,
+    is_unit_loaded,
+    signal_unit,
+    start_transient_unit,
+    stop_unit,
+    unit_active_state,
+)
 
 LOGGER = logging.getLogger(__name__)
 OBS_READY_TIMEOUT_S = 20
@@ -133,7 +140,7 @@ class ObsBackend:
         Time sources (replaced in tests): a monotonic clock for timeouts, and epoch seconds for the heartbeat.
     is_obs_running, installation_problem, setup_complete, install_script
         Preflight checks and the script installer (replaced in tests).
-    start_unit, stop_unit, signal_unit, unit_state
+    start_unit, stop_unit, signal_unit, unit_state, is_unit_loaded
         systemd unit control (replaced in tests).
     show_window
         Shows OBS's window if it is hidden in the tray; returns whether it did (replaced in tests).
@@ -162,6 +169,7 @@ class ObsBackend:
         stop_unit: Callable[..., None] = stop_unit,
         signal_unit: Callable[[str, signal.Signals], None] = signal_unit,
         unit_state: Callable[[str], str] = unit_active_state,
+        is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
         show_window: Callable[[], bool] = show_obs_unit_window,
         close_leftover_obs: Callable[[], bool] | None = None,
         environment: Mapping[str, str] | None = None,
@@ -181,6 +189,7 @@ class ObsBackend:
         self._stop_unit = stop_unit
         self._signal_unit = signal_unit
         self._unit_state = unit_state
+        self._is_unit_loaded = is_unit_loaded
         self._show_window = show_window
         self._close_leftover_obs = (
             close_leftover_obs
@@ -404,20 +413,32 @@ class ObsBackend:
     def _wait_until_obs_unit_stops(self, deadline_s: float) -> bool:
         """Poll until systemd reports the OBS unit as stopped; return whether it did by the deadline."""
         while self._clock() < deadline_s:
-            if self.has_obs_unit_stopped():
+            if self._has_obs_unit_stopped():
                 return True
             self._sleep(POLL_INTERVAL_S)
         return False
 
-    def has_obs_unit_stopped(self) -> bool:
-        """Return whether systemd reports the OBS unit as stopped; a failed query reads as "not yet".
-
-        The unit holds only the OBS duotape launched, so an OBS the user opened never answers it. Besides the waits
-        here, the end of a recording asks it of an OBS the start gave up on and could not close: one that exited later
-        in the meeting has stopped writing (``obs_stop.has_the_given_up_obs_stopped_writing_this_recording``).
-        """
+    def _has_obs_unit_stopped(self) -> bool:
+        """Return whether systemd reports the OBS unit as stopped; a failed query reads as "not yet"."""
         try:
             return self._unit_state(OBS_UNIT) in STOPPED_UNIT_STATES
         except RuntimeError as err:
             LOGGER.warning("could not ask whether OBS has exited: %s", err)
             return False
+
+    def has_obs_left_its_unit(self) -> bool:
+        """Return whether nothing runs in duotape's OBS unit any more; a failed query reads as "not left".
+
+        The unit is started with ``--collect``, so systemd unloads it only once it has stopped and nothing runs in it.
+        Its state is no answer: systemd gives up a stop it cannot finish (it never sends SIGKILL), so the unit reads
+        "failed" while OBS still runs in it (``obs_leftover``). The unit holds only the OBS duotape launched, so an OBS
+        the user opened never answers. The end of a recording asks it of an OBS the start gave up on and could not
+        close: one that exited later in the meeting writes nothing more
+        (``obs_stop.has_the_given_up_obs_stopped_writing_this_recording``).
+        """
+        try:
+            is_obs_unit_loaded = self._is_unit_loaded(OBS_UNIT)
+        except RuntimeError as err:
+            LOGGER.warning("could not ask whether OBS has left its unit: %s", err)
+            return False
+        return not is_obs_unit_loaded

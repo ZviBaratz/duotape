@@ -142,6 +142,7 @@ def make_backend(
     installation_problem: str | None = None,
     is_obs_running: Callable[[], bool] | None = None,
     close_leftover_obs: Callable[[], bool] = lambda: True,
+    is_unit_loaded: Callable[[str], bool] = lambda _unit: True,
 ):
     paths = RuntimePaths(tmp_path)
     paths.obs_dir.mkdir(parents=True, exist_ok=True)
@@ -162,6 +163,7 @@ def make_backend(
         stop_unit=units.stop,
         signal_unit=lambda unit, signal_to_send: units.signal(unit, signal_to_send),
         unit_state=units.state,
+        is_unit_loaded=is_unit_loaded,
         show_window=show_window,
         close_leftover_obs=close_leftover_obs,
         environment={},
@@ -326,22 +328,28 @@ def test_shutdown_reports_obs_as_open_when_the_state_query_keeps_failing(tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("unit_state", "has_stopped"),
-    [("active", False), ("deactivating", False), ("inactive", True), ("failed", True)],
+    ("unit_state", "is_unit_loaded", "has_left"),
+    [("failed", True, False), ("active", True, False), ("inactive", False, True)],
+    ids=["failed-but-still-loaded", "running", "unloaded"],
 )
-def test_whether_obs_unit_has_stopped_is_asked_of_systemd(tmp_path: Path, unit_state: str, has_stopped: bool) -> None:
-    # The end of a recording asks it of an OBS the start gave up on: an exit later in the meeting counts as one.
-    backend, _script, units = make_backend(tmp_path)
+def test_obs_has_left_its_unit_only_once_systemd_unloaded_it(
+    tmp_path: Path, unit_state: str, is_unit_loaded: bool, has_left: bool
+) -> None:
+    # systemd gives up a stop it cannot finish (it never sends SIGKILL), so the unit reads "failed" while OBS still
+    # runs in it: only an unloaded unit (it is started with --collect) holds nothing any more.
+    backend, _script, units = make_backend(tmp_path, is_unit_loaded=lambda _unit: is_unit_loaded)
     units.scripted_states = [unit_state]
-    assert backend.has_obs_unit_stopped() is has_stopped
+    assert backend.has_obs_left_its_unit() is has_left
 
 
-def test_a_failed_query_of_obs_unit_reads_as_not_yet_stopped(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    backend, _script, units = make_backend(tmp_path)
-    units.scripted_states = [systemctl_timeout()]
+def test_a_failed_query_reads_as_obs_not_having_left_its_unit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    def is_unit_loaded_that_times_out(_unit: str) -> bool:
+        raise systemctl_timeout()
+
+    backend, _script, _units = make_backend(tmp_path, is_unit_loaded=is_unit_loaded_that_times_out)
     with caplog.at_level(logging.WARNING):
-        assert backend.has_obs_unit_stopped() is False
-    assert "could not ask whether OBS has exited" in caplog.text
+        assert backend.has_obs_left_its_unit() is False
+    assert "could not ask whether OBS has left its unit" in caplog.text
 
 
 def test_stop_recording_returns_none_when_the_command_cannot_be_written(tmp_path: Path) -> None:

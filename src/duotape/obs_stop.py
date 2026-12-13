@@ -4,7 +4,7 @@ The save path (``Session._stop_video``, and ``Session._collect_the_late_video`` 
 a discard share the sentences and the test of a confirmed stop. A discard never moves or copies the video: it is
 deleted where OBS wrote it once OBS has stopped (it handed the video back, its fresh report says it stopped, or it
 exited), and only named while OBS may still be writing it. An OBS the start gave up on and could not close has also
-stopped writing this recording once its unit has stopped, or while someone records in it by hand
+stopped writing this recording once it has left its unit, or while someone records in it by hand
 (``has_the_given_up_obs_stopped_writing_this_recording``): the save and the discard then say nothing of it. Nothing
 here moves, copies or deletes a file; ``discard.delete_recording_files`` deletes what this module decides.
 """
@@ -38,10 +38,10 @@ class ObsReport(Protocol):
 
 
 class ObsReportAndUnit(ObsReport, Protocol):
-    """An OBS backend's report, and what systemd says of duotape's OBS unit: what the end asks of a given-up OBS."""
+    """An OBS backend's report, and whether OBS has left duotape's unit: what the end asks of a given-up OBS."""
 
-    def has_obs_unit_stopped(self) -> bool:
-        """Return whether systemd reports duotape's OBS unit as stopped; a failed query reads as "not yet"."""
+    def has_obs_left_its_unit(self) -> bool:
+        """Return whether nothing runs in duotape's OBS unit any more; a failed query reads as "not left"."""
 
 
 class ObsToClose(ObsReportAndUnit, Protocol):
@@ -191,9 +191,9 @@ class GivenUpObs:
     ----------
     has_exited
         Whether OBS exited when the start closed it: what ``shutdown()`` returned then.
-    report
+    obs
         Its backend. Asked again at the end only when OBS did not exit, and only whether it has stopped writing this
-        recording and what to say of it: whether its unit has stopped, and its report, never for a file name.
+        recording and what to say of it: whether it has left its unit, and its report, never for a file name.
     video_at_close
         This recording's video as the report read just after the start closed OBS named it; or None. A discard
         deletes it once OBS has stopped writing it (``has_the_given_up_obs_stopped_writing_this_recording``), and
@@ -201,17 +201,16 @@ class GivenUpObs:
     """
 
     has_exited: bool
-    report: ObsReportAndUnit
+    obs: ObsReportAndUnit
     video_at_close: Path | None = None
 
     @property
-    def has_a_video_to_delete(self) -> bool:
-        """Whether a discard is sure to delete a video of this OBS: one it named as it exited.
+    def has_noted_a_video(self) -> bool:
+        """Whether a discard may delete a video of this OBS: one its report named just after the start closed it.
 
-        A video noted by an OBS that did not exit is deleted too if, by the end, that OBS has stopped writing it; that
-        is known only at the end.
+        It is deleted after an exit then, or once OBS has stopped writing it by the end; otherwise it is only named.
         """
-        return self.has_exited and self.video_at_close is not None
+        return self.video_at_close is not None
 
 
 def has_the_given_up_obs_stopped_writing_this_recording(
@@ -219,12 +218,12 @@ def has_the_given_up_obs_stopped_writing_this_recording(
 ) -> bool:
     """Return whether an OBS the start gave up on, and that did not exit then, writes nothing more of this recording.
 
-    Asked in this order. Systemd reports duotape's OBS unit as stopped: OBS exited later in the meeting, which its
-    report cannot tell once nothing refreshes it; the unit holds only duotape's OBS, so an OBS of the user's own never
-    answers. Or a fresh report says someone records by hand: OBS records one thing at a time, so duotape's clip is
-    finished, and the OBS refreshing the report may be the user's own. Either way the end says nothing of that OBS, and
-    a discard deletes the clip noted as the start closed OBS. A fresh report that OBS stopped is not enough: that OBS
-    is still open, which the end says.
+    Asked in this order. OBS has left duotape's unit (``ObsBackend.has_obs_left_its_unit``): it exited later in the
+    meeting, which its report cannot tell once nothing refreshes it; the unit holds only duotape's OBS, so an OBS of
+    the user's own never answers. Or a fresh report says someone records by hand: OBS records one thing at a time, so
+    duotape's clip is finished, and the OBS refreshing the report may be the user's own. Either way the end says
+    nothing of that OBS, and a discard deletes the clip noted as the start closed OBS. A fresh report that OBS stopped
+    is not enough: that OBS is still open, which the end says.
 
     Parameters
     ----------
@@ -238,9 +237,9 @@ def has_the_given_up_obs_stopped_writing_this_recording(
     Returns
     -------
     bool
-        Whether its unit has stopped, or a recording started by hand runs.
+        Whether it has left its unit, or a recording started by hand runs.
     """
-    if obs.has_obs_unit_stopped():
+    if obs.has_obs_left_its_unit():
         return True
     return is_a_recording_started_by_hand(state, now)
 
@@ -264,7 +263,7 @@ def close_a_given_up_obs(obs: ObsToClose, *, started_at: str) -> GivenUpObs:
     # Read once, now, whether or not OBS exited: after an exit this is its last report, and any later one may be
     # another OBS's, such as one the user records the screen in by hand.
     video_at_close = this_recordings_video(obs.read_state(), started_at)
-    return GivenUpObs(has_exited=has_exited, report=obs, video_at_close=video_at_close)
+    return GivenUpObs(has_exited=has_exited, obs=obs, video_at_close=video_at_close)
 
 
 def stop_obs_for_a_discard(
@@ -319,11 +318,11 @@ def find_the_video_of_a_given_up_obs(
 
     OBS may have begun recording after the start stopped waiting, so a short video may be on disk. Its report from the
     give-up said it had not begun, which says nothing about a recording that began after; and a fresh report of a stop
-    may be another OBS's. So only OBS's exit when the start closed it, or, for an OBS that did not exit, its unit
-    stopped since or a recording by hand running in it now (``has_the_given_up_obs_stopped_writing_this_recording``),
-    confirms that it writes nothing more of this recording. The video is the one noted as the start closed OBS,
-    deleted once OBS writes nothing more and otherwise only named. Only for an OBS that did not exit is the report read
-    again, once, and only for that question: by now it may name a recording the user made by hand.
+    may be another OBS's. So only these confirm that it writes nothing more of this recording: its exit when the start
+    closed it or, for an OBS that did not exit then, that it has left its unit since or that someone records in it by
+    hand now (``has_the_given_up_obs_stopped_writing_this_recording``). The video is the one noted as the start closed
+    OBS, deleted once OBS writes nothing more and otherwise only named. Only for an OBS that did not exit is the report
+    read again, once, and only for that question: by now it may name a recording the user made by hand.
 
     Parameters
     ----------
@@ -339,10 +338,10 @@ def find_the_video_of_a_given_up_obs(
     VideoToDiscard
         What ``decide_the_video_to_discard`` decides; never nothing, since a video may exist.
     """
-    report = given_up_obs.report
+    obs = given_up_obs.obs
     # ``or`` keeps an OBS that exited from being asked anything more: any later report may be another OBS's.
     has_stopped_writing = given_up_obs.has_exited or has_the_given_up_obs_stopped_writing_this_recording(
-        report, report.read_state(), now
+        obs, obs.read_state(), now
     )
     return decide_the_video_to_discard(
         given_up_obs.video_at_close,

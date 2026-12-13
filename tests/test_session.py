@@ -2936,14 +2936,15 @@ def test_a_discard_finds_the_video_of_an_obs_that_began_too_late(
 
 @pytest.mark.parametrize(
     ("reports_its_video", "exits", "names_the_video"),
-    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+    [(True, True, True), (True, False, True), (False, True, False), (False, False, False)],
     ids=["names-it-and-exits", "names-it-and-stays-open", "names-nothing-and-exits", "names-nothing-and-stays-open"],
 )
-def test_the_question_after_a_late_obs_start_names_the_video_only_when_it_can_be_deleted(
+def test_the_question_after_a_late_obs_start_names_the_video_whenever_obs_named_one(
     paths, settings, laptop_graph, tmp_path, reports_its_video, exits, names_the_video
 ) -> None:
-    # The recording went on as audio only, but OBS may have begun after the start gave it up. Its video is deleted only
-    # when OBS exited and named it then; an OBS that stayed open may still be writing it, so the end only names it.
+    # The recording went on as audio only, but OBS may have begun after the start gave it up. The question must never
+    # name less than is deleted: the video OBS named as the start closed it is deleted after an exit, and also, for an
+    # OBS that stayed open, once it has stopped writing it by the end, which the question cannot know yet.
     supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=reports_its_video, exits=exits)
     supervisor.start()
@@ -3534,67 +3535,67 @@ def test_a_discard_deletes_the_late_video_of_a_given_up_obs_while_a_recording_by
 ONE_MINUTE_S = 60
 
 
-def obs_exits_later_in_the_meeting(dependencies, *, has_unit_stopped: bool) -> None:
+def obs_exits_later_in_the_meeting(dependencies, *, has_left_its_unit: bool) -> None:
     """Make the given-up OBS's last report say it stopped, a minute before the end, too old to confirm the stop.
 
     Parameters
     ----------
     dependencies
         The session's fake dependencies, whose first OBS backend is the given-up OBS.
-    has_unit_stopped
-        Whether systemd says duotape's OBS unit has stopped: OBS exited later in the meeting, and nothing refreshes its
-        report. When False, OBS still runs and its control script fell silent.
+    has_left_its_unit
+        Whether OBS has left duotape's unit: it exited later in the meeting, and nothing refreshes its report. When
+        False, OBS still runs in the unit (which may read "failed") and its control script fell silent.
     """
     obs = dependencies.backends[0]
     written_a_minute_before_the_end = int(FIXED_NOW.timestamp()) - ONE_MINUTE_S
     obs.state = dataclasses.replace(obs.state, recording=False, written_at=written_a_minute_before_the_end)
-    obs.has_unit_stopped = has_unit_stopped
+    obs.has_left_its_unit = has_left_its_unit
 
 
 LATE_OBS_ENDS = pytest.mark.parametrize(
-    ("reports_its_video", "has_unit_stopped"),
+    ("reports_its_video", "has_left_its_unit"),
     [(True, True), (False, True), (True, False), (False, False)],
     ids=[
-        "names-it-unit-stopped",
-        "names-nothing-unit-stopped",
-        "names-it-unit-running",
-        "names-nothing-unit-running",
+        "names-it-left-its-unit",
+        "names-nothing-left-its-unit",
+        "names-it-still-in-its-unit",
+        "names-nothing-still-in-its-unit",
     ],
 )
 
 
 @LATE_OBS_ENDS
-def test_a_save_says_nothing_of_a_given_up_obs_whose_unit_stopped_later_in_the_meeting(
-    paths, settings, laptop_graph, tmp_path, reports_its_video, has_unit_stopped
+def test_a_save_says_nothing_of_a_given_up_obs_that_left_its_unit_later_in_the_meeting(
+    paths, settings, laptop_graph, tmp_path, reports_its_video, has_left_its_unit
 ) -> None:
     # OBS did not exit as the start closed it, but has since: its report is old because nothing refreshes it. Only
-    # while its unit still runs is it said to be recording, as before.
+    # while it is still in its unit is it said to be recording, as before.
     supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=reports_its_video, exits=False)
     supervisor.start()
-    obs_exits_later_in_the_meeting(dependencies, has_unit_stopped=has_unit_stopped)
+    obs_exits_later_in_the_meeting(dependencies, has_left_its_unit=has_left_its_unit)
     supervisor.stop()
     status = read_status(paths.status_file)
     assert status is not None and status.phase is SessionPhase.SAVED
-    assert status.warnings == ([] if has_unit_stopped else [OBS_MAY_BE_RECORDING_SENTENCE])
+    assert status.warnings == ([] if has_left_its_unit else [OBS_MAY_BE_RECORDING_SENTENCE])
     assert meeting_video_of(Path(status.folder)).exists() is reports_its_video
 
 
 @LATE_OBS_ENDS
-def test_a_discard_deletes_the_video_of_a_given_up_obs_whose_unit_stopped_later_in_the_meeting(
-    paths, settings, laptop_graph, tmp_path, reports_its_video, has_unit_stopped
+def test_a_discard_deletes_the_video_of_a_given_up_obs_that_left_its_unit_later_in_the_meeting(
+    paths, settings, laptop_graph, tmp_path, reports_its_video, has_left_its_unit
 ) -> None:
-    # A stopped unit is an exit: the clip noted as the start closed OBS is deleted, and with none noted the end only
-    # says where to look. While the unit still runs, the end says what it said before.
+    # Leaving its unit is an exit: the clip noted as the start closed OBS is deleted, and with none noted the end
+    # only says where to look. While OBS is still in its unit, the end says what it said before.
     supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=reports_its_video, exits=False)
     supervisor.start()
-    obs_exits_later_in_the_meeting(dependencies, has_unit_stopped=has_unit_stopped)
+    obs_exits_later_in_the_meeting(dependencies, has_left_its_unit=has_left_its_unit)
     discard_from_the_tray(supervisor, dependencies)
     supervisor.stop()
     video = dependencies.backends[0].recording_file
     no_video_sentence = f"No video file was found; look in {settings.recordings_dir}."
-    if has_unit_stopped:
+    if has_left_its_unit:
         expected_items_left = [] if reports_its_video else [no_video_sentence]
     else:
         expected_items_left = items_left_by_a_late_obs(
@@ -3602,7 +3603,7 @@ def test_a_discard_deletes_the_video_of_a_given_up_obs_whose_unit_stopped_later_
         )
     status = read_status(paths.status_file)
     assert status is not None and status.warnings == expected_items_left
-    is_video_deleted = has_unit_stopped and reports_its_video
+    is_video_deleted = has_left_its_unit and reports_its_video
     assert video.exists() is not is_video_deleted
 
 
