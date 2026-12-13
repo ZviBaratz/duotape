@@ -112,6 +112,53 @@ def test_a_refused_transcription_unit_leaves_no_job_file(paths: RuntimePaths) ->
     assert list(paths.root.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "failure_to_start",
+    [FileNotFoundError("systemd-run"), PermissionError("systemd-run"), KeyboardInterrupt()],
+    ids=["command-cannot-run", "permission-denied", "interrupt"],
+)
+def test_a_unit_that_fails_to_start_in_any_way_leaves_no_job_file(
+    paths: RuntimePaths, failure_to_start: BaseException
+) -> None:
+    def fail_to_start(_unit: str, _command: list[str], **_options: object) -> None:
+        raise failure_to_start
+
+    with pytest.raises(type(failure_to_start)) as raised:
+        launch_transcription_unit(
+            RECORDING,
+            "de",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=fail_to_start,
+            is_unit_loaded=NO_UNIT_LOADED,
+        )
+    assert raised.value is failure_to_start
+    assert list(paths.root.iterdir()) == []
+
+
+def test_an_interrupt_while_the_unit_is_named_leaves_no_job_file(paths: RuntimePaths) -> None:
+    # RECORDING's folder does not exist, so the unit is named after the time, which is where the interrupt comes.
+    interrupt = KeyboardInterrupt()
+
+    def interrupt_the_clock() -> float:
+        raise interrupt
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        launch_transcription_unit(
+            RECORDING,
+            "de",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=FakeUnitStarter(),
+            is_unit_loaded=NO_UNIT_LOADED,
+            wall_clock=interrupt_the_clock,
+        )
+    assert raised.value is interrupt
+    assert list(paths.root.iterdir()) == []
+
+
 def make_recording(parent: Path, folder_name: str = "2026-11-26_1000_board-call") -> Path:
     folder = parent / folder_name
     folder.mkdir(mode=0o700)
