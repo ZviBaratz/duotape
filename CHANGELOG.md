@@ -29,8 +29,8 @@ command line or the configuration, and says so here.
 
 ### Fixed
 
-- A transcription that fails to start no longer leaves its job file, which names the meeting, behind in the runtime
-  folder (`$XDG_RUNTIME_DIR/duotape/`) (#27).
+- A transcription that could not start because systemd-run could not be run, or because it was interrupted, no longer
+  leaves its job file, which names the meeting, behind in the runtime folder (`$XDG_RUNTIME_DIR/duotape/`) (#27).
 - The tray icon no longer stays hidden when the last recording's folder cannot be looked at: inside a folder that
   cannot be opened, or on a network folder whose connection dropped (Python 3.11 to 3.13).
 - The tray app's idle icon no longer shows beside the recording's red one for up to 30 s when systemd was slow to

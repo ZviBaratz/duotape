@@ -137,6 +137,28 @@ def test_a_unit_that_fails_to_start_in_any_way_leaves_no_job_file(
     assert list(paths.root.iterdir()) == []
 
 
+def test_an_interrupt_while_the_unit_is_named_leaves_no_job_file(paths: RuntimePaths) -> None:
+    # RECORDING's folder does not exist, so the unit is named after the time, which is where the interrupt comes.
+    interrupt = KeyboardInterrupt()
+
+    def interrupt_the_clock() -> float:
+        raise interrupt
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        launch_transcription_unit(
+            RECORDING,
+            "de",
+            paths=paths,
+            launcher=LAUNCHER,
+            environment={},
+            start_unit=FakeUnitStarter(),
+            is_unit_loaded=NO_UNIT_LOADED,
+            wall_clock=interrupt_the_clock,
+        )
+    assert raised.value is interrupt
+    assert list(paths.root.iterdir()) == []
+
+
 def make_recording(parent: Path, folder_name: str = "2026-11-26_1000_board-call") -> Path:
     folder = parent / folder_name
     folder.mkdir(mode=0o700)
