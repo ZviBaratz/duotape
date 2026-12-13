@@ -35,7 +35,14 @@ from duotape.obs_setup import (
 )
 from duotape.obs_tray_window import show_obs_unit_window
 from duotape.runtime_paths import RuntimePaths
-from duotape.systemd_units import OBS_UNIT, signal_unit, start_transient_unit, stop_unit, unit_active_state
+from duotape.systemd_units import (
+    OBS_UNIT,
+    is_unit_gone,
+    signal_unit,
+    start_transient_unit,
+    stop_unit,
+    unit_active_state,
+)
 
 LOGGER = logging.getLogger(__name__)
 OBS_READY_TIMEOUT_S = 20
@@ -133,7 +140,7 @@ class ObsBackend:
         Time sources (replaced in tests): a monotonic clock for timeouts, and epoch seconds for the heartbeat.
     is_obs_running, installation_problem, setup_complete, install_script
         Preflight checks and the script installer (replaced in tests).
-    start_unit, stop_unit, signal_unit, unit_state
+    start_unit, stop_unit, signal_unit, unit_state, is_unit_gone
         systemd unit control (replaced in tests).
     show_window
         Shows OBS's window if it is hidden in the tray; returns whether it did (replaced in tests).
@@ -162,6 +169,7 @@ class ObsBackend:
         stop_unit: Callable[..., None] = stop_unit,
         signal_unit: Callable[[str, signal.Signals], None] = signal_unit,
         unit_state: Callable[[str], str] = unit_active_state,
+        is_unit_gone: Callable[[str], bool] = is_unit_gone,
         show_window: Callable[[], bool] = show_obs_unit_window,
         close_leftover_obs: Callable[[], bool] | None = None,
         environment: Mapping[str, str] | None = None,
@@ -181,6 +189,7 @@ class ObsBackend:
         self._stop_unit = stop_unit
         self._signal_unit = signal_unit
         self._unit_state = unit_state
+        self._is_unit_gone = is_unit_gone
         self._show_window = show_window
         self._close_leftover_obs = (
             close_leftover_obs
@@ -415,4 +424,21 @@ class ObsBackend:
             return self._unit_state(OBS_UNIT) in STOPPED_UNIT_STATES
         except RuntimeError as err:
             LOGGER.warning("could not ask whether OBS has exited: %s", err)
+            return False
+
+    def has_obs_left_its_unit(self) -> bool:
+        """Return whether nothing runs in duotape's OBS unit any more; a failed query reads as "not left".
+
+        The unit is started with ``--collect``, so systemd unloads it only once it has stopped and nothing runs in it,
+        and then reports it as not found (``systemd_units.is_unit_gone``). Its ActiveState is no answer: systemd gives
+        up a stop it cannot finish (it never sends SIGKILL), so the unit reads "failed" while OBS still runs in it
+        (``obs_leftover``). The unit holds only the OBS duotape launched, so an OBS the user opened never answers. The
+        end of a recording asks it of an OBS the start gave up on and could not close: one that exited later in the
+        meeting writes nothing more (``obs_stop.has_the_given_up_obs_stopped_writing_this_recording``).
+        """
+        try:
+            return self._is_unit_gone(OBS_UNIT)
+        except (RuntimeError, OSError) as err:
+            # Not knowing must never read as an exit: the end would then say nothing of an OBS still open.
+            LOGGER.warning("could not ask whether OBS has left its unit: %s", err)
             return False

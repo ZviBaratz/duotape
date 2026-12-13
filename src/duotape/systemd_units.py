@@ -71,6 +71,8 @@ ACTIVE_STATE = "active"
 ACTIVATING_STATE = "activating"
 DEACTIVATING_STATE = "deactivating"
 LOADED_STATE = "loaded"
+# The LoadState systemd reports for a unit it does not hold: never started, or unloaded once nothing ran in it.
+NOT_FOUND_STATE = "not-found"
 # systemd-run before 254 rejects this option, which every unit is started with.
 EXPAND_ENVIRONMENT_OPTION = "--expand-environment"
 # What ``systemctl is-system-running`` prints while a manager heads for its end: the system manager's power-off or
@@ -316,6 +318,33 @@ def is_unit_loaded(unit: str) -> bool:
     """
     completed = _run_systemctl(show_unit_property_command(unit, "LoadState"))
     return completed.stdout.strip() == LOADED_STATE
+
+
+def is_unit_gone(unit: str) -> bool:
+    """Return whether systemd says plainly that it no longer holds a unit; only an answer it gave counts.
+
+    A unit started with ``--collect`` is unloaded once it has stopped and nothing runs in it. Unlike
+    ``is_unit_loaded``, a systemctl that fails (the bus or the manager is gone) never reads as an answer: it raises.
+
+    Parameters
+    ----------
+    unit
+        The unit name (without ``.service``).
+
+    Returns
+    -------
+    bool
+        True only when systemctl succeeds and the unit's LoadState is ``not-found``; False for any other LoadState.
+
+    Raises
+    ------
+    UnitError
+        If systemctl exits with an error, cannot be run, or does not answer in time.
+    """
+    completed = _run_systemctl(show_unit_property_command(unit, "LoadState"))
+    if completed.returncode != 0:
+        raise UnitError(f"could not ask whether {unit} is gone: {completed.stderr.strip()}")
+    return completed.stdout.strip() == NOT_FOUND_STATE
 
 
 def job_unit_name(
