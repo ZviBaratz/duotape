@@ -14,6 +14,10 @@ session's status. Only a video session's OBS is stopped and its video located: a
 session's. Any OBS opened on duotape's scene collection runs the control script, so in an audio-only session the
 report can be from an OBS someone opened by hand: it is read only to tell that such an OBS records now. A report OBS
 no longer refreshes is from an OBS that is gone, and is not waited for.
+
+An audio-only session whose start asked OBS to record and then gave it up may have a late clip: the seconds OBS
+recorded after the start stopped waiting. The supervisor writes its name to the status as it closes that OBS, and
+``collect`` renames that one file into the meeting folder. A crashed discard leaves it where it is.
 """
 
 from __future__ import annotations
@@ -137,19 +141,26 @@ class CrashedVideo:
     def collect(self, status: SessionStatus) -> CollectedVideo:
         """Stop the session's OBS recording, and move its video into the meeting folder.
 
+        An audio-only session whose start gave OBS up may still have a late clip, which its status names
+        (``late_video_file``): it is renamed into the meeting folder, as a video session's video is, if it still
+        exists. OBS's report is never read for it (``_collect_the_late_clip``).
+
         Parameters
         ----------
         status
-            The crashed session's status: its mode, start time and meeting folder.
+            The crashed session's status: its mode, start time and meeting folder, and any late clip.
 
         Returns
         -------
         CollectedVideo
             Where the video was left, when it is not in the meeting folder. Empty for a video moved into the meeting
-            folder, for an audio-only session, for a session without a meeting folder, for a recording someone started
-            by hand that is still running, and for a file older than the session. A file that a rename cannot bring
-            into the meeting folder (on another filesystem, say) is named where it is.
+            folder, for an audio-only session without a late clip, for a late clip deleted since, for a session
+            without a meeting folder, for a recording someone started by hand that is still running, and for a file
+            older than the session. A file that a rename cannot bring into the meeting folder (on another filesystem,
+            say) is named where it is.
         """
+        if status.mode != VIDEO_MODE and status.folder and status.late_video_file:
+            return self._collect_the_late_clip(status)
         located_video = self.stop_and_locate(status)
         if located_video.file is None:
             return CollectedVideo()
@@ -160,6 +171,35 @@ class CrashedVideo:
         collected_file = rename_video_into_meeting_folder(located_video.file, Path(status.folder))
         if collected_file is None:
             return CollectedVideo(left_file=located_video.file)
+        return CollectedVideo()
+
+    def _collect_the_late_clip(self, status: SessionStatus) -> CollectedVideo:
+        """Rename the late clip an audio-only session's status names into the meeting folder, if it still exists.
+
+        The clip is the one OBS's report named just after the start closed the OBS it gave up on, kept in the status
+        then. The report now may be another OBS's, such as one the user records the screen in by hand, so it is not
+        read: only the file the status names is touched. OBS may still hold it open, which a rename allows. Nothing
+        is stopped: once the start gave OBS up no heartbeat came, so the control script stopped that recording within
+        15 s, unless OBS's exit ended it sooner.
+
+        Parameters
+        ----------
+        status
+            The crashed session's status, with a meeting folder and a late clip.
+
+        Returns
+        -------
+        CollectedVideo
+            The clip where OBS wrote it, when a rename cannot bring it into the meeting folder; empty otherwise, also
+            when it no longer exists (the user deleted it, say).
+        """
+        late_clip = Path(status.late_video_file)
+        if not late_clip.exists():
+            return CollectedVideo()
+        # Only a rename, as for a video session's video.
+        collected_file = rename_video_into_meeting_folder(late_clip, Path(status.folder))
+        if collected_file is None:
+            return CollectedVideo(left_file=late_clip)
         return CollectedVideo()
 
     def stop_and_locate(self, status: SessionStatus) -> LocatedVideo:
@@ -179,9 +219,10 @@ class CrashedVideo:
             Nothing is confirmed unless a report OBS still refreshes says the recording stopped.
 
             An audio-only session's report may be an OBS's the user opened by hand, so nothing is stopped and no file
-            is named, even when the session asked OBS to record before it gave OBS up (a crash lost the report read as
-            the start closed that OBS, whether or not it exited). The report says only whether someone else's
-            recording runs now, in an OBS still refreshing it, which is not the session's to report.
+            is named, even when the session asked OBS to record before it gave OBS up. The late clip the start noted
+            as it closed that OBS is in the status (``late_video_file``), which only ``collect`` reads: a crashed
+            discard leaves it where it is. The report says only whether someone else's recording runs now, in an OBS
+            still refreshing it, which is not the session's to report.
         """
         if not status.folder:
             return LocatedVideo()

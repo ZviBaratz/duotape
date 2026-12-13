@@ -620,7 +620,8 @@ class SessionSupervisor:
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
         given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end
         can still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
-        (``_collect_the_late_video``).
+        (``_collect_the_late_video``). That video is also written to the status (``late_video_file``), so that after a
+        crash the after-session step can still rename it into the meeting folder (``CrashedVideo.collect``).
 
         An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
         start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
@@ -634,7 +635,12 @@ class SessionSupervisor:
             return
         status = self._status
         if status is not None and status.is_obs_asked_to_record:
-            self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
+            given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
+            self._given_up_obs = given_up_obs
+            if given_up_obs.video_at_close is not None:
+                # Kept by every later write, which changes the same status; a crash would otherwise lose it.
+                status.late_video_file = str(given_up_obs.video_at_close)
+                self._write_status()
         elif not self._obs.shutdown():
             is_recording_by_hand = is_a_recording_started_by_hand(self._obs.read_state(), self._dependencies.now())
             if not is_recording_by_hand:

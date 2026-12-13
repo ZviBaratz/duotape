@@ -332,3 +332,89 @@ def test_locating_in_an_audio_session_tells_only_of_a_recording_started_by_hand(
         assert located == LocatedVideo()
     assert not paths.obs_command_file.exists()
     assert video_file.read_bytes() == VIDEO_BYTES
+
+
+# The short clip of an OBS that began recording after the start gave it up: its status says audio.
+LATE_CLIP_NAME = "2026-11-30_16-29-05_duotape-obs.mp4"
+LATE_CLIP_BYTES = b"the seconds OBS recorded late"
+
+
+@pytest.fixture
+def late_clip(meeting_folder: Path) -> Path:
+    """The clip the start noted as it closed the OBS it gave up on, where OBS wrote it."""
+    clip = meeting_folder.parent / LATE_CLIP_NAME
+    clip.write_bytes(LATE_CLIP_BYTES)
+    return clip
+
+
+def status_with_a_late_clip(folder: Path, late_clip: Path) -> SessionStatus:
+    """Return the status of a session whose start asked OBS to record, gave it up, and noted its late clip."""
+    status = crashed_status(folder, mode="audio")
+    status.is_obs_asked_to_record = True
+    status.late_video_file = str(late_clip)
+    return status
+
+
+def test_the_late_clip_the_status_names_is_renamed_into_the_meeting_folder(
+    paths, meeting_folder, video_file, late_clip
+) -> None:
+    # The report is the user's own OBS's, naming its own recording: it is never read for this clip's name, and its
+    # file is not touched. Only the file the status names is moved, by a rename.
+    users_obs = FakeObsScript(paths, video_file, recording=False, started_by_duotape=False)
+    clip_inode = late_clip.stat().st_ino
+    collected = recovery_for(paths, users_obs).collect(status_with_a_late_clip(meeting_folder, late_clip))
+    meeting_video = meeting_folder / f"{MEETING_NAME}.mp4"
+    assert collected == CollectedVideo()
+    assert meeting_video.read_bytes() == LATE_CLIP_BYTES
+    assert meeting_video.stat().st_ino == clip_inode
+    assert not late_clip.exists()
+    assert video_file.read_bytes() == VIDEO_BYTES
+    assert not paths.obs_command_file.exists()
+
+
+def test_the_late_clip_is_collected_without_any_report_of_obs(paths, meeting_folder, late_clip) -> None:
+    recovery = CrashedVideo(paths, close_obs=lambda: True, clock=lambda: 0.0, sleep=lambda _seconds: None)
+    collected = recovery.collect(status_with_a_late_clip(meeting_folder, late_clip))
+    assert collected == CollectedVideo()
+    assert (meeting_folder / f"{MEETING_NAME}.mp4").read_bytes() == LATE_CLIP_BYTES
+
+
+def test_a_late_clip_a_rename_cannot_move_is_named_where_it_is(paths, meeting_folder, late_clip, monkeypatch) -> None:
+    # Only a rename is tried, as for a video session's video.
+    def rename_across_mount_points(_source, _target) -> None:
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+
+    monkeypatch.setattr(os, "rename", rename_across_mount_points)
+    recovery = CrashedVideo(paths, close_obs=lambda: True, clock=lambda: 0.0, sleep=lambda _seconds: None)
+    collected = recovery.collect(status_with_a_late_clip(meeting_folder, late_clip))
+    assert collected == CollectedVideo(left_file=late_clip)
+    assert late_clip.read_bytes() == LATE_CLIP_BYTES
+    assert list(meeting_folder.iterdir()) == []
+
+
+def test_a_late_clip_deleted_since_is_neither_collected_nor_named(paths, meeting_folder, video_file, late_clip) -> None:
+    late_clip.unlink()
+    users_obs = FakeObsScript(paths, video_file, recording=False, started_by_duotape=False)
+    collected = recovery_for(paths, users_obs).collect(status_with_a_late_clip(meeting_folder, late_clip))
+    assert collected == CollectedVideo()
+    assert list(meeting_folder.iterdir()) == []
+    assert video_file.read_bytes() == VIDEO_BYTES
+
+
+def test_a_late_clip_is_not_collected_without_a_meeting_folder(paths, meeting_folder, late_clip) -> None:
+    status = status_with_a_late_clip(meeting_folder, late_clip)
+    status.folder = ""
+    recovery = CrashedVideo(paths, close_obs=lambda: True, clock=lambda: 0.0, sleep=lambda _seconds: None)
+    assert recovery.collect(status) == CollectedVideo()
+    assert late_clip.read_bytes() == LATE_CLIP_BYTES
+
+
+def test_locating_for_a_crashed_discard_never_touches_the_late_clip(
+    paths, meeting_folder, video_file, late_clip
+) -> None:
+    # A crashed discard locates and never moves; the late clip stays where OBS wrote it, and is not named as found.
+    users_obs = FakeObsScript(paths, video_file, recording=False, started_by_duotape=False)
+    located = recovery_for(paths, users_obs).stop_and_locate(status_with_a_late_clip(meeting_folder, late_clip))
+    assert located == LocatedVideo()
+    assert late_clip.read_bytes() == LATE_CLIP_BYTES
+    assert list(meeting_folder.iterdir()) == []
