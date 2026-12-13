@@ -111,11 +111,10 @@ class Notifier:
                 # notify-send.
                 LOGGER.warning("libnotify is not available; using notify-send, without buttons")
                 self._notify = None
-                self._is_available = False
                 return
             notify_module, self._glib_error = libnotify
-        self._notify = notify_module
-        self._is_available = bool(self._notify.init(app_name))
+        # libnotify's module once it initialized; None means notifications go through notify-send, without buttons.
+        self._notify = notify_module if notify_module.init(app_name) else None
 
     def show(
         self,
@@ -145,7 +144,7 @@ class Notifier:
         on_action
             Called with the action id when a button is clicked.
         """
-        if not self._is_available:
+        if self._notify is None:
             send_with_notify_send(summary, body, urgency, NOTIFY_SEND_ICON_FOR_RED_ICON.get(icon, icon))
             return
         body = escape_body_markup(body)
@@ -174,7 +173,7 @@ class Notifier:
         False when libnotify is not loaded or the capability query fails: without buttons there is no way to answer
         a question in a notification.
         """
-        if not self._is_available:
+        if self._notify is None:
             return False
         try:
             server_capabilities = self._notify.get_server_caps()

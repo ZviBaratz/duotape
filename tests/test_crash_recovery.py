@@ -129,7 +129,7 @@ def test_a_crashed_video_is_stopped_and_moved_into_the_meeting_folder(paths, mee
     obs = FakeObsScript(paths, video_file)
     collected = recovery_for(paths, obs).collect(crashed_status(meeting_folder))
     meeting_video = meeting_folder / f"{MEETING_NAME}.mp4"
-    assert collected == CollectedVideo(collected_file=meeting_video)
+    assert collected == CollectedVideo()
     assert meeting_video.read_bytes() == VIDEO_BYTES
     assert not video_file.exists()
     # Numbered after the last command OBS handled, or the script would ignore it.
@@ -153,7 +153,8 @@ def test_a_recording_the_heartbeat_already_stopped_is_still_collected(paths, mee
     # The script clears started_by_duotape when the recording stops, so a stopped recording never carries it.
     obs = FakeObsScript(paths, video_file, recording=False, started_by_duotape=False)
     collected = recovery_for(paths, obs).collect(crashed_status(meeting_folder))
-    assert collected == CollectedVideo(collected_file=meeting_folder / f"{MEETING_NAME}.mp4")
+    assert collected == CollectedVideo()
+    assert (meeting_folder / f"{MEETING_NAME}.mp4").read_bytes() == VIDEO_BYTES
     assert not paths.obs_command_file.exists()
 
 

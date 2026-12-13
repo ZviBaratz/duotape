@@ -30,6 +30,7 @@ from duotape.config import (
 )
 from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE, DISCARDING_STATUS
 from duotape.due_work import DueKind, clear_due_mark, count_attempt
+from duotape.fs_utils import PRIVATE_UMASK
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import Urgency, notify_once, notify_replacing
@@ -56,7 +57,9 @@ from duotape.session_state import (
     write_status,
 )
 from duotape.systemd_units import (
+    ACTIVATING_STATE,
     ACTIVE_STATE,
+    DEACTIVATING_STATE,
     SESSION_UNIT,
     ManagerStopState,
     UnitError,
@@ -89,8 +92,8 @@ COMMANDS_THAT_HANDLE_SIGINT_THEMSELVES = frozenset({"_session"})
 LOSSLESS_RECORDING_COMPLETE_MESSAGE = "The lossless recording is complete."
 UNEXPECTED_LISTENING_COPY_FAILURE_REASON = "An unexpected error stopped the listening copy"
 UNREADABLE_JOB_REASON = "The listening copy's job could not be read"
-STARTING_STATE = "activating"
-TRANSITIONAL_STATES = (STARTING_STATE, "deactivating")
+STARTING_STATE = ACTIVATING_STATE
+TRANSITIONAL_STATES = (STARTING_STATE, DEACTIVATING_STATE)
 CALL_END_POLL_INTERVAL_S = 15
 STOP_POLL_INTERVAL_S = 0.5
 STOP_WAIT_LIMIT_S = 180
@@ -98,7 +101,7 @@ STOP_WAIT_HELP = (
     "return only once the files are saved; exit 1 if the recording failed, was discarded with something left "
     f"behind, or is still saving after {STOP_WAIT_LIMIT_S} s"
 )
-STOPPING_STATE = "deactivating"
+STOPPING_STATE = DEACTIVATING_STATE
 # What a stopping session is still doing, in "already stopping; saving the recording" and "still saving after 180 s".
 SAVING_VERB = "saving"
 DISCARDING_VERB = "discarding"
@@ -838,13 +841,15 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                 # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only
                 # its whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a
                 # transcription typed in a terminal can be stopped with Ctrl+C.
-                unit_options = {"limit_whisper_time": True}
-                terminal_options = {"report_progress": _print_progress}
-                transcription_options = unit_options if is_unit else terminal_options
                 try:
-                    transcript_path = transcribe_recording(
-                        recording, language, settings, arguments.output, **transcription_options
-                    )
+                    if is_unit:
+                        transcript_path = transcribe_recording(
+                            recording, language, settings, arguments.output, limit_whisper_time=True
+                        )
+                    else:
+                        transcript_path = transcribe_recording(
+                            recording, language, settings, arguments.output, report_progress=_print_progress
+                        )
                 except TranscriptionError as err:
                     if is_unit:
                         # A reported failure is final, as after a stop: a retry could say "Transcription failed"
@@ -1321,7 +1326,7 @@ def interruption_message(arguments: argparse.Namespace) -> str:
 
 def main(argv: list[str] | None = None, dependencies: CliDependencies | None = None) -> int:
     """Run the command line and return the process exit code (``INTERRUPTED_EXIT_CODE`` after a Ctrl-C)."""
-    os.umask(0o077)
+    os.umask(PRIVATE_UMASK)
     parser = build_parser()
     arguments = parser.parse_args(argv)
     logging.basicConfig(level=log_level_for(arguments), format="%(levelname)s %(name)s: %(message)s")

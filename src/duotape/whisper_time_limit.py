@@ -10,6 +10,8 @@ from __future__ import annotations
 import wave
 from pathlib import Path
 
+from duotape.config import SECONDS_PER_MINUTE
+
 __all__ = [
     "WHISPER_TIME_LIMIT_AUDIO_FACTOR",
     "WHISPER_TIME_LIMIT_FLOOR_S",
@@ -18,7 +20,6 @@ __all__ = [
     "whisper_time_limit_s",
 ]
 
-SECONDS_PER_MINUTE = 60
 MINUTES_PER_HOUR = 60
 # A run may take this many times the length of its audio.
 WHISPER_TIME_LIMIT_AUDIO_FACTOR = 4

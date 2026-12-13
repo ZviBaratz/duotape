@@ -6,13 +6,17 @@ bus's address so tests can ask a private bus; by default it asks the session bus
 
 from __future__ import annotations
 
+from duotape.session_bus import (
+    DBUS_BUS_NAME,
+    DBUS_OBJECT_PATH,
+    DBUS_PROPERTIES_INTERFACE,
+    PORTAL_BUS_NAME,
+    PORTAL_OBJECT_PATH,
+)
 from duotape.session_bus import connect as _connect
 from duotape.session_bus import load_gio as _load_gio
 from duotape.tray_protocol import WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, WATCHER_TIMEOUT_MS
 
-DBUS_BUS_NAME = "org.freedesktop.DBus"
-DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
-DBUS_PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
 BUS_CALL_TIMEOUT_MS = 2000
 # The watcher's property saying whether any tray host draws icons; the tray icon itself asks the same.
 HOST_REGISTERED_PROPERTY = "IsStatusNotifierHostRegistered"
@@ -22,9 +26,7 @@ NAME_NOT_OWNED_ERRORS = frozenset(
 )
 # Both libnotify and notify-send hand notifications to whoever owns this name.
 NOTIFICATIONS_BUS_NAME = "org.freedesktop.Notifications"
-# OBS's PipeWire screen capture asks the desktop for the screen through this portal.
-PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
-PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
+# OBS's PipeWire screen capture asks the desktop for the screen through this portal (``PORTAL_BUS_NAME``).
 SCREENCAST_PORTAL_INTERFACE = "org.freedesktop.portal.ScreenCast"
 # Long enough for the portal to be started on demand, as it is when OBS asks for the screen.
 PORTAL_CALL_TIMEOUT_MS = 5000

@@ -179,10 +179,11 @@ def delete_recording_files(
         if failure_reason is not None:
             undeleted_files.add(known_file)
             left_behind.append(_could_not_delete_sentence(known_file, failure_reason))
-    if is_folder_linked:
-        left_behind += _files_left_behind_a_linked_folder(folder)
-    elif folder is not None:
-        left_behind += _remove_folder_if_empty(folder, undeleted_files)
+    if folder is not None:
+        if is_folder_linked:
+            left_behind += _files_left_behind_a_linked_folder(folder)
+        else:
+            left_behind += _remove_folder_if_empty(folder, undeleted_files)
     return DiscardOutcome(left_behind=tuple(left_behind))
 
 

@@ -19,7 +19,7 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402  (versions must be required first)
 
 from duotape.package_data import ICON_RECORDING  # noqa: E402
-from duotape.session_bus import connect  # noqa: E402
+from duotape.session_bus import DBUS_PROPERTIES_INTERFACE, connect  # noqa: E402
 from duotape.tray_menu import (  # noqa: E402
     MenuItem,
     MenuNode,
@@ -36,6 +36,7 @@ from duotape.tray_protocol import (  # noqa: E402
     MENU_INTERFACE,
     MENU_OBJECT_PATH,
     MILLISECONDS_PER_SECOND,
+    ROOT_MENU_ID,
     SNI_BUS_NAME_PREFIX,
     SNI_INTERFACE,
     SNI_OBJECT_PATH,
@@ -54,7 +55,6 @@ HOST_REGISTERED_SIGNAL = "StatusNotifierHostRegistered"
 # attempt adds its own 3 s).
 REGISTER_RETRY_INTERVAL_S = 5.0
 REGISTER_RETRY_LIMIT = 6
-ROOT_MENU_ID = 0
 INVALID_ARGS_ERROR = "org.freedesktop.DBus.Error.InvalidArgs"
 
 INTROSPECTION_XML = f"""
@@ -243,18 +243,19 @@ class TrayIcon:
         self.hide()
         self._register_retries_left = REGISTER_RETRY_LIMIT
         try:
-            self._connection = connect(Gio, self._bus_address)
+            connection = connect(Gio, self._bus_address)
         except GLib.Error as err:
             LOGGER.warning("no tray icon: %s", err.message)
             return False
+        self._connection = connection
         # Listen before the first export: a host that registers while the export is under way must not be missed. The
         # callbacks run later on the main loop, never inside show().
-        self._host_registered_subscription_id = self._connection.signal_subscribe(
+        self._host_registered_subscription_id = connection.signal_subscribe(
             WATCHER_BUS_NAME, WATCHER_BUS_NAME, HOST_REGISTERED_SIGNAL, WATCHER_OBJECT_PATH, None,
             Gio.DBusSignalFlags.NONE, self._on_host_registered_signal,
         )  # fmt: skip
         self._watcher_watch_id = Gio.bus_watch_name_on_connection(
-            self._connection, WATCHER_BUS_NAME, Gio.BusNameWatcherFlags.NONE,
+            connection, WATCHER_BUS_NAME, Gio.BusNameWatcherFlags.NONE,
             self._on_watcher_appeared, self._on_watcher_vanished,
         )  # fmt: skip
         self._is_shown = self._export_and_register()
@@ -325,7 +326,7 @@ class TrayIcon:
             return False
         try:
             reply = self._connection.call_sync(
-                WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, "org.freedesktop.DBus.Properties", "Get",
+                WATCHER_BUS_NAME, WATCHER_OBJECT_PATH, DBUS_PROPERTIES_INTERFACE, "Get",
                 GLib.Variant("(ss)", (WATCHER_BUS_NAME, "IsStatusNotifierHostRegistered")),
                 None, Gio.DBusCallFlags.NONE, WATCHER_TIMEOUT_MS, None,
             )  # fmt: skip
@@ -504,14 +505,59 @@ class TrayIcon:
         }
         return values.get(name)
 
-    def _handle_get_property(self, _connection, _sender, _object_path, interface_name, property_name):
+    def _handle_get_property(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        interface_name: str,
+        property_name: str,
+    ) -> GLib.Variant | None:
+        """Answer a D-Bus property read on the item's or the menu's object.
+
+        Parameters
+        ----------
+        _connection, _sender, _object_path
+            Where the read came from; every object answers it the same way.
+        interface_name
+            The item's interface, or else the menu's.
+        property_name
+            The property asked for.
+
+        Returns
+        -------
+        GLib.Variant | None
+            The property's value; None for a property the interface does not have.
+        """
         if interface_name == SNI_INTERFACE:
             return self._sni_property(property_name)
         return self._menu_property(property_name)
 
     def _handle_method_call(
-        self, _connection, _sender, _object_path, interface_name, method_name, parameters, invocation
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        interface_name: str,
+        method_name: str,
+        parameters: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
     ) -> None:
+        """Answer a D-Bus method call on the item's or the menu's object, through ``invocation``.
+
+        Parameters
+        ----------
+        _connection, _sender, _object_path
+            Where the call came from; every object answers it the same way.
+        interface_name
+            The item's interface, or else the menu's.
+        method_name
+            The method called.
+        parameters
+            The call's arguments, as a tuple variant.
+        invocation
+            Takes the reply, or the D-Bus error.
+        """
         if interface_name == SNI_INTERFACE:
             # Activate, SecondaryActivate and Scroll are deliberate no-ops: ItemIsMenu makes the host open the menu.
             invocation.return_value(None)

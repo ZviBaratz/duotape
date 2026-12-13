@@ -23,6 +23,7 @@ from duotape.systemd_units import (
     UnitError,
     build_systemd_run_command,
     is_refused_unit_running,
+    is_unit_loaded,
     job_unit_name,
     session_properties,
     signal_unit,
@@ -30,6 +31,9 @@ from duotape.systemd_units import (
     start_transient_unit,
     stop_unit_command,
     tray_unit_properties,
+    unit_active_state,
+    unit_invocation_id,
+    unit_main_pid,
 )
 
 
@@ -87,6 +91,29 @@ def test_stop_unit_command_blocks_only_when_asked() -> None:
 def test_signal_unit_command_signals_every_process_of_the_unit() -> None:
     # A unit's stop sends its kill signal once; this sends it again, to every process of the unit, as the stop does.
     assert signal_unit_command(OBS_UNIT, signal.SIGINT) == ["systemctl", "--user", "kill", "--signal=SIGINT", OBS_UNIT]
+
+
+@pytest.mark.parametrize(
+    ("read_unit_property", "property_name"),
+    [
+        (unit_active_state, "ActiveState"),
+        (unit_invocation_id, "InvocationID"),
+        (is_unit_loaded, "LoadState"),
+        (unit_main_pid, "MainPID"),
+    ],
+)
+def test_each_unit_property_is_read_with_systemctl_show(
+    monkeypatch: pytest.MonkeyPatch, read_unit_property: Callable[[str], object], property_name: str
+) -> None:
+    asked: list[list[str]] = []
+
+    def answer(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        asked.append(list(arguments))
+        return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(systemd_units, "_run_systemctl", answer)
+    read_unit_property(OBS_UNIT)
+    assert asked == [["systemctl", "--user", "show", f"--property={property_name}", "--value", "duotape-obs.service"]]
 
 
 def test_a_refused_signal_keeps_systemds_own_words(monkeypatch: pytest.MonkeyPatch) -> None:
