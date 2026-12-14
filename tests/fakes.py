@@ -272,9 +272,10 @@ class FakeSessionDependencies(SessionDependencies):
         Every due mark written, as (meeting folder, kind, mark), oldest first.
     """
 
+    # These five narrow the base's mutable fields to the fakes, which is unsound in general: only tests assign them,
+    # and only with fakes. Pyright flags just the notifier; it does not hold Callable return types invariant.
     make_recorder: Callable[[AudioRecordingPlan, Path], FakeRecorder]
     make_obs_backend: Callable[[Callable[[float], None]], FakeObs]
-    # Narrower than the base's ``SessionNotifier``, which a mutable field may not be; the supervisor only calls it.
     notifier: FakeNotifier  # pyright: ignore[reportIncompatibleVariableOverride]
     make_tray: Callable[[Callable[[int], None], Callable[[], None], Callable[[], None]], FakeTray]
     serve_control: Callable[[Callable[[str], str]], FakeSessionControl]
