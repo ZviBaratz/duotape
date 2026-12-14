@@ -73,5 +73,6 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.pyright]
+include = ["src", "tests"]
 pythonVersion = "3.11"
 extraPaths = ["src"]
