@@ -152,7 +152,7 @@ def test_a_leftover_that_does_not_exit_is_reported_and_never_killed() -> None:
 def test_a_leftover_that_exits_before_the_signal_counts_as_closed() -> None:
     world = FakeLeftoverWorld()
 
-    def exited_already(process_id: int, _signal_number: int) -> None:
+    def exited_already(process_id: int, signal_number: int) -> None:
         world.running_process_ids.discard(process_id)
         raise ProcessLookupError(process_id)
 
@@ -192,7 +192,7 @@ def test_a_process_that_cannot_be_signalled_is_skipped() -> None:
     # A process ID reused by another user's process between the search and the signal.
     world = FakeLeftoverWorld()
 
-    def refuse(process_id: int, _signal_number: int) -> None:
+    def refuse(process_id: int, signal_number: int) -> None:
         world.running_process_ids.discard(process_id)
         raise PermissionError(1, "Operation not permitted")
 

@@ -24,7 +24,9 @@ def docstring_nodes(tree: ast.AST) -> set[int]:
     docstrings = set()
     for node in ast.walk(tree):
         if isinstance(node, DOCSTRING_OWNERS) and ast.get_docstring(node, clean=False) is not None:
-            docstrings.add(id(node.body[0].value))
+            first_statement = node.body[0]
+            assert isinstance(first_statement, ast.Expr)  # a docstring is the body's first expression statement
+            docstrings.add(id(first_statement.value))
     return docstrings
 
 

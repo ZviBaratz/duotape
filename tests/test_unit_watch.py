@@ -587,7 +587,9 @@ def test_stop_holds_while_another_client_stays_subscribed(
 ) -> None:
     from duotape.session_bus import connect, load_gio
 
-    gio, glib = load_gio()
+    gio_modules = load_gio()
+    assert gio_modules is not None
+    gio, glib = gio_modules
     other_client = connect(gio, private_bus_address)
     fake_systemd = fake_systemd_factory(f"{SESSION_UNIT_NAME}=active")
     other_client.call_sync(

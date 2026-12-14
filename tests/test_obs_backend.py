@@ -245,7 +245,9 @@ def test_start_recording_waits_for_seq_and_recording(tmp_path: Path) -> None:
         "desktop_device": "alsa_output.x.monitor",
         "mic_device": "alsa_input.y",
     }
-    assert read_script_state(tmp_path / "obs" / "state.json").recording
+    script_state = read_script_state(tmp_path / "obs" / "state.json")
+    assert script_state is not None
+    assert script_state.recording
 
 
 def test_stop_returns_last_recording_path(tmp_path: Path) -> None:
@@ -539,7 +541,7 @@ def test_obs_that_exits_as_its_window_is_shown_counts_as_closed(tmp_path: Path) 
     backend, _script, units, _events, _shown_at_s = make_reporting_backend(tmp_path, prepares_window=True)
     units.closes_while_hidden = False
 
-    def refuse_as_obs_has_exited(unit: str, _signal_to_send: signal.Signals) -> None:
+    def refuse_as_obs_has_exited(unit: str, signal_to_send: signal.Signals) -> None:
         units.closes_while_hidden = True
         raise UnitError(f"could not signal {unit}: No main process to kill")
 

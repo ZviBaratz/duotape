@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -254,12 +255,12 @@ def act_like_a_fat_drive(monkeypatch: pytest.MonkeyPatch, inside: Path | None = 
     def is_on_the_drive(path: str | os.PathLike[str]) -> bool:
         return inside is None or Path(path).is_relative_to(inside)
 
-    def refuse_chmod(path: str | os.PathLike[str], mode: int, **options: object) -> None:
+    def refuse_chmod(path: str | os.PathLike[str], mode: int, **options: Any) -> None:
         if is_on_the_drive(path):
             raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
         real_chmod(path, mode, **options)
 
-    def mkdir_ignoring_the_mode(path: str | os.PathLike[str], mode: int = 0o777, **options: object) -> None:
+    def mkdir_ignoring_the_mode(path: str | os.PathLike[str], mode: int = 0o777, **options: Any) -> None:
         real_mkdir(path, mode, **options)
         if is_on_the_drive(path):
             real_chmod(path, FAT_DRIVE_DIR_MODE)

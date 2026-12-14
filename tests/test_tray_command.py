@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,7 @@ class FakeTraySystem:
         self.marker_file.parent.mkdir(parents=True)
         self.marker_file.touch()
 
-    def start_unit(self, unit: str, command: list[str], *, properties: list[str], **_options: object) -> None:
+    def start_unit(self, unit: str, command: Sequence[str], *, properties: Sequence[str], **_options: object) -> None:
         self.started.append((unit, list(command), list(properties)))
         if self.start_error is not None:
             if self.state_after_failed_start is not None:

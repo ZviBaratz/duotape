@@ -305,6 +305,7 @@ def test_the_portal_gets_a_handle_token(
     collect_opens(private_bus_address, meeting_file)
     assert read_line_within(fake_portal.stdout, REPLY_TIMEOUT_S) == f"OpenFile {meeting_file} '' ['handle_token']"
     # read_line_within's select cannot see a line the first read already buffered, so this one reads directly.
+    assert fake_portal.stdout is not None
     handle_line = fake_portal.stdout.readline().strip()
     assert handle_line.startswith("handle /org/freedesktop/portal/desktop/request/")
     token = handle_line.rsplit("/", 1)[1]

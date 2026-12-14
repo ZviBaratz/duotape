@@ -611,6 +611,7 @@ def test_no_click_on_the_icon_starts_a_recording(harness: Harness, is_obs_set_up
 def test_refresh_menu_serves_the_current_menu(harness: Harness) -> None:
     harness.is_obs_set_up = True
     harness.resident.start("inactive")
+    assert harness.tray.refresh_menu is not None
     assert harness.tray.refresh_menu() == harness.resident.menu()
     harness.settings = Settings(recordings_dir=harness.settings.recordings_dir, default_mode="video")
     assert harness.tray.refresh_menu()[2].label == "Start recording (video + audio)"

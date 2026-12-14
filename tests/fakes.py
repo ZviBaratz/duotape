@@ -559,7 +559,7 @@ class FakeUnitStarter:
         self.started: list[tuple[str, list[str], dict[str, object]]] = []
         self.refusal = refusal
 
-    def __call__(self, unit: str, command: list[str], **options: object) -> None:
+    def __call__(self, unit: str, command: Sequence[str], **options: object) -> None:
         """Record ``(unit, command, options)`` in ``started``, or raise the refusal.
 
         Parameters

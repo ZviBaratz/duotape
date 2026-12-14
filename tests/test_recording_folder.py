@@ -5,6 +5,7 @@ import os
 import stat
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -56,7 +57,7 @@ def test_a_folder_that_fails_otherwise_is_not_left_behind(tmp_path: Path, monkey
     root.mkdir()
     real_chmod = os.chmod
 
-    def fail_inside_the_meeting_folder(path: str | os.PathLike[str], mode: int, **options: object) -> None:
+    def fail_inside_the_meeting_folder(path: str | os.PathLike[str], mode: int, **options: Any) -> None:
         if Path(path).parent == root:
             raise OSError(errno.EIO, "Input/output error", str(path))
         real_chmod(path, mode, **options)

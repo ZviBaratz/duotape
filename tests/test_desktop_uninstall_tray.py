@@ -7,6 +7,7 @@ import signal
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -125,7 +126,7 @@ def use_real_systemctl_runner(monkeypatch: pytest.MonkeyPatch, systemctl_failure
     """
     run_program = subprocess.run
 
-    def run_with_failing_systemctl(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+    def run_with_failing_systemctl(arguments: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         if arguments[0] == "systemctl":
             raise systemctl_failure
         return run_program(arguments, **options)

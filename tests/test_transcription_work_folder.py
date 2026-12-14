@@ -11,13 +11,20 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from conftest import run_as_another_user
 from duotape import transcription
 from duotape.config import Settings
-from duotape.transcription import StreamInfo, TranscriptionError, default_transcript_path, transcribe_recording
+from duotape.transcription import (
+    SpeakerTrack,
+    StreamInfo,
+    TranscriptionError,
+    default_transcript_path,
+    transcribe_recording,
+)
 from duotape.transcription_work_folder import WORK_FOLDER_ATTEMPTS
 from whisper_fakes import write_silent_wav
 
@@ -218,7 +225,7 @@ def test_a_leftover_that_cannot_be_removed_costs_the_transcription_nothing(
     leftover = make_leftover(recording.parent)
     real_rmtree = shutil.rmtree
 
-    def rmtree_refusing_the_leftover(path: str | os.PathLike[str], *arguments: object, **options: object) -> None:
+    def rmtree_refusing_the_leftover(path: str | os.PathLike[str], *arguments: Any, **options: Any) -> None:
         if Path(path).name == LEFTOVER_NAME:
             # The error's own text names the meeting folder, as a real one would.
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(leftover))
@@ -244,7 +251,7 @@ def test_an_unexpected_error_while_looking_for_leftovers_costs_the_transcription
     make_leftover(recording.parent)
     real_rmtree = shutil.rmtree
 
-    def rmtree_with_a_bug(path: str | os.PathLike[str], *arguments: object, **options: object) -> None:
+    def rmtree_with_a_bug(path: str | os.PathLike[str], *arguments: Any, **options: Any) -> None:
         if Path(path).name == LEFTOVER_NAME:
             raise RuntimeError("a bug")
         real_rmtree(path, *arguments, **options)
@@ -286,7 +293,7 @@ def test_the_runs_own_work_folder_is_locked_while_it_runs(tmp_path: Path, monkey
     write_the_wav = transcription.extract_speaker_audio
     lock_attempts: list[str] = []
 
-    def try_to_take_the_lock_then_write_the_wav(recording: Path, track: object, wav_path: Path) -> None:
+    def try_to_take_the_lock_then_write_the_wav(recording: Path, track: SpeakerTrack, wav_path: Path) -> None:
         descriptor = os.open(wav_path.parent, DIRECTORY_LOCK_FLAGS)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -358,7 +365,7 @@ def test_a_meeting_folder_moved_during_the_run_has_its_work_folder_removed_where
     moved_meeting_folder = recording.parent.with_name("2026-12-05_1000_renamed-by-hand")
     write_the_json = transcription.run_whisper
 
-    def write_the_json_then_move_the_meeting_folder(*arguments: object, **options: object) -> Path:
+    def write_the_json_then_move_the_meeting_folder(*arguments: Any, **options: Any) -> Path:
         json_path = write_the_json(*arguments, **options)
         recording.parent.rename(moved_meeting_folder)
         return json_path
@@ -379,7 +386,7 @@ def test_a_new_work_folder_that_another_run_removed_before_its_lock_is_replaced(
     real_mkdtemp = tempfile.mkdtemp
     removed_folders: list[Path] = []
 
-    def mkdtemp_whose_first_folder_another_run_removes(*arguments: object, **options: object) -> str:
+    def mkdtemp_whose_first_folder_another_run_removes(*arguments: Any, **options: Any) -> str:
         new_folder = real_mkdtemp(*arguments, **options)
         if not removed_folders:
             # Another run looked for leftovers between this folder's making and its lock, and took it for one.
@@ -404,7 +411,7 @@ def test_a_new_work_folder_that_another_run_locked_first_is_left_to_it(
     real_mkdtemp = tempfile.mkdtemp
     folders_locked_by_another_run: list[tuple[Path, int]] = []
 
-    def mkdtemp_whose_first_folder_another_run_locks(*arguments: object, **options: object) -> str:
+    def mkdtemp_whose_first_folder_another_run_locks(*arguments: Any, **options: Any) -> str:
         new_folder = real_mkdtemp(*arguments, **options)
         if not folders_locked_by_another_run:
             # Another run took this folder for a leftover and locked it, to remove it.
@@ -490,7 +497,7 @@ def test_a_run_whose_every_new_work_folder_is_taken_gives_up_after_a_few_attempt
     real_mkdtemp = tempfile.mkdtemp
     removed_folders: list[Path] = []
 
-    def mkdtemp_whose_folders_another_run_removes(*arguments: object, **options: object) -> str:
+    def mkdtemp_whose_folders_another_run_removes(*arguments: Any, **options: Any) -> str:
         new_folder = real_mkdtemp(*arguments, **options)
         os.rmdir(new_folder)
         removed_folders.append(Path(new_folder))
