@@ -5,7 +5,8 @@ duotape: a start-anytime local meeting recorder (see README.md; its "How it work
 ## Commands
 
 - Tests: `uv run --offline --no-project --python /usr/bin/python3 --with pytest pytest -q`
-- Lint: `ruff check src tests packaging && ruff format --check src tests packaging`,
+- Lint: `ruff check src tests packaging typings && ruff format --check src tests packaging typings`,
+  `uv run --offline --no-project --python /usr/bin/python3 --with pytest pyright` (Pyright 1.1.414, as CI pins it),
   `shellcheck src/duotape/data/*.sh .github/scripts/*.sh packaging/deb/postinst packaging/deb/prerm` and
   `uvx zizmor --offline .github/workflows/` (CI pins zizmor's version)
 - Hooks: `pre-commit run --all-files` (all local hooks; nothing is downloaded)

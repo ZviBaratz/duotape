@@ -6,17 +6,25 @@ repos:
         name: ruff check
         entry: ruff check
         language: system
-        types: [python]
+        types_or: [python, pyi]
       - id: ruff-format
         name: ruff format --check
         entry: ruff format --check
         language: system
-        types: [python]
+        types_or: [python, pyi]
       - id: shellcheck
         name: shellcheck
         entry: shellcheck
         language: system
         types: [shell]
+      # Pyright is on the machine, like ruff; CI pins 1.1.414, and the local one should be that version. It runs in
+      # the pytest hook's environment, so the `python` it reads its search paths from has pytest and PyGObject.
+      - id: pyright
+        name: pyright
+        entry: uv run --offline --no-project --python /usr/bin/python3 --with pytest pyright
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: pytest
         name: pytest
         entry: uv run --offline --no-project --python /usr/bin/python3 --with pytest pytest -q
