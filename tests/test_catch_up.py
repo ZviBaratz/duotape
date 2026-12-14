@@ -711,13 +711,6 @@ def test_the_catch_up_run_command_starts_its_unit_with_systemd_run() -> None:
 # --- the production wiring -----------------------------------------------------------------------------------------
 
 
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.root.mkdir(mode=0o700)
-    return runtime_paths
-
-
 def wired_dependencies(
     world: FakeWorld, paths: RuntimePaths, start_unit: Callable[..., None], loaded_units: set[str]
 ) -> CatchUpDependencies:

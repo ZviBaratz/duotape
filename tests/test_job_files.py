@@ -20,13 +20,6 @@ REQUIRED_KEYS = ("recording", "language")
 OPEN_DESCRIPTORS_FOLDER = Path("/proc/self/fd")
 
 
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.root.mkdir(mode=0o700)
-    return runtime_paths
-
-
 def test_a_job_file_is_owner_only_and_read_once(paths: RuntimePaths) -> None:
     job_file = write_private_job(paths, JOB_PREFIX, JOB_FIELDS)
     assert job_file.parent == paths.root

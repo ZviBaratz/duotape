@@ -20,13 +20,8 @@ from duotape.recording_folder import AUDIO_SUFFIX, RECORDER_LOG_NAME, recording_
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import SessionPhase, SessionStatus, read_status, write_status
 
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path)
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
-
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
 
 NOTIFY_EVENT_PREFIX = "notify "
 

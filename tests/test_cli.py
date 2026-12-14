@@ -65,6 +65,9 @@ from whisper_fakes import (
     whisper_that_reaches_its_limit,
 )
 
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
+
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 SUBPROCESS_TIMEOUT_S = 30
 
@@ -170,13 +173,6 @@ def live_phase_names(paths: RuntimePaths) -> str:
     """Return the phases the transcription phase files say now, for an event log: "waiting", "making" or "none"."""
     phase_names = [str(progress.phase) for progress in read_live_phases(paths, lambda _pid: True)]
     return ", ".join(phase_names) or "none"
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path)
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
 
 
 def test_toggle_starts_when_status_stale(paths: RuntimePaths) -> None:

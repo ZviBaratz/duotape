@@ -72,6 +72,8 @@ from duotape.tray_menu import (
 )
 from fakes import FAKE_RECORDER_LOG_TAIL, FIXED_NOW, make_dependencies
 
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
 # The supervisor waits for the recorder twice at most: once for the unit's stop signal to work, once after its own.
 RECORDER_EXIT_ATTEMPTS = 2
 STOP_TIMEOUT_MARGIN_S = 10
@@ -83,13 +85,6 @@ OBS_LOAD_TIME_S = 20
 # Saving after a stop can take this long: closing OBS after a stop during its start took 11 s live.
 SLOW_SAVE_S = 12
 RECORDED_BEFORE_THE_STOP_S = 30
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
 
 
 @pytest.fixture

@@ -37,13 +37,6 @@ SAVED_NOTICE = ButtonNotice("Saved 00:42", f"The problem & more\n{FOLDER}", ICON
 JOB = ListeningCopyJob(RECORDING, FOLDER, SAVED_NOTICE)
 
 
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.root.mkdir(mode=0o700)
-    return runtime_paths
-
-
 class FakeUnitStarter:
     def __init__(self, *, refusal: UnitError | None = None) -> None:
         self.started: list[tuple[str, list[str], dict[str, object]]] = []

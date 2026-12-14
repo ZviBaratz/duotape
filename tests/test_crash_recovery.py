@@ -12,6 +12,8 @@ from duotape.crash_recovery import CollectedVideo, CrashedVideo, LocatedVideo
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import SessionPhase, SessionStatus
 
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
 SESSION_STARTED_AT = "2026-11-30T16:28:50"
 MEETING_NAME = "2026-11-30_1628_crash"
 OBS_FILE_NAME = "2026-11-30_16-28-52_duotape-obs.mp4"
@@ -84,13 +86,6 @@ class FakeObsScript:
 
 def seconds_since_epoch(local_time: str, offset_s: float) -> float:
     return datetime.fromisoformat(local_time).timestamp() + offset_s
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
 
 
 @pytest.fixture

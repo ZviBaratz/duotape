@@ -6,7 +6,6 @@ import fcntl
 import signal
 import stat
 import threading
-from pathlib import Path
 from typing import NoReturn
 
 import pytest
@@ -20,13 +19,6 @@ HELD_TURN_GRACE_S = 0.2
 # when the code is broken; the tests then fail instead of hanging.
 HANDOVER_LIMIT_S = 5.0
 TERMINATED_EXIT_CODE = 128 + signal.SIGTERM
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    root = tmp_path / "duotape"
-    root.mkdir(mode=0o700)
-    return RuntimePaths(root)
 
 
 def is_turn_free(paths: RuntimePaths) -> bool:
