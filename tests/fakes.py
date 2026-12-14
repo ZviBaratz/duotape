@@ -471,8 +471,8 @@ def make_cli_dependencies(
 
     Each keyword stands in for the ``CliDependencies`` field of the same name. An inert stand-in does nothing and
     answers as an idle desktop would: no unit active, nothing typed, a tray that shows icons, no call.
-    ``find_launcher`` always returns ``FAKE_LAUNCHER``; ``monotonic_clock`` is always the dataclass's own, and so is
-    ``hold_transcription_turn`` unless a test passes one.
+    ``find_launcher`` always returns ``FAKE_LAUNCHER`` and ``is_call_running`` always ``False``; ``monotonic_clock`` is
+    always the dataclass's own, and so is ``hold_transcription_turn`` unless a test passes one.
 
     Parameters
     ----------
