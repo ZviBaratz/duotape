@@ -124,6 +124,12 @@ class SessionStatus:
         script refused the start without asking OBS. Once a start gives OBS up the mode says audio, yet OBS may have
         begun late, so after a crash this is what tells the after-session step to look at OBS. False in a status file
         written before it existed.
+    late_video_file
+        The clip of an OBS the start asked to record and then gave up on, as its report named it just after the start
+        closed that OBS: the seconds it recorded late. Kept so that after a crash the after-session step can rename
+        it into the meeting folder (``CrashedVideo.collect``); a clean end collects it itself. It names where OBS
+        wrote the clip, which may have been moved since (by a save, or by the after-session step), and is not cleared
+        then. Empty when none was named. Empty in a status file written before it existed.
     """
 
     phase: SessionPhase
@@ -139,6 +145,7 @@ class SessionStatus:
     updated_at: str = ""
     is_discard_requested: bool = False
     is_obs_asked_to_record: bool = False
+    late_video_file: str = ""
 
 
 def write_status(path: Path, status: SessionStatus) -> None:

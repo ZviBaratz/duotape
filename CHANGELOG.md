@@ -56,6 +56,9 @@ command line or the configuration, and says so here.
   once it has exited later in the meeting, nor says "OBS may still be recording" in a discard while you record in it
   yourself. A discard then deletes the short video OBS began late, instead of telling you to close OBS and delete it,
   and the question before a discard names that video too (#20).
+- If duotape stops unexpectedly during a recording that went on audio only because OBS began recording too late, the
+  short video OBS made is moved into the meeting folder, or named in the notice when it cannot be. Before, it stayed
+  in OBS's folder and was never mentioned (#20).
 - A transcription that a crash or a power-off cut short no longer leaves a copy of the meeting's audio in a hidden
   folder (`.transcribe-…`) in the meeting folder for good: it is deleted when the tray app next starts, after the
   next recording, or when that recording is next transcribed.

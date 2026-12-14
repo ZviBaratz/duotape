@@ -6,14 +6,16 @@ could write anything. systemd says which way, in the ``$SERVICE_RESULT`` it give
 loaded), anything else when it died by itself.
 
 After an unclean end it also does what the supervisor's stop would have done with OBS (``crash_recovery``): it
-stops OBS's recording and collects its file into the meeting folder before the report, and closes OBS after it.
+stops OBS's recording and collects its file into the meeting folder before the report, and closes OBS after it. For
+an audio-only session whose start gave OBS up, the file collected is the late clip its status names
+(``late_video_file``), if any.
 
 A session whose status says a discard was confirmed (``is_discard_requested``) is finished as a discard instead: its
 files are deleted by ``discard.delete_recording_files`` (the video only once OBS confirmed its recording stopped, by a
 fresh report or by no OBS being left after it was closed, and never moved), and the end is announced as a clean
 discard's is, led by ``CRASHED_DISCARD_NOTE`` when anything is left. A discard whose start asked OBS to record and
 then gave it up (``is_obs_asked_to_record`` with an audio status) is never called clean: OBS may have begun late, and
-only the report the crash lost could have named its video.
+the discard neither deletes nor names a video for it, even the late clip the status may name.
 """
 
 from __future__ import annotations

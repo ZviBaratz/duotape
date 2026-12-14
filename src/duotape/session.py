@@ -620,7 +620,8 @@ class SessionSupervisor:
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
         given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end
         can still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
-        (``_collect_the_late_video``).
+        (``_collect_the_late_video``). That video is also written to the status (``late_video_file``), so that after a
+        crash the after-session step can still rename it into the meeting folder (``CrashedVideo.collect``).
 
         An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
         start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
@@ -634,12 +635,36 @@ class SessionSupervisor:
             return
         status = self._status
         if status is not None and status.is_obs_asked_to_record:
-            self._given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
-        elif not self._obs.shutdown():
+            given_up_obs = close_a_given_up_obs(self._obs, started_at=status.started_at)
+            self._given_up_obs = given_up_obs
+            # Forgotten before the status write below, which may fail: a failed start's cleanup must not close this
+            # OBS again, nor read its report again for a video.
+            self._obs = None
+            if given_up_obs.video_at_close is not None:
+                self._note_the_late_video_in_the_status(given_up_obs.video_at_close)
+            return
+        if not self._obs.shutdown():
             is_recording_by_hand = is_a_recording_started_by_hand(self._obs.read_state(), self._dependencies.now())
             if not is_recording_by_hand:
                 self._stop_problems.append(OBS_STILL_OPEN_PROBLEM)
         self._obs = None
+
+    def _note_the_late_video_in_the_status(self, late_video: Path) -> None:
+        """Write to the status the late video a given-up OBS's report named, so that a crash does not lose it.
+
+        The status is the one current now, not the one before OBS was closed: a discard confirmed while the close
+        waited replaced it with a copy (``_begin_the_discard``). Every later write changes this status, and keeps the
+        video in it.
+
+        Parameters
+        ----------
+        late_video
+            Where OBS wrote the video, as its report named it just after the start closed OBS.
+        """
+        if self._status is None:
+            return
+        self._status.late_video_file = str(late_video)
+        self._write_status()
 
     @contextmanager
     def _waiting_for_obs(self) -> Iterator[None]:
