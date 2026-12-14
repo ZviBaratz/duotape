@@ -36,7 +36,7 @@ def test_folder_collision_gets_suffix(tmp_path: Path) -> None:
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
 
 
-def test_recording_file_prefix() -> None:
+def test_a_recording_file_is_named_after_its_folder() -> None:
     folder = Path("/r/2026-11-24_1400_x")
     assert recording_file(folder, ".mka") == Path("/r/2026-11-24_1400_x/2026-11-24_1400_x.mka")
 

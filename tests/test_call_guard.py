@@ -16,7 +16,7 @@ def make_guard(soft_cap_auto_stop: SoftCapAutoStop = SoftCapAutoStop.UNLESS_IN_C
     )
 
 
-def test_guard_needs_arming() -> None:
+def test_guard_does_nothing_until_a_call_arms_it() -> None:
     guard = make_guard()
     assert guard.observe(10_000, False) is GuardAction.NONE
 

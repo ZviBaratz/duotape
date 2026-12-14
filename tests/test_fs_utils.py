@@ -15,7 +15,7 @@ from duotape.fs_utils import (
 )
 
 
-def test_atomic_write_mode(tmp_path: Path) -> None:
+def test_atomic_write_leaves_an_owner_only_file_and_no_temporary_file(tmp_path: Path) -> None:
     target = tmp_path / "status.json"
     atomic_write_text(target, '{"phase": "recording"}')
     assert target.read_text(encoding="utf-8") == '{"phase": "recording"}'

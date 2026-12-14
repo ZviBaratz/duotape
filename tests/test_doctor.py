@@ -105,7 +105,7 @@ def make_transcriber(home: Path) -> TranscriberSettings:
     return TranscriberSettings.under(home)
 
 
-def test_all_good(tmp_path: Path, bluetooth_graph: PipeWireGraph) -> None:
+def test_every_check_passes_with_a_transcriber_and_a_headset(tmp_path: Path, bluetooth_graph: PipeWireGraph) -> None:
     settings = Settings(transcriber=make_transcriber(tmp_path / "whisper"))
     checks = run_checks(settings, bluetooth_graph)
     assert all(check.level is CheckLevel.OK for check in checks), [c for c in checks if c.level is not CheckLevel.OK]
@@ -192,7 +192,7 @@ def test_a_headset_microphone_with_an_unreadable_wireplumber_warns(bluetooth_mus
     assert any("autoswitch" in warning for warning in warnings)
 
 
-def test_missing_tools_fail(laptop_graph: PipeWireGraph) -> None:
+def test_missing_tools_are_a_failure_that_names_ffmpeg(laptop_graph: PipeWireGraph) -> None:
     checks = run_checks(Settings(), laptop_graph, tools_present=False)
     assert any(check.level is CheckLevel.FAIL and "ffmpeg" in check.message for check in checks)
 

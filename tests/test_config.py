@@ -137,31 +137,31 @@ def test_overrides_and_tilde_expansion(tmp_path: Path) -> None:
     assert settings.default_mode == "audio"
 
 
-def test_unknown_key_rejected(tmp_path: Path) -> None:
+def test_an_unknown_key_is_rejected_and_named_with_its_section(tmp_path: Path) -> None:
     config_path = write_config(tmp_path, '[audio]\nmic = "x"\n')
     with pytest.raises(ConfigError, match="audio.mic"):
         load_settings(config_path)
 
 
-def test_unknown_section_rejected(tmp_path: Path) -> None:
+def test_an_unknown_section_is_rejected_and_named(tmp_path: Path) -> None:
     config_path = write_config(tmp_path, "[cloud]\nupload = true\n")
     with pytest.raises(ConfigError, match="cloud"):
         load_settings(config_path)
 
 
-def test_invalid_mode_rejected(tmp_path: Path) -> None:
+def test_an_unknown_recording_mode_is_rejected(tmp_path: Path) -> None:
     config_path = write_config(tmp_path, '[recording]\nmode = "both"\n')
     with pytest.raises(ConfigError, match="mode"):
         load_settings(config_path)
 
 
-def test_wrong_type_rejected(tmp_path: Path) -> None:
+def test_a_value_of_the_wrong_type_is_rejected_and_named_by_its_key(tmp_path: Path) -> None:
     config_path = write_config(tmp_path, '[guard]\nsoft_cap_minutes = "long"\n')
     with pytest.raises(ConfigError, match="soft_cap_minutes"):
         load_settings(config_path)
 
 
-def test_malformed_toml_rejected(tmp_path: Path) -> None:
+def test_malformed_toml_is_rejected_with_the_file_named(tmp_path: Path) -> None:
     config_path = write_config(tmp_path, "[recording\n")
     with pytest.raises(ConfigError, match="config.toml"):
         load_settings(config_path)

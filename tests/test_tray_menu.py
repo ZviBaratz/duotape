@@ -55,7 +55,7 @@ def nested_menu() -> list[MenuItem]:
     return [MenuItem(TOP_LEVEL_ITEM_ID, "Top level"), MenuItem(OUTER_ITEM_ID, "Outer", children=(inner,))]
 
 
-def test_layout_shape() -> None:
+def test_the_recording_layout_is_one_submenu_of_items_in_order() -> None:
     warning_lines = ["⚠ Your microphone track has stopped", "⚠ The other side's track has stopped"]
     revision, root = build_layout(recording_menu("Recording 12:34 · audio only", warning_lines), revision=7)
     assert revision == 7

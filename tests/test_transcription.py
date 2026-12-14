@@ -106,7 +106,7 @@ def test_bleed_ignores_different_words() -> None:
     assert mark_speaker_bleed(segments, ME, THEM)[1].text == "sounds good to me"
 
 
-def test_loop_collapse() -> None:
+def test_a_repeated_word_loop_collapses_to_one_word_and_its_count() -> None:
     assert collapse_repetition_loops("testing testing testing testing testing") == "testing [×5]"
 
 
@@ -127,12 +127,12 @@ def test_render_with_no_segments_still_writes_header() -> None:
     assert "[00:00]" not in transcript
 
 
-def test_render_turn_lines() -> None:
+def test_each_turn_is_rendered_with_its_time_and_speaker() -> None:
     transcript = render_transcript(Path("/r/x.mka"), "en", "model.bin", [Segment(65.0, 66.0, THEM, "Hello.")], ME, THEM)
     assert "[01:05] **Them:** Hello." in transcript
 
 
-def test_default_transcript_path() -> None:
+def test_the_default_transcript_path_replaces_only_the_suffix() -> None:
     folder = Path("/r/2026-11-24_1400_x")
     assert default_transcript_path(folder / "2026-11-24_1400_x.mka") == folder / "2026-11-24_1400_x_transcript.md"
     # Nothing but the suffix is dropped: a stem that happens to end in "_audio" keeps it.

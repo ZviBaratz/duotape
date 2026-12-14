@@ -92,7 +92,7 @@ def test_a_snap_obs_is_found(tmp_path: Path) -> None:
     assert find_sandboxed_obs(flatpak_apps_dirs=(tmp_path / "system",), snap_command=snap_command) == "Snap"
 
 
-def test_no_sandboxed_obs(tmp_path: Path) -> None:
+def test_without_flatpak_or_snap_obs_no_sandboxed_obs_is_found(tmp_path: Path) -> None:
     assert find_sandboxed_obs(flatpak_apps_dirs=(tmp_path / "system",), snap_command=tmp_path / "none") is None
 
 

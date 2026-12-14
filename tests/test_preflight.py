@@ -24,7 +24,7 @@ def test_free_space_of_a_folder_that_does_not_exist_yet(tmp_path: Path) -> None:
     assert free_space_gb(tmp_path / "not" / "yet") == free_space_gb(tmp_path)
 
 
-def test_video_unavailable_reasons() -> None:
+def test_video_is_unavailable_while_obs_is_unusable_not_set_up_or_open() -> None:
     settings = Settings()
     installation_problem = "OBS Studio 30.1.2 is too old"
     unusable_obs = video_unavailable_reason(
