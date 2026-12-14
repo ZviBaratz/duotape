@@ -27,13 +27,13 @@ from duotape.package_data import ICON_APP
 from duotape.runtime_paths import RuntimePaths
 from duotape.transcription import transcribe_recording
 from duotape.transcription_job import launch_transcription_unit
+from fakes import FAKE_LAUNCHER as LAUNCHER
 from system_requirements import needs_ffmpeg
 
 TITLE = "Board call"
 SLUG = "board-call"
 MEETING_FOLDER_NAME = f"2026-11-26_1000_{SLUG}"
 OUTPUT_DESCRIPTOR = 7
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 
 
 def holds_the_meeting(argument: str) -> bool:

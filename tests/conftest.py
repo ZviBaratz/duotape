@@ -268,6 +268,22 @@ def act_like_a_fat_drive(monkeypatch: pytest.MonkeyPatch, inside: Path | None = 
     monkeypatch.setattr(os, "mkdir", mkdir_ignoring_the_mode)
 
 
+@pytest.fixture
+def job_files_cannot_be_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every file refuse to be deleted, so a job file that stays behind is warned of.
+
+    Parameters
+    ----------
+    monkeypatch
+        Where ``Path.unlink`` is replaced for the test.
+    """
+
+    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
+
+
 def run_as_another_user(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make duotape take every existing file for someone else's, as if it ran under another user id."""
     another_user_id = os.getuid() + 1

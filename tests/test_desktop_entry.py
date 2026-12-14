@@ -8,9 +8,9 @@ import pytest
 
 from duotape.desktop_entry import DesktopEntryError, render_desktop_entry
 from duotape.package_data import DESKTOP_ENTRY_TEMPLATE
+from fakes import FAKE_LAUNCHER as LAUNCHER
 
 TEMPLATE_PATH = DESKTOP_ENTRY_TEMPLATE
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 
 
 def render(languages: list[str], launcher: Path = LAUNCHER, *, has_audio_only_action: bool = True) -> str:

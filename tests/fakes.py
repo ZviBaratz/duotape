@@ -21,13 +21,14 @@ from duotape.package_data import ICON_RECORDING
 from duotape.pipewire_graph import PipeWireGraph
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_dependencies import SessionDependencies
-from duotape.systemd_units import ManagerStopState, UnitStarter
+from duotape.systemd_units import ManagerStopState, UnitError, UnitStarter
 from duotape.tray_menu import FIRST_WARNING_ITEM_ID, MenuItem
 
 FIXED_NOW = datetime(2026, 11, 24, 15, 0)
 # The server's id of any notification the fake notifier has shown.
 FAKE_NOTIFICATION_ID = 4242
-# What the command line's stand-ins built by ``make_cli_dependencies`` report unless a test says otherwise.
+# The launcher tests hand to the code under test; the stand-ins built by ``make_cli_dependencies`` report it, and the
+# other values below, unless a test says otherwise.
 FAKE_LAUNCHER = Path("/opt/duotape/bin/duotape")
 INERT_UNIT_STATE = "inactive"
 INERT_WALL_CLOCK_S = 0.0
@@ -542,3 +543,86 @@ class FakeScheduler:
                 callback()
                 return
         raise AssertionError(f"no timer pending for {delay_s} s: {self.delays()}")
+
+
+class FakeUnitStarter:
+    """Stands in for ``start_unit``: records each unit it is asked to start, or raises the refusal it was given."""
+
+    def __init__(self, *, refusal: UnitError | None = None) -> None:
+        """Start with nothing started.
+
+        Parameters
+        ----------
+        refusal
+            What every start raises, as systemd's refusal; ``None`` starts every unit.
+        """
+        self.started: list[tuple[str, list[str], dict[str, object]]] = []
+        self.refusal = refusal
+
+    def __call__(self, unit: str, command: list[str], **options: object) -> None:
+        """Record ``(unit, command, options)`` in ``started``, or raise the refusal.
+
+        Parameters
+        ----------
+        unit
+            The unit's name.
+        command
+            The command the unit runs.
+        **options
+            The unit's other settings, such as ``properties`` and ``environment``.
+
+        Raises
+        ------
+        UnitError
+            The refusal, when one was given.
+        """
+        if self.refusal is not None:
+            raise self.refusal
+        self.started.append((unit, list(command), options))
+
+
+class FakeLoadedUnits:
+    """Answers whether systemd holds a unit, noting each unit asked about."""
+
+    def __init__(self, loaded_units: set[str]) -> None:
+        self.loaded_units = loaded_units
+        self.asked: list[str] = []
+
+    def __call__(self, unit: str) -> bool:
+        self.asked.append(unit)
+        return unit in self.loaded_units
+
+
+def launched_unit(launch_unit: Callable[..., bool], *job: object, paths: RuntimePaths, now_s: float) -> str:
+    """Return the name of the unit ``launch_unit`` starts for ``job`` at the wall-clock time ``now_s``.
+
+    No unit is loaded yet, and the unit is started with ``FAKE_LAUNCHER`` and no environment.
+
+    Parameters
+    ----------
+    launch_unit
+        The launcher of one kind of background unit, such as ``launch_transcription_unit``.
+    *job
+        Its positional arguments: what the unit works on.
+    paths
+        The runtime folder its job file goes in.
+    now_s
+        The wall-clock time it launches at, in seconds.
+
+    Returns
+    -------
+    str
+        The name of the one unit it started.
+    """
+    start_unit = FakeUnitStarter()
+    launch_unit(
+        *job,
+        paths=paths,
+        launcher=FAKE_LAUNCHER,
+        environment={},
+        start_unit=start_unit,
+        is_unit_loaded=FakeLoadedUnits(set()),
+        wall_clock=lambda: now_s,
+    )
+    ((unit, _command, _options),) = start_unit.started
+    return unit

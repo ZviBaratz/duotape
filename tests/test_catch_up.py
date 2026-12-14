@@ -55,8 +55,9 @@ from duotape.systemd_units import (
     job_unit_name,
 )
 from duotape.transcription import TRANSCRIPT_SUFFIX
+from fakes import FAKE_LAUNCHER as LAUNCHER
+from fakes import FakeUnitStarter
 
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 BOARD_CALL = "2026-12-05_0936_board-call"
 # What the journal calls that folder: its start timestamp, never its title.
 BOARD_CALL_LABEL = "2026-12-05_0936"
@@ -653,17 +654,6 @@ def test_a_newer_marks_decision_asks_no_unit(recordings_dir: Path) -> None:
 
 
 # --- the catch-up's unit -------------------------------------------------------------------------------------------
-
-
-class FakeUnitStarter:
-    def __init__(self, *, refusal: UnitError | None = None) -> None:
-        self.started: list[tuple[str, list[str], dict[str, object]]] = []
-        self.refusal = refusal
-
-    def __call__(self, unit: str, command: list[str], **options: object) -> None:
-        if self.refusal is not None:
-            raise self.refusal
-        self.started.append((unit, list(command), options))
 
 
 def test_the_catch_up_unit_runs_the_hidden_command_at_low_priority_for_a_limited_time() -> None:

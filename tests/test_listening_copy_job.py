@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import json
 import logging
-import os
 from pathlib import Path
 
 import pytest
@@ -29,23 +28,13 @@ from duotape.notifications import Urgency
 from duotape.package_data import ICON_APP, ICON_RECORDING, ICON_WARNING
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import BACKGROUND_JOB_NICENESS, LISTENING_COPY_UNIT_PREFIX, UnitError
+from fakes import FAKE_LAUNCHER as LAUNCHER
+from fakes import FakeLoadedUnits, FakeUnitStarter, launched_unit
 
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 FOLDER = Path("/home/user/Documents/Recordings/2026-11-26_1000_board-call")
 RECORDING = FOLDER / "2026-11-26_1000_board-call.mka"
 SAVED_NOTICE = ButtonNotice("Saved 00:42", f"The problem & more\n{FOLDER}", ICON_APP, Urgency.NORMAL, replaces_id=4242)
 JOB = ListeningCopyJob(RECORDING, FOLDER, SAVED_NOTICE)
-
-
-class FakeUnitStarter:
-    def __init__(self, *, refusal: UnitError | None = None) -> None:
-        self.started: list[tuple[str, list[str], dict[str, object]]] = []
-        self.refusal = refusal
-
-    def __call__(self, unit: str, command: list[str], **options: object) -> None:
-        if self.refusal is not None:
-            raise self.refusal
-        self.started.append((unit, list(command), options))
 
 
 def test_the_unit_command_holds_only_the_job_file(paths: RuntimePaths) -> None:
@@ -76,18 +65,6 @@ def test_the_job_file_holds_the_recording_the_folder_and_the_raw_saved_notice(pa
     assert job_file.stat().st_mode & 0o777 == 0o600
 
 
-class FakeLoadedUnits:
-    """Answers whether systemd holds a unit, noting each unit asked about."""
-
-    def __init__(self, loaded_units: set[str]) -> None:
-        self.loaded_units = loaded_units
-        self.asked: list[str] = []
-
-    def __call__(self, unit: str) -> bool:
-        self.asked.append(unit)
-        return unit in self.loaded_units
-
-
 def test_a_unit_that_cannot_start_leaves_no_job_file(paths: RuntimePaths) -> None:
     start_unit = FakeUnitStarter(refusal=UnitError("could not start the unit"))
     is_unit_loaded = FakeLoadedUnits(set())
@@ -114,21 +91,6 @@ def make_job(
     return ListeningCopyJob(recording if has_recording else None, folder, SAVED_NOTICE)
 
 
-def launched_unit(job: ListeningCopyJob, paths: RuntimePaths, *, now_s: float) -> str:
-    start_unit = FakeUnitStarter()
-    launch_listening_copy_unit(
-        job,
-        paths=paths,
-        launcher=LAUNCHER,
-        environment={},
-        start_unit=start_unit,
-        is_unit_loaded=FakeLoadedUnits(set()),
-        wall_clock=lambda: now_s,
-    )
-    ((unit, _command, _options),) = start_unit.started
-    return unit
-
-
 @pytest.mark.parametrize("has_recording", [True, False])
 def test_the_listening_copy_unit_is_named_after_its_meeting_folder(
     tmp_path: Path, paths: RuntimePaths, has_recording: bool
@@ -137,17 +99,17 @@ def test_the_listening_copy_unit_is_named_after_its_meeting_folder(
     # recording (only the buttons) is named after its folder too.
     job = make_job(tmp_path, has_recording=has_recording)
     another_job = make_job(tmp_path, "2026-11-26_1100_board-call", has_recording=has_recording)
-    first_unit = launched_unit(job, paths, now_s=1000.0)
+    first_unit = launched_unit(launch_listening_copy_unit, job, paths=paths, now_s=1000.0)
     assert first_unit.startswith(LISTENING_COPY_UNIT_PREFIX)
-    assert launched_unit(job, paths, now_s=2000.0) == first_unit
-    assert launched_unit(another_job, paths, now_s=1000.0) != first_unit
+    assert launched_unit(launch_listening_copy_unit, job, paths=paths, now_s=2000.0) == first_unit
+    assert launched_unit(launch_listening_copy_unit, another_job, paths=paths, now_s=1000.0) != first_unit
 
 
 def test_a_refusal_while_the_folders_listening_copy_runs_starts_nothing_and_says_nothing(
     tmp_path: Path, paths: RuntimePaths
 ) -> None:
     job = make_job(tmp_path)
-    running_unit = launched_unit(job, paths, now_s=1000.0)
+    running_unit = launched_unit(launch_listening_copy_unit, job, paths=paths, now_s=1000.0)
     for job_file in paths.root.iterdir():
         job_file.unlink()
     start_unit = FakeUnitStarter(refusal=UnitError(f"could not start {running_unit}: Unit already exists"))
@@ -234,14 +196,6 @@ def test_an_interrupt_while_the_unit_is_named_leaves_no_job_file(paths: RuntimeP
         )
     assert raised.value is interrupt
     assert list(paths.root.iterdir()) == []
-
-
-@pytest.fixture
-def job_files_cannot_be_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-
-    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
 
 
 def assert_the_deletion_was_warned_of_without_the_meeting(caplog: pytest.LogCaptureFixture) -> None:
