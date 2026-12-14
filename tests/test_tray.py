@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import gc
 import os
-import shutil
 import subprocess
 import sys
-import time
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -32,18 +30,17 @@ from duotape.tray_protocol import (
 )
 from duotape.tray_resident import ResidentDependencies, TrayResident
 from fakes import FakeNotifier
-from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
-from system_requirements import needs_gi
+from private_bus import (
+    PRIVATE_BUS_MAIN_LOOP_MARKS,
+    PROCESS_START_TIMEOUT_S,
+    READY_LINE,
+    REPLY_TIMEOUT_S,
+    read_line_within,
+    serve_main_loop,
+    stop_process,
+)
 
-# PyGObject's own asyncio support warns on Python 3.14 each time the test runs a main-context iteration.
-pytestmark = [
-    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
-    # Gio's register_object is deprecated in favour of a variant that PyGObject does not expose yet.
-    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
-    pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed"),
-    needs_gi,
-]
+pytestmark = PRIVATE_BUS_MAIN_LOOP_MARKS
 # The fake watcher owns the watcher's name, prints "registered <service>" for each item that registers, answers
 # "is a host registered" from its second argument ("1" or "0"), and on the stdin line "host" gains a host. An optional
 # fifth argument is how many registrations it refuses first, with a D-Bus error, printing "refused <service>".
@@ -102,7 +99,6 @@ GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, on_stdi
 print("ready", flush=True)
 GLib.MainLoop().run()
 """
-REPLY_TIMEOUT_S = 5
 # How long a test waits to be sure that nothing more happens.
 QUIET_PERIOD_S = 0.3
 BUS_DAEMON_NAME = "org.freedesktop.DBus"
@@ -125,17 +121,6 @@ NESTED_MENU = [
         children=(MenuItem(MEETING_ITEM_ID, "Tue 2 Dec, 09:36", children=MEETING_ACTIONS),),
     ),
 ]
-
-
-def serve_main_loop(until: Callable[[], bool], timeout_s: float = REPLY_TIMEOUT_S) -> None:
-    """Run the default main context, where the tray and the answers arrive, until ``until`` holds or time runs out."""
-    from gi.repository import GLib
-
-    context = GLib.MainContext.default()
-    deadline = time.monotonic() + timeout_s
-    while not until() and time.monotonic() < deadline:
-        context.iteration(False)
-        time.sleep(0.01)
 
 
 def start_watcher(bus_address: str, *, has_host: bool, registrations_to_refuse: int = 0) -> subprocess.Popen[str]:

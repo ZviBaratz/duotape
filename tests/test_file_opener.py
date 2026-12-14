@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -14,9 +13,17 @@ from pathlib import Path
 import pytest
 
 from duotape.file_opener import OPEN_URI_INTERFACE, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, open_file
-from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
-from system_requirements import needs_gi
-from test_file_manager import QUIET_PERIOD_S, REPLY_TIMEOUT_S, serve_main_loop
+from private_bus import (
+    PROCESS_START_TIMEOUT_S,
+    READY_LINE,
+    REPLY_TIMEOUT_S,
+    raise_from_fallback,
+    read_line_within,
+    serve_main_loop,
+    stop_process,
+)
+from system_requirements import needs_dbus_daemon, needs_gi
+from test_file_manager import QUIET_PERIOD_S
 
 # PyGObject's own asyncio support warns on Python 3.14 each time the test runs a main-context iteration.
 pytestmark = pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning")
@@ -76,7 +83,6 @@ connection.call_sync(
 print("ready", flush=True)
 GLib.MainLoop().run()
 """
-needs_dbus_daemon = pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
 
 
 PORTAL_OPENED = 0
@@ -225,10 +231,6 @@ def test_open_file_refuses_a_link(tmp_path: Path, caplog: pytest.LogCaptureFixtu
 
 def count_open_descriptors() -> int:
     return len(os.listdir("/proc/self/fd"))
-
-
-def raise_from_fallback(_file: Path) -> None:
-    raise RuntimeError("fallback failed")
 
 
 @needs_dbus_daemon

@@ -1,21 +1,41 @@
-"""A private D-Bus bus for tests, and helpers to run fake services on it in child processes."""
+"""A private D-Bus bus for tests, helpers to run fake services on it in child processes, and to serve the main loop.
+
+PyGObject is imported only inside ``serve_main_loop``, so the modules that import this one load without it.
+"""
 
 from __future__ import annotations
 
 import select
 import shutil
 import subprocess
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO
 
 import pytest
 
+from system_requirements import needs_dbus_daemon, needs_gi
+
 DBUS_DAEMON = shutil.which("dbus-daemon")
 PROCESS_EXIT_TIMEOUT_S = 5
 PROCESS_START_TIMEOUT_S = 10
 READY_LINE = "ready"
+# How long a test waits for an answer over the bus, or lets the main loop run for one by default.
+REPLY_TIMEOUT_S = 5
+# The pause between two main-context iterations while ``serve_main_loop`` waits.
+MAIN_LOOP_POLL_INTERVAL_S = 0.01
+# The marks of a module whose tests serve the main loop against a private bus.
+PRIVATE_BUS_MAIN_LOOP_MARKS = [
+    # PyGObject's own asyncio support warns on Python 3.14 each time the test runs a main-context iteration.
+    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
+    # Gio's register_object is deprecated in favour of a variant that PyGObject does not expose yet.
+    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
+    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
+    needs_dbus_daemon,
+    needs_gi,
+]
 # A bus of its own, whose only service files are the test's own; nothing on it is started on demand. Its socket is
 # abstract, because a socket file's path may hold only 107 bytes and a temporary folder's path can be longer.
 PRIVATE_BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -50,6 +70,41 @@ def stop_process(process: subprocess.Popen[str]) -> None:
         process.wait()
     if process.stdout is not None:
         process.stdout.close()
+
+
+def serve_main_loop(until: Callable[[], bool], timeout_s: float = REPLY_TIMEOUT_S) -> None:
+    """Run the default main context, where answers, signals and timers arrive, until ``until`` holds or time runs out.
+
+    Parameters
+    ----------
+    until
+        Asked before each iteration; serving stops once it returns true.
+    timeout_s
+        The longest it serves, in seconds.
+    """
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + timeout_s
+    while not until() and time.monotonic() < deadline:
+        context.iteration(False)
+        time.sleep(MAIN_LOOP_POLL_INTERVAL_S)
+
+
+def raise_from_fallback(_path: Path) -> None:
+    """Stand in for ``open_in_scope`` as a fallback that fails, after the bus call did not open the path.
+
+    Parameters
+    ----------
+    _path
+        The folder or file to open (unused).
+
+    Raises
+    ------
+    RuntimeError
+        Always.
+    """
+    raise RuntimeError("fallback failed")
 
 
 @pytest.fixture

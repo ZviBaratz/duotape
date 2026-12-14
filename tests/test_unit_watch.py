@@ -2,30 +2,28 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Iterator
 
 import pytest
 
 from duotape import unit_watch
 from duotape.unit_watch import STATE_WHEN_UNKNOWN_AT_START, UnitWatch
-from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
-from system_requirements import needs_gi
+from private_bus import (
+    PRIVATE_BUS_MAIN_LOOP_MARKS,
+    PROCESS_START_TIMEOUT_S,
+    READY_LINE,
+    REPLY_TIMEOUT_S,
+    read_line_within,
+    serve_main_loop,
+    stop_process,
+)
 
-pytestmark = [
-    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
-    pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed"),
-    needs_gi,
-]
+pytestmark = PRIVATE_BUS_MAIN_LOOP_MARKS
 SESSION_UNIT_NAME = "duotape-session.service"
 TRANSCRIPTION_UNIT_NAME = "duotape-transcribe-0001.service"
 UNRELATED_UNIT_NAME = "obs.service"
-REPLY_TIMEOUT_S = 5
 QUIET_PERIOD_S = 0.4
 # Shorter than the fake's slow replies, so a slow call times out.
 TEST_CALL_TIMEOUT_MS = 200
@@ -232,17 +230,6 @@ GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, on_stdi
 print("ready", flush=True)
 GLib.MainLoop().run()
 """
-
-
-def serve_main_loop(until: Callable[[], bool], timeout_s: float = REPLY_TIMEOUT_S) -> None:
-    """Run the default main context, where the watch's signals and timers arrive, until ``until`` holds."""
-    from gi.repository import GLib
-
-    context = GLib.MainContext.default()
-    deadline = time.monotonic() + timeout_s
-    while not until() and time.monotonic() < deadline:
-        context.iteration(False)
-        time.sleep(0.01)
 
 
 def start_fake_systemd(bus_address: str, *units: str) -> subprocess.Popen[str]:

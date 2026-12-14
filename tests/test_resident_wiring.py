@@ -13,7 +13,6 @@ is therefore not caught here.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -29,25 +28,11 @@ from duotape.tray_protocol import RESIDENT_ITEM_ID, SNI_BUS_NAME_PREFIX
 from duotape.tray_resident import ResidentDependencies, TrayResident
 from duotape.unit_watch import UnitWatch
 from fakes import FakeNotifier, FakeScheduler
-from private_bus import read_line_within, stop_process
-from system_requirements import needs_gi
+from private_bus import PRIVATE_BUS_MAIN_LOOP_MARKS, REPLY_TIMEOUT_S, read_line_within, serve_main_loop, stop_process
 from test_tray import get_icon_name, get_item_id, has_owner, make_tray, start_watcher, stop_watcher
-from test_unit_watch import (
-    QUIET_PERIOD_S,
-    REPLY_TIMEOUT_S,
-    SESSION_UNIT_NAME,
-    send_command,
-    serve_main_loop,
-    start_fake_systemd,
-)
+from test_unit_watch import QUIET_PERIOD_S, SESSION_UNIT_NAME, send_command, start_fake_systemd
 
-pytestmark = [
-    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
-    pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed"),
-    needs_gi,
-]
+pytestmark = PRIVATE_BUS_MAIN_LOOP_MARKS
 
 
 def icon_bus_name(export_number: int) -> str:
