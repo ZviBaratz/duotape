@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
 import stat
@@ -99,15 +98,11 @@ def test_discarding_a_job_file_that_is_gone_says_nothing(paths: RuntimePaths, ca
     assert caplog.records == []
 
 
+@pytest.mark.usefixtures("job_files_cannot_be_deleted")
 def test_a_job_file_that_cannot_be_discarded_is_warned_of_without_raising(
-    paths: RuntimePaths, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    paths: RuntimePaths, caplog: pytest.LogCaptureFixture
 ) -> None:
     job_file = write_private_job(paths, JOB_PREFIX, JOB_FIELDS)
-
-    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-
-    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
     discard_private_job(job_file)
     (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert str(job_file) in warning.getMessage()

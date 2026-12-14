@@ -99,7 +99,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
 
 @pytest.fixture
 def runtime_obs_dir(paths: RuntimePaths) -> Path:
-    """The runtime folder's OBS folder, made, as ``runtime_paths`` makes it in a session.
+    """The runtime folder's OBS folder, made with the default mode, as the local fixtures this replaced made it.
 
     A module whose tests need it names it in ``pytestmark``; tests whose runtime folder must stay empty leave it out.
 

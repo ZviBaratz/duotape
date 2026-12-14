@@ -1595,7 +1595,9 @@ def test_a_failed_listening_copy_is_notified_normally(
 
 
 @pytest.mark.parametrize("job_text", [None, "not json"])
-def test_a_broken_listening_copy_job_is_notified_without_a_path(paths: RuntimePaths, job_text: str | None) -> None:
+def test_a_broken_listening_copy_job_is_notified_without_a_path(
+    paths: RuntimePaths, tmp_path: Path, job_text: str | None
+) -> None:
     job_file = paths.root / "listening-copy-job-broken.json"
     if job_text is not None:
         job_file.write_text(job_text, encoding="utf-8")
@@ -1605,7 +1607,7 @@ def test_a_broken_listening_copy_job_is_notified_without_a_path(paths: RuntimePa
     assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
     ((summary, body),) = shown
     assert summary == "No listening copy"
-    assert str(paths.root) not in body
+    assert str(tmp_path) not in body
     assert body.endswith(". The lossless recording is complete.")
 
 
