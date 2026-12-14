@@ -20,12 +20,12 @@ from gi.repository import GLib  # noqa: E402  (the version must be required firs
 from conftest import load_fixture_objects  # noqa: E402
 from duotape import session as session_module  # noqa: E402
 from duotape.config import Settings  # noqa: E402
-from duotape.pipewire_graph import parse_pw_dump  # noqa: E402
+from duotape.pipewire_graph import PipeWireGraph, parse_pw_dump  # noqa: E402
 from duotape.runtime_paths import RuntimePaths  # noqa: E402
 from duotape.session import SessionSupervisor, sleep_serving_events  # noqa: E402
 from duotape.session_dependencies import SessionRequest  # noqa: E402
 from duotape.session_state import read_status  # noqa: E402
-from fakes import make_dependencies  # noqa: E402
+from fakes import FakeSessionDependencies, make_dependencies  # noqa: E402
 
 SIGNAL_BEFORE_LOOP = "signal-before-loop"
 SECOND_SIGNAL_DURING_SAVE = "second-signal-during-save"
@@ -54,14 +54,14 @@ def send_signal_just_before_the_sources_are_installed() -> None:
     session_module.add_unix_signal_source = install_after_a_signal
 
 
-def send_a_second_signal_during_the_save(dependencies: object) -> None:
+def send_a_second_signal_during_the_save(dependencies: FakeSessionDependencies) -> None:
     """Stop the session from inside its main loop, then send a second stop signal while it waits for the recorder.
 
     The first signal's timer is armed only once the main loop installs its signal sources. Armed before ``run()``, it
     could fire while the start's settle sleep serves GLib's events, on a slow machine: a stop during the start, which
     cancels the session instead of testing the save.
     """
-    fake_sleep = dependencies.sleep  # type: ignore[attr-defined]
+    fake_sleep = dependencies.sleep
     install_signal_source = session_module.add_unix_signal_source
     has_armed_first_signal = False
     has_sent_first_signal = False
@@ -92,26 +92,28 @@ def send_a_second_signal_during_the_save(dependencies: object) -> None:
         return install_signal_source(*arguments)
 
     session_module.add_unix_signal_source = arm_the_first_signal_as_the_main_loop_listens
-    dependencies.sleep = sleep_after_a_second_signal  # type: ignore[attr-defined]
+    dependencies.sleep = sleep_after_a_second_signal
 
 
-def send_the_stop_signal_during_a_health_check(supervisor: SessionSupervisor, dependencies: object) -> None:
+def send_the_stop_signal_during_a_health_check(
+    supervisor: SessionSupervisor, dependencies: FakeSessionDependencies
+) -> None:
     """Run a health check during which the unit's stop signal lands, and ffmpeg exits on it.
 
     The signal lands while the check reads the audio graph, which is its slow part and so where a real signal is
     most likely to find it. GLib cannot hand the signal to the supervisor before the check returns.
     """
-    read_graph = dependencies.read_graph  # type: ignore[attr-defined]
+    read_graph = dependencies.read_graph
 
-    def read_graph_while_the_signal_lands() -> object:
-        dependencies.recorders[0].alive = False  # type: ignore[attr-defined]
+    def read_graph_while_the_signal_lands() -> PipeWireGraph:
+        dependencies.recorders[0].alive = False
         send_stop_signal()
         return read_graph()
 
     def run_a_health_check_as_the_signal_lands() -> bool:
-        dependencies.read_graph = read_graph_while_the_signal_lands  # type: ignore[attr-defined]
+        dependencies.read_graph = read_graph_while_the_signal_lands
         # From here on the supervisor sleeps as in production: by serving the pending GLib events.
-        dependencies.sleep = sleep_serving_events  # type: ignore[attr-defined]
+        dependencies.sleep = sleep_serving_events
         supervisor.check_health()
         return GLib.SOURCE_REMOVE
 

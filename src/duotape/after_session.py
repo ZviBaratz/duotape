@@ -20,14 +20,14 @@ the discard neither deletes nor names a video for it, even the late clip the sta
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 from duotape.audio_recorder import ME_TRACK, THEM_TRACK
 from duotape.config import VIDEO_MODE
 from duotape.crash_recovery import CollectedVideo, CrashedVideo, LocatedVideo
 from duotape.discard import CRASHED_DISCARD_NOTE, DiscardOutcome, delete_recording_files, discard_end_notice
-from duotape.notifications import Urgency, notify_once
+from duotape.notifications import OneOffNotifier, Urgency, notify_once
 from duotape.obs_stop import (
     NO_VIDEO_FILE_FOUND_AFTER_A_CRASH,
     OBS_MAY_BE_RECORDING_PROBLEM,
@@ -50,15 +50,13 @@ UNCLEAN_PHASES = (SessionPhase.STARTING, SessionPhase.RECORDING, SessionPhase.ST
 SERVICE_RESULT_ENV_VAR = "SERVICE_RESULT"
 STOPPED_ON_REQUEST_SERVICE_RESULT = "success"
 
-Notify = Callable[..., None]
-
 
 def run_after_session(
     paths: RuntimePaths,
     *,
     environment: Mapping[str, str],
     crashed_video: CrashedVideo,
-    notify: Notify = notify_once,
+    notify: OneOffNotifier = notify_once,
 ) -> int:
     """Report a session that ended without reaching an end state of its own; return the exit code.
 
@@ -104,7 +102,7 @@ def run_after_session(
 
 
 def _finish_a_crashed_discard(
-    paths: RuntimePaths, status: SessionStatus, crashed_video: CrashedVideo, notify: Notify
+    paths: RuntimePaths, status: SessionStatus, crashed_video: CrashedVideo, notify: OneOffNotifier
 ) -> None:
     """Finish the discard a crash interrupted, by the same rules as the supervisor's, and say what is left.
 
@@ -242,7 +240,9 @@ def _unclean_end_phase(folder: str, environment: Mapping[str, str]) -> SessionPh
     return SessionPhase.FAILED
 
 
-def _report_unclean_end(folder: str, phase: SessionPhase, notify: Notify, collected_video: CollectedVideo) -> None:
+def _report_unclean_end(
+    folder: str, phase: SessionPhase, notify: OneOffNotifier, collected_video: CollectedVideo
+) -> None:
     """Tell the user how a session ended that never reached an end state of its own.
 
     Parameters

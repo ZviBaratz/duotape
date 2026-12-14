@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -253,6 +254,40 @@ class FakeSessionControl:
         self.is_closed = True
 
 
+@dataclass(kw_only=True)
+class FakeSessionDependencies(SessionDependencies):
+    """``SessionDependencies`` built of the fakes above, typed as the fakes so a test reaches what they recorded.
+
+    Its factories are typed to return the fakes, and its notifier is a ``FakeNotifier``.
+
+    Attributes
+    ----------
+    clock
+        The clock behind ``monotonic`` and ``sleep``.
+    recorders, trays, backends, session_controls
+        Every recorder, tray icon, OBS backend and served control the factories built, oldest first.
+    listening_copy_jobs
+        Every listening-copy job launched, oldest first.
+    due_marks
+        Every due mark written, as (meeting folder, kind, mark), oldest first.
+    """
+
+    # These five narrow the base's mutable fields to the fakes, which is unsound in general: only tests assign them,
+    # and only with fakes. Pyright flags just the notifier; it does not hold Callable return types invariant.
+    make_recorder: Callable[[AudioRecordingPlan, Path], FakeRecorder]
+    make_obs_backend: Callable[[Callable[[float], None]], FakeObs]
+    notifier: FakeNotifier  # pyright: ignore[reportIncompatibleVariableOverride]
+    make_tray: Callable[[Callable[[int], None], Callable[[], None], Callable[[], None]], FakeTray]
+    serve_control: Callable[[Callable[[str], str]], FakeSessionControl]
+    clock: FakeClock
+    recorders: list[FakeRecorder]
+    trays: list[FakeTray]
+    backends: list[FakeObs]
+    session_controls: list[FakeSessionControl]
+    listening_copy_jobs: list[ListeningCopyJob]
+    due_marks: list[tuple[Path, DueKind, DueMark]]
+
+
 def make_dependencies(
     events: list[str],
     graph: PipeWireGraph,
@@ -271,7 +306,49 @@ def make_dependencies(
     notifier_shows_buttons: bool = True,
     invocation_id: str = "",
     shutting_down: bool = False,
-) -> SessionDependencies:
+) -> FakeSessionDependencies:
+    """Return the supervisor's dependencies built of fakes that record what they are asked to do in ``events``.
+
+    Parameters
+    ----------
+    events
+        The list every fake appends what it was asked to do to.
+    graph
+        The PipeWire graph ``read_graph`` returns, unless ``read_graph`` is given.
+    obs_recording_file
+        Where the fake OBS writes its video.
+    obs_failure
+        The error the fake OBS's launch raises; empty for none.
+    tray_available
+        Whether a tray host shows the fake tray icon.
+    missing_tools
+        The required tools reported missing.
+    free_space_gb
+        The free space reported for any folder.
+    recorder_exit_delay_s
+        How long a fake recorder takes to exit after its interrupt.
+    recorder_survives_start
+        Whether a fake recorder keeps running after its start, or exits at once like an ffmpeg without its device.
+    read_graph
+        Replaces the read of ``graph``.
+    wireplumber_version
+        The WirePlumber version reported, or None for one that cannot be read.
+    leftover_obs_closes
+        Whether the fake OBS's close of a leftover OBS succeeds.
+    transcriber_ready
+        Whether the transcriber is reported ready for any language.
+    notifier_shows_buttons
+        Whether the fake notification server shows buttons.
+    invocation_id
+        The session unit's invocation ID.
+    shutting_down
+        Whether the system is reported to be shutting down.
+
+    Returns
+    -------
+    FakeSessionDependencies
+        The dependencies, with the fakes they build and what those recorded.
+    """
     clock = FakeClock()
     recorders: list[FakeRecorder] = []
     trays: list[FakeTray] = []
@@ -321,7 +398,7 @@ def make_dependencies(
         events.append("shutting-down?")
         return shutting_down
 
-    dependencies = SessionDependencies(
+    return FakeSessionDependencies(
         read_graph=read_graph or (lambda: graph),
         make_recorder=make_recorder,
         make_obs_backend=make_obs_backend,
@@ -344,15 +421,14 @@ def make_dependencies(
         is_transcriber_ready=lambda _language: transcriber_ready,
         serve_control=serve_control,
         invocation_id=invocation_id,
+        clock=clock,
+        recorders=recorders,
+        trays=trays,
+        backends=backends,
+        session_controls=session_controls,
+        listening_copy_jobs=listening_copy_jobs,
+        due_marks=due_marks,
     )
-    dependencies.listening_copy_jobs = listening_copy_jobs  # type: ignore[attr-defined]
-    dependencies.due_marks = due_marks  # type: ignore[attr-defined]
-    dependencies.recorders = recorders  # type: ignore[attr-defined]
-    dependencies.trays = trays  # type: ignore[attr-defined]
-    dependencies.backends = backends  # type: ignore[attr-defined]
-    dependencies.session_controls = session_controls  # type: ignore[attr-defined]
-    dependencies.clock = clock  # type: ignore[attr-defined]
-    return dependencies
 
 
 class FakeScheduler:

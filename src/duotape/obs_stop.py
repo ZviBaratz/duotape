@@ -42,6 +42,7 @@ class ObsReportAndUnit(ObsReport, Protocol):
 
     def has_obs_left_its_unit(self) -> bool:
         """Return whether nothing runs in duotape's OBS unit any more; a failed query reads as "not left"."""
+        ...
 
 
 class ObsToClose(ObsReportAndUnit, Protocol):
