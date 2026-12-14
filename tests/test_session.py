@@ -381,7 +381,7 @@ def test_a_stop_is_requested_even_when_showing_saving_fails(paths, settings, lap
     # A notification server that fails, or hangs, must not keep the recording going: the stop is asked for first.
     supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
 
-    def show_that_fails(_key: str, _summary: str, _body: str, **_options: object) -> None:
+    def show_that_fails(key: str, summary: str, body: str, **options: object) -> None:
         raise RuntimeError("the notification server went away")
 
     dependencies.notifier.show = show_that_fails
@@ -449,6 +449,7 @@ def test_watchdog_reports_stale_obs_state(paths, settings, laptop_graph, tmp_pat
     supervisor.check_health(elapsed_s=30)
     status = read_status(paths.status_file)
     assert status is not None and "video-stopped" not in status.warnings
+    assert obs.state is not None
     obs.state = dataclasses.replace(obs.state, written_at=obs.state.written_at - 60)  # OBS died; nobody writes
     supervisor.check_health(elapsed_s=35)
     status = read_status(paths.status_file)
@@ -1236,6 +1237,7 @@ def test_a_missing_video_file_says_where_to_look(paths, settings, laptop_graph, 
     supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
     obs = dependencies.backends[0]
     obs.stop_recording = lambda: None
+    assert obs.state is not None
     obs.state = dataclasses.replace(obs.state, recording=False)  # OBS confirmed the stop but named no file
     supervisor.stop()
     notification = final_notification(dependencies)
@@ -1512,7 +1514,7 @@ def test_an_unexpected_start_error_is_reported_and_cleaned_up(paths, settings, l
     def make_obs_backend_with_a_bug(sleep):
         obs = make_obs_backend(sleep)
 
-        def start_recording_with_a_bug(_desktop_device: str, _mic_device: str) -> None:
+        def start_recording_with_a_bug(desktop_device: str, mic_device: str) -> None:
             raise KeyError("an unexpected key in OBS's state")
 
         obs.start_recording = start_recording_with_a_bug
@@ -1760,6 +1762,7 @@ def test_a_video_session_stops_itself_when_video_and_audio_are_both_gone(
     supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
     dependencies.recorders[0].alive = False
     obs = dependencies.backends[0]
+    assert obs.state is not None
     obs.state = dataclasses.replace(obs.state, written_at=obs.state.written_at - 60)  # OBS died; nobody writes
     supervisor.check_health(elapsed_s=30)
     assert "request_stop" not in events  # one report could be stale; the next check confirms it
@@ -1774,6 +1777,7 @@ def test_one_stale_obs_report_does_not_stop_a_video_session(paths, settings, lap
     supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
     dependencies.recorders[0].alive = False
     obs = dependencies.backends[0]
+    assert obs.state is not None
     fresh_state = obs.state
     obs.state = dataclasses.replace(fresh_state, written_at=fresh_state.written_at - 60)
     supervisor.check_health(elapsed_s=30)
@@ -2838,6 +2842,7 @@ def test_an_unconfirmed_obs_stop_without_this_recordings_video_is_never_clean(
     ]
     assert final_notification(dependencies)["summary"] == "Discarded, with problems"
     obs = dependencies.backends[0]
+    assert obs.state is not None
     if obs.state.last_recording:
         assert obs.recording_file.read_bytes() == b"an earlier recording"  # not this recording's, so not touched
 
@@ -2858,6 +2863,7 @@ def test_a_confirmed_obs_stop_without_this_recordings_video_says_where_to_look(
     assert items_left == [no_video_sentence, *items_after_the_missing_video]
     assert final_notification(dependencies)["summary"] == "Discarded, with problems"
     obs = dependencies.backends[0]
+    assert obs.state is not None
     if obs.state.last_recording:
         assert obs.recording_file.read_bytes() == b"an earlier recording"  # not this recording's, so not touched
 
@@ -2968,6 +2974,7 @@ def test_a_report_written_after_a_given_up_obs_exited_is_never_used(
     obs = dependencies.backends[0]
     users_own_recording = obs.recording_file.with_name("my own screen recording.mkv")
     users_own_recording.write_bytes(b"mkv")
+    assert obs.state is not None
     obs.state = dataclasses.replace(obs.state, recording=False, last_recording=str(users_own_recording))
     discard_from_the_tray(supervisor, dependencies)
     supervisor.stop()
@@ -3251,6 +3258,7 @@ def test_a_discard_that_crashed_after_the_video_was_given_up_is_finished_by_its_
     supervisor.start()
     folder = supervisor._folder
     discard_from_the_tray(supervisor, dependencies)
+    assert dependencies.backends[0].state is not None
     write_the_obs_report(paths, dependencies.backends[0].state)
     files_obs_wrote = sorted(path.name for path in settings.recordings_dir.iterdir() if path.is_file())
     notices: list[tuple[str, str]] = []
@@ -3284,6 +3292,7 @@ def crash_after_a_late_obs_start(paths, settings, laptop_graph, tmp_path, *, exi
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=exits)
     supervisor.start()
     obs = dependencies.backends[0]
+    assert obs.state is not None
     write_the_obs_report(paths, obs.state)
     return supervisor._folder, obs.recording_file
 
@@ -3453,6 +3462,7 @@ def save_after_a_late_obs_start(paths, settings, laptop_graph, tmp_path, *, exit
     supervisor.start()
     obs = dependencies.backends[0]
     if confirms_the_stop:
+        assert obs.state is not None
         obs.state = dataclasses.replace(obs.state, recording=False)
     supervisor.stop()
     status = read_status(paths.status_file)
@@ -3601,6 +3611,7 @@ def test_the_save_never_collects_a_recording_reported_after_the_given_up_obs_exi
     obs = dependencies.backends[0]
     users_own_recording = obs.recording_file.with_name("my own screen recording.mkv")
     users_own_recording.write_bytes(b"mkv")
+    assert obs.state is not None
     obs.state = dataclasses.replace(obs.state, recording=False, last_recording=str(users_own_recording))
     supervisor.stop()
     status = read_status(paths.status_file)
@@ -3782,6 +3793,7 @@ def test_a_video_obs_names_only_as_it_closes_is_deleted(paths, settings, laptop_
 
     def shut_down_naming_the_video() -> bool:
         obs.recording_file.write_bytes(b"mp4")
+        assert obs.state is not None
         obs.state = dataclasses.replace(obs.state, recording=False, last_recording=str(obs.recording_file))
         return shutdown()
 
