@@ -1,29 +1,9 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
-import pytest
-
 from duotape.pipewire_graph import PipeWireGraph, parse_pw_dump
 
-FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BLUEZ_OUTPUT = "bluez_output.AA:BB:CC:DD:EE:FF"
 BLUEZ_INPUT = "bluez_input.AA:BB:CC:DD:EE:FF"
-
-
-def load_fixture(name: str) -> list[dict]:
-    return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
-
-
-@pytest.fixture
-def laptop_graph() -> PipeWireGraph:
-    return parse_pw_dump(load_fixture("pw_dump_laptop.json"))
-
-
-@pytest.fixture
-def bluetooth_graph() -> PipeWireGraph:
-    return parse_pw_dump(load_fixture("pw_dump_bluetooth_call.json"))
 
 
 def test_defaults_parsed(laptop_graph: PipeWireGraph) -> None:

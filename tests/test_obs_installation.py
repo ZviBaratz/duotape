@@ -16,6 +16,7 @@ from duotape.obs_installation import (
     read_obs_version,
     read_tray_labels,
 )
+from process_results import exits_with, fails_with
 
 
 def make_proc(tmp_path: Path, process_names: dict[str, str]) -> Path:
@@ -59,20 +60,6 @@ def test_a_process_that_ends_while_it_is_read_is_skipped(tmp_path: Path) -> None
 )
 def test_the_version_is_read_from_obs_version(output: str, version: tuple[int, int, int] | None) -> None:
     assert parse_obs_version(output) == version
-
-
-def fails_with(error: Exception):
-    def run(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
-        raise error
-
-    return run
-
-
-def exits_with(returncode: int, stdout: str):
-    def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
-
-    return run
 
 
 @pytest.mark.parametrize(
