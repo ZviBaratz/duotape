@@ -65,6 +65,9 @@ from whisper_fakes import (
     whisper_that_reaches_its_limit,
 )
 
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
+
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 SUBPROCESS_TIMEOUT_S = 30
 
@@ -170,13 +173,6 @@ def live_phase_names(paths: RuntimePaths) -> str:
     """Return the phases the transcription phase files say now, for an event log: "waiting", "making" or "none"."""
     phase_names = [str(progress.phase) for progress in read_live_phases(paths, lambda _pid: True)]
     return ", ".join(phase_names) or "none"
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path)
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
 
 
 def test_toggle_starts_when_status_stale(paths: RuntimePaths) -> None:
@@ -1599,7 +1595,9 @@ def test_a_failed_listening_copy_is_notified_normally(
 
 
 @pytest.mark.parametrize("job_text", [None, "not json"])
-def test_a_broken_listening_copy_job_is_notified_without_a_path(paths: RuntimePaths, job_text: str | None) -> None:
+def test_a_broken_listening_copy_job_is_notified_without_a_path(
+    paths: RuntimePaths, tmp_path: Path, job_text: str | None
+) -> None:
     job_file = paths.root / "listening-copy-job-broken.json"
     if job_text is not None:
         job_file.write_text(job_text, encoding="utf-8")
@@ -1609,7 +1607,7 @@ def test_a_broken_listening_copy_job_is_notified_without_a_path(paths: RuntimePa
     assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
     ((summary, body),) = shown
     assert summary == "No listening copy"
-    assert str(paths.root) not in body
+    assert str(tmp_path) not in body
     assert body.endswith(". The lossless recording is complete.")
 
 

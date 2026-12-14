@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from duotape.file_manager import FILE_MANAGER_BUS_NAME, FILE_MANAGER_OBJECT_PATH, open_folder, open_in_scope
-from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
-from system_requirements import needs_gi
+from private_bus import (
+    PROCESS_START_TIMEOUT_S,
+    READY_LINE,
+    REPLY_TIMEOUT_S,
+    raise_from_fallback,
+    read_line_within,
+    serve_main_loop,
+    stop_process,
+)
+from system_requirements import needs_dbus_daemon, needs_gi
 
 # PyGObject's own asyncio support warns on Python 3.14 each time the test runs a main-context iteration.
 pytestmark = pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning")
@@ -51,21 +57,8 @@ connection.call_sync(
 print("ready", flush=True)
 GLib.MainLoop().run()
 """
-# How long the tests let the main loop run for the file manager's answer.
-REPLY_TIMEOUT_S = 5
 # How long a test waits to be sure no fallback follows an answer.
 QUIET_PERIOD_S = 0.3
-
-
-def serve_main_loop(until: Callable[[], bool], timeout_s: float) -> None:
-    """Run the default main context, where the call's answer arrives, until ``until`` holds or time runs out."""
-    from gi.repository import GLib
-
-    context = GLib.MainContext.default()
-    deadline = time.monotonic() + timeout_s
-    while not until() and time.monotonic() < deadline:
-        context.iteration(False)
-        time.sleep(0.01)
 
 
 @pytest.fixture
@@ -79,7 +72,7 @@ def fake_file_manager(private_bus_address: str) -> Iterator[subprocess.Popen[str
     stop_process(file_manager)
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_the_file_manager_is_asked_over_dbus(
     private_bus_address: str, fake_file_manager: subprocess.Popen[str], tmp_path: Path
@@ -94,7 +87,7 @@ def test_the_file_manager_is_asked_over_dbus(
     assert fallback_folders == []
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_the_activation_token_is_the_startup_id(
     private_bus_address: str, fake_file_manager: subprocess.Popen[str], tmp_path: Path
@@ -103,7 +96,7 @@ def test_the_activation_token_is_the_startup_id(
     assert read_line_within(fake_file_manager.stdout, REPLY_TIMEOUT_S) == f"ShowFolders {tmp_path.as_uri()} 'tok-1'"
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_open_folder_says_when_it_is_done_after_a_reply(
     private_bus_address: str, fake_file_manager: subprocess.Popen[str], tmp_path: Path
@@ -122,7 +115,7 @@ def test_open_folder_says_when_it_is_done_after_a_reply(
     assert fallback_folders == []
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_open_folder_says_when_it_is_done_after_the_fallback(private_bus_address: str, tmp_path: Path) -> None:
     fallback_folders: list[Path] = []
@@ -151,7 +144,7 @@ def test_open_folder_says_when_it_is_done_for_an_unreachable_bus(tmp_path: Path)
     assert done_calls == [True]
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_without_a_file_manager_on_the_bus_xdg_open_runs_in_a_scope(private_bus_address: str, tmp_path: Path) -> None:
     fallback_folders: list[Path] = []
@@ -192,10 +185,6 @@ def test_without_xdg_open_nothing_is_launched(tmp_path: Path) -> None:
     assert launches.commands == []
 
 
-def raise_from_fallback(_folder: Path) -> None:
-    raise RuntimeError("fallback failed")
-
-
 @needs_gi
 def test_on_done_runs_once_when_the_fallback_raises_for_an_unreachable_bus(tmp_path: Path) -> None:
     done_calls: list[bool] = []
@@ -209,7 +198,7 @@ def test_on_done_runs_once_when_the_fallback_raises_for_an_unreachable_bus(tmp_p
     assert done_calls == [True]
 
 
-@pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+@needs_dbus_daemon
 @needs_gi
 def test_on_done_runs_once_when_the_fallback_raises_after_a_failed_call(
     private_bus_address: str, tmp_path: Path

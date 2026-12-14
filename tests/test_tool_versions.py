@@ -11,6 +11,7 @@ from duotape.tool_versions import (
     read_systemd_version,
     too_old_systemd_message,
 )
+from process_results import exits_with, fails_with
 
 SYSTEMCTL_VERSION_OUTPUT = "systemd 259 (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX +APPARMOR\n"
 
@@ -20,28 +21,14 @@ def test_the_systemd_version_is_read_from_the_first_line() -> None:
     assert parse_systemd_version("not systemd at all") is None
 
 
-def finishes_with(returncode: int, stdout: str):
-    def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
-
-    return run
-
-
-def fails_with(error: Exception):
-    def run(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
-        raise error
-
-    return run
-
-
 def test_systemctl_is_asked_for_its_version() -> None:
-    assert read_systemd_version(run=finishes_with(0, SYSTEMCTL_VERSION_OUTPUT)) == 259
+    assert read_systemd_version(run=exits_with(0, SYSTEMCTL_VERSION_OUTPUT)) == 259
 
 
 @pytest.mark.parametrize(
     "run",
     [
-        finishes_with(1, ""),
+        exits_with(1, ""),
         fails_with(FileNotFoundError("systemctl")),
         fails_with(subprocess.TimeoutExpired("systemctl", 10)),
     ],

@@ -11,6 +11,7 @@ from duotape.wireplumber import (
     read_autoswitch_setting,
     read_wireplumber_version,
 )
+from process_results import exits_with, fails_with
 
 # What `wireplumber --version` printed on Ubuntu 26.04 (2026-11-25).
 VERSION_OUTPUT = "wireplumber\nCompiled with libwireplumber 0.5.13\nLinked with libwireplumber 0.5.13\n"
@@ -40,20 +41,6 @@ def test_the_autoswitch_setting_is_read(output: str, is_on: bool | None) -> None
 def test_the_far_side_survives_the_switch_from_0_5_13(version: tuple[int, int, int], keeps_it: bool) -> None:
     # WirePlumber 0.5.13 added the headset speaker node that exists in both modes ("support for loopback sink nodes").
     assert keeps_the_far_side_across_the_switch(version) is keeps_it
-
-
-def fails_with(error: Exception):
-    def run(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
-        raise error
-
-    return run
-
-
-def exits_with(returncode: int, stdout: str):
-    def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
-
-    return run
 
 
 @pytest.mark.parametrize(

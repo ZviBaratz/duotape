@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,17 +13,9 @@ import pytest
 
 from duotape import session_control
 from duotape.session_control import SessionControlError, request_discard, serve_session_control
-from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
-from system_requirements import needs_gi
+from private_bus import PRIVATE_BUS_MAIN_LOOP_MARKS, PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
 
-pytestmark = [
-    pytest.mark.filterwarnings("ignore:'asyncio\\..*' is deprecated:DeprecationWarning"),
-    # Gio's register_object is deprecated in favour of a variant that PyGObject does not expose yet.
-    pytest.mark.filterwarnings("ignore:Gio.DBusConnection.register_object is deprecated:DeprecationWarning"),
-    pytest.mark.filterwarnings("ignore:GLib.unix_signal_add_full is deprecated"),
-    pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed"),
-    needs_gi,
-]
+pytestmark = PRIVATE_BUS_MAIN_LOOP_MARKS
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 ANSWER_PREFIX = "answered:"
 # A supervisor of its own: it serves the control, answers each discard with the ID it was given, and runs until stopped.

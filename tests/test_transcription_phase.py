@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import stat
-from pathlib import Path
 
 import pytest
 
@@ -18,13 +17,6 @@ from duotape.transcription_phase import (
 
 WAITING_AT_0936 = TranscriptionProgress(TranscriptionPhase.WAITING, "09:36")
 MAKING_WITHOUT_TIME = TranscriptionProgress(TranscriptionPhase.MAKING, "")
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    root = tmp_path / "duotape"
-    root.mkdir()
-    return RuntimePaths(root)
 
 
 def test_a_written_phase_is_read_back_and_removed(paths: RuntimePaths) -> None:

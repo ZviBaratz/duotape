@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import json
 import logging
-import os
 import stat
 from pathlib import Path
 
@@ -22,16 +21,10 @@ from duotape.transcription_job import (
     take_transcription_job,
     write_transcription_job,
 )
+from fakes import FAKE_LAUNCHER as LAUNCHER
+from fakes import FakeLoadedUnits, FakeUnitStarter, launched_unit
 
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 RECORDING = Path("/home/user/Documents/Recordings/2026-11-26_1000_board-call/2026-11-26_1000_board-call.mka")
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path / "runtime")
-    runtime_paths.root.mkdir(mode=0o700)
-    return runtime_paths
 
 
 def test_a_job_file_is_owner_only_and_read_once(paths: RuntimePaths) -> None:
@@ -58,17 +51,6 @@ def test_a_missing_or_broken_job_is_an_error(paths: RuntimePaths, job_text: str 
     assert not job_file.exists()
 
 
-class FakeUnitStarter:
-    def __init__(self, *, refusal: UnitError | None = None) -> None:
-        self.started: list[tuple[str, list[str], dict[str, object]]] = []
-        self.refusal = refusal
-
-    def __call__(self, unit: str, command: list[str], **options: object) -> None:
-        if self.refusal is not None:
-            raise self.refusal
-        self.started.append((unit, list(command), options))
-
-
 def test_the_transcription_units_arguments_hold_only_the_job_file(paths: RuntimePaths) -> None:
     # It waits up to two hours for the call to end; a path in its arguments named the meeting that whole time.
     start_unit = FakeUnitStarter()
@@ -84,18 +66,6 @@ def test_the_transcription_units_arguments_hold_only_the_job_file(paths: Runtime
     assert "--wait-for-call-end" in command and "--notify" in command
     assert json.loads(job_file.read_text(encoding="utf-8")) == {"recording": str(RECORDING), "language": "de"}
     assert options["properties"] == ["Nice=10"]
-
-
-class FakeLoadedUnits:
-    """Answers whether systemd holds a unit, noting each unit asked about."""
-
-    def __init__(self, loaded_units: set[str]) -> None:
-        self.loaded_units = loaded_units
-        self.asked: list[str] = []
-
-    def __call__(self, unit: str) -> bool:
-        self.asked.append(unit)
-        return unit in self.loaded_units
 
 
 NO_UNIT_LOADED = FakeLoadedUnits(set())
@@ -161,14 +131,6 @@ def test_an_interrupt_while_the_unit_is_named_leaves_no_job_file(paths: RuntimeP
         )
     assert raised.value is interrupt
     assert list(paths.root.iterdir()) == []
-
-
-@pytest.fixture
-def job_files_cannot_be_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-
-    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
 
 
 def assert_the_deletion_was_warned_of_without_the_meeting(caplog: pytest.LogCaptureFixture) -> None:
@@ -238,37 +200,21 @@ def make_recording(parent: Path, folder_name: str = "2026-11-26_1000_board-call"
     return recording
 
 
-def launched_unit(recording: Path, paths: RuntimePaths, *, now_s: float) -> str:
-    start_unit = FakeUnitStarter()
-    launch_transcription_unit(
-        recording,
-        "en",
-        paths=paths,
-        launcher=LAUNCHER,
-        environment={},
-        start_unit=start_unit,
-        is_unit_loaded=NO_UNIT_LOADED,
-        wall_clock=lambda: now_s,
-    )
-    ((unit, _command, _options),) = start_unit.started
-    return unit
-
-
 def test_the_transcription_unit_is_named_after_its_meeting_folder(tmp_path: Path, paths: RuntimePaths) -> None:
     # One name for one folder, whenever it is launched, so systemd never runs two transcriptions of one recording.
     recording = make_recording(tmp_path)
     another_recording = make_recording(tmp_path, "2026-11-26_1100_board-call")
-    first_unit = launched_unit(recording, paths, now_s=1000.0)
+    first_unit = launched_unit(launch_transcription_unit, recording, "en", paths=paths, now_s=1000.0)
     assert first_unit.startswith(TRANSCRIBE_UNIT_PREFIX)
-    assert launched_unit(recording, paths, now_s=2000.0) == first_unit
-    assert launched_unit(another_recording, paths, now_s=1000.0) != first_unit
+    assert launched_unit(launch_transcription_unit, recording, "en", paths=paths, now_s=2000.0) == first_unit
+    assert launched_unit(launch_transcription_unit, another_recording, "en", paths=paths, now_s=1000.0) != first_unit
 
 
 def test_a_refusal_while_the_folders_transcription_runs_starts_nothing_and_says_nothing(
     tmp_path: Path, paths: RuntimePaths
 ) -> None:
     recording = make_recording(tmp_path)
-    running_unit = launched_unit(recording, paths, now_s=1000.0)
+    running_unit = launched_unit(launch_transcription_unit, recording, "en", paths=paths, now_s=1000.0)
     for job_file in paths.root.iterdir():
         job_file.unlink()
     start_unit = FakeUnitStarter(refusal=UnitError(f"could not start {running_unit}: Unit already exists"))

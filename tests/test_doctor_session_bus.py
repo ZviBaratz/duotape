@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -19,9 +18,10 @@ from duotape.session_bus_checks import (
 )
 from duotape.tray_protocol import WATCHER_BUS_NAME, WATCHER_OBJECT_PATH
 from private_bus import PROCESS_START_TIMEOUT_S, READY_LINE, read_line_within, stop_process
+from system_requirements import needs_dbus_daemon
 
 pytest.importorskip("gi")
-pytestmark = pytest.mark.skipif(shutil.which("dbus-daemon") is None, reason="dbus-daemon is not installed")
+pytestmark = needs_dbus_daemon
 NO_BUS_ADDRESS = "unix:path=/nonexistent/duotape-test-bus"
 
 # Run in a child process, so its main loop answers while the test blocks in the check's call.

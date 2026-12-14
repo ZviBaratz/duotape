@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-from pathlib import Path
 
 import pytest
 
@@ -23,6 +22,8 @@ from duotape.session_control import SessionControlError
 from duotape.session_state import SessionPhase, SessionStatus, write_status
 from fakes import make_cli_dependencies
 
+# Each runtime folder here has its OBS folder too, as ``runtime_paths`` makes it in a session.
+pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
 STARTED_AT = "2026-12-02T09:36:00"
 FOLDER = "/recordings/2026-12-02_0936_standup"
 INVOCATION_ID = "0123456789abcdef0123456789abcdef"
@@ -112,13 +113,6 @@ def recording_status(
     return SessionStatus(
         phase, "audio", STARTED_AT, FOLDER, warnings=warnings or [], is_discard_requested=is_discard_requested
     )
-
-
-@pytest.fixture
-def paths(tmp_path: Path) -> RuntimePaths:
-    runtime_paths = RuntimePaths(tmp_path)
-    runtime_paths.obs_dir.mkdir(parents=True)
-    return runtime_paths
 
 
 @pytest.fixture

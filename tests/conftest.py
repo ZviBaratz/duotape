@@ -12,6 +12,7 @@ import pytest
 
 from duotape.config import CONFIG_ENV_VAR
 from duotape.pipewire_graph import PipeWireGraph, parse_pw_dump
+from duotape.runtime_paths import RuntimePaths
 from fake_desktop_tools import trial_desktop, without_desktop_tools  # noqa: F401 (fixtures for every test module)
 from private_bus import private_bus_address, service_dir  # noqa: F401 (fixtures for every test module)
 
@@ -70,6 +71,50 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     for test_home in _test_home_folders:
         shutil.rmtree(test_home, ignore_errors=True)
     _test_home_folders.clear()
+
+
+# The test's stand-in for ``$XDG_RUNTIME_DIR/duotape``, inside its temporary folder, and the mode it is made with.
+RUNTIME_FOLDER_NAME = "runtime"
+RUNTIME_FOLDER_MODE = 0o700
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> RuntimePaths:
+    """A runtime folder of the test's own: made owner-only and empty, without its OBS folder (see ``runtime_obs_dir``).
+
+    Parameters
+    ----------
+    tmp_path
+        pytest's temporary folder for the test.
+
+    Returns
+    -------
+    RuntimePaths
+        The paths under ``tmp_path / RUNTIME_FOLDER_NAME``.
+    """
+    runtime_paths = RuntimePaths(tmp_path / RUNTIME_FOLDER_NAME)
+    runtime_paths.root.mkdir(mode=RUNTIME_FOLDER_MODE)
+    return runtime_paths
+
+
+@pytest.fixture
+def runtime_obs_dir(paths: RuntimePaths) -> Path:
+    """The runtime folder's OBS folder, made with the default mode, as the local fixtures this replaced made it.
+
+    A module whose tests need it names it in ``pytestmark``; tests whose runtime folder must stay empty leave it out.
+
+    Parameters
+    ----------
+    paths
+        The test's runtime folder.
+
+    Returns
+    -------
+    Path
+        ``paths.obs_dir``.
+    """
+    paths.obs_dir.mkdir()
+    return paths.obs_dir
 
 
 # Object ids in pw_dump_bluetooth_call.json.
@@ -221,6 +266,22 @@ def act_like_a_fat_drive(monkeypatch: pytest.MonkeyPatch, inside: Path | None = 
 
     monkeypatch.setattr(os, "chmod", refuse_chmod)
     monkeypatch.setattr(os, "mkdir", mkdir_ignoring_the_mode)
+
+
+@pytest.fixture
+def job_files_cannot_be_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every file refuse to be deleted, so a job file that stays behind is warned of.
+
+    Parameters
+    ----------
+    monkeypatch
+        Where ``Path.unlink`` is replaced for the test.
+    """
+
+    def refuse_to_delete(path: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(Path, "unlink", refuse_to_delete)
 
 
 def run_as_another_user(monkeypatch: pytest.MonkeyPatch) -> None:

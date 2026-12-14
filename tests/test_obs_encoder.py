@@ -14,6 +14,7 @@ from duotape.obs_encoder import (
     encodes_h264_with_vaapi,
     list_render_nodes,
 )
+from process_results import fails_with
 
 FIRST_RENDER_NODE = Path("/dev/dri/renderD128")
 SECOND_RENDER_NODE = Path("/dev/dri/renderD129")
@@ -48,13 +49,6 @@ def finishes_with(returncode: int, commands: list[list[str]]):
     def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
         return subprocess.CompletedProcess(command, returncode, stdout="", stderr="")
-
-    return run
-
-
-def fails_with(error: Exception):
-    def run(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
-        raise error
 
     return run
 
