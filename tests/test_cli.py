@@ -1418,10 +1418,10 @@ EXEC_KEY_PREFIX = "Exec="
 EXEC_STOP_POST_PREFIX = "ExecStopPost="
 
 
-def without_the_launcher(command: list[str], launcher: Path) -> list[str]:
+def without_the_launcher(command: Sequence[str], launcher: Path) -> list[str]:
     """Return a command's arguments after the launcher, checking that the launcher is what it runs."""
     assert command[0] == str(launcher), command
-    return command[1:]
+    return list(command[1:])
 
 
 def launcher_entry_command_lines() -> dict[str, list[str]]:
@@ -1459,10 +1459,10 @@ def session_unit_command_lines() -> dict[str, list[str]]:
 
 def transcription_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list[str]:
     """Return the arguments the transcription unit, started after a recording, gives duotape."""
-    unit_commands: list[list[str]] = []
+    unit_commands: list[Sequence[str]] = []
 
     def capture_unit_command(unit: str, command: Sequence[str], **_options: object) -> None:
-        unit_commands.append(list(command))
+        unit_commands.append(command)
 
     launch_transcription_unit(
         tmp_path / "meeting.mka", "en", paths=paths, launcher=LAUNCHER, environment={}, start_unit=capture_unit_command
@@ -1473,10 +1473,10 @@ def transcription_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list
 
 def listening_copy_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list[str]:
     """Return the arguments the listening-copy unit, started after a recording, gives duotape."""
-    unit_commands: list[list[str]] = []
+    unit_commands: list[Sequence[str]] = []
 
     def capture_unit_command(unit: str, command: Sequence[str], **_options: object) -> None:
-        unit_commands.append(list(command))
+        unit_commands.append(command)
 
     launch_listening_copy_unit(
         saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path),
@@ -1786,7 +1786,7 @@ def test_the_no_listening_copy_notice_shows_the_warning_icon(paths: RuntimePaths
     job_file = write_listening_copy_job_file(paths, saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path))
     icons_shown: list[str] = []
     dependencies = FakeSystem(paths).dependencies()
-    dependencies.notify = lambda summary, body, *_urgency, icon=ICON_APP, **_options: icons_shown.append(icon)
+    dependencies.notify = lambda summary, body, urgency=Urgency.NORMAL, *, icon=ICON_APP: icons_shown.append(icon)
     assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
     assert icons_shown == [ICON_WARNING]
 
@@ -1843,8 +1843,8 @@ def test_a_stop_signal_during_the_listening_copy_leaves_no_part_file(
     recording.write_bytes(b"not really matroska")
     real_write_listening_copy = listening_copy.write_listening_copy
 
-    def stopped_mid_encode(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
-        output_descriptor = options["pass_fds"][-1]  # type: ignore[index]
+    def stopped_mid_encode(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        output_descriptor = options["pass_fds"][-1]
         os.write(output_descriptor, b"half a copy")
         os.kill(os.getpid(), signal.SIGTERM)
         # Not reached: the SIGTERM handler raises SystemExit first. A finished ffmpeg run would return this.
