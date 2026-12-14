@@ -19,7 +19,7 @@ lavfi.astats.Overall.RMS_level=-inf
 """
 
 
-def test_parse_rms_levels() -> None:
+def test_rms_levels_are_parsed_including_negative_infinity() -> None:
     levels = parse_rms_levels(AMETADATA_SAMPLE)
     assert levels[0] == -23.5
     assert math.isinf(levels[1]) and levels[1] < 0
@@ -38,7 +38,7 @@ def test_latest_level_missing_file(tmp_path: Path) -> None:
 NO_SIGNAL_DBFS = float("-inf")
 
 
-def test_silence_tracker() -> None:
+def test_silence_tracker_counts_silent_or_missing_levels_until_sound() -> None:
     tracker = SilenceTracker()
     assert tracker.update(0, NO_SIGNAL_DBFS) == 0
     assert tracker.update(31, NO_SIGNAL_DBFS) == 31
@@ -88,7 +88,7 @@ def test_a_missing_levels_file_neither_stalls_nor_clears_the_count() -> None:
     assert stalls.far_side_growths_since_mic_grew == 2
 
 
-def test_levels_file_size(tmp_path: Path) -> None:
+def test_levels_file_size_is_its_byte_count_or_none_when_missing(tmp_path: Path) -> None:
     levels_file = tmp_path / "levels-me.log"
     assert levels_file_size(levels_file) is None
     levels_file.write_text(AMETADATA_SAMPLE)

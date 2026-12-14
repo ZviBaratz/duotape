@@ -319,7 +319,7 @@ def test_echo_warning_on_loudspeakers(paths, settings, laptop_graph, tmp_path: P
     assert "will also pick up the other side" in dependencies.notifier.shown[-1]["body"]
 
 
-def test_stop_order_video(paths, settings, laptop_graph: PipeWireGraph, tmp_path: Path) -> None:
+def test_video_stop_ends_obs_before_the_recorder(paths, settings, laptop_graph: PipeWireGraph, tmp_path: Path) -> None:
     supervisor, events, _dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     supervisor.start()
     events.clear()
@@ -345,7 +345,7 @@ def test_stop_order_video(paths, settings, laptop_graph: PipeWireGraph, tmp_path
     assert (folder / f"{folder.name}.mp4").stat().st_mode & 0o777 == 0o600
 
 
-def test_stop_is_idempotent(paths, settings, laptop_graph, tmp_path: Path) -> None:
+def test_a_second_stop_does_nothing(paths, settings, laptop_graph, tmp_path: Path) -> None:
     supervisor, events, _dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path)
     supervisor.start()
     supervisor.stop()

@@ -193,7 +193,7 @@ def test_toggle_stops_when_active(paths: RuntimePaths) -> None:
     assert system.started == []
 
 
-def test_toggle_debounced(paths: RuntimePaths) -> None:
+def test_toggle_ignores_a_second_press_within_the_debounce_window(paths: RuntimePaths) -> None:
     system = FakeSystem(paths, unit_state="inactive")
     main(["toggle"], system.dependencies())
     system.now_s = FAKE_NOW_S + 1
@@ -253,7 +253,7 @@ def test_stop_when_idle_is_harmless(paths: RuntimePaths) -> None:
     assert system.stopped == []
 
 
-def test_print_default_config(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+def test_print_default_config_prints_the_template(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--print-default-config"], FakeSystem(paths).dependencies()) == 0
     assert capsys.readouterr().out == DEFAULT_CONFIG_TEMPLATE
 
@@ -410,7 +410,7 @@ def test_top_level_help_points_to_doctor_and_the_readme(
     assert "Documentation: https://github.com/ZviBaratz/duotape#readme" in help_text
 
 
-def test_status_json(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
+def test_status_json_reports_an_active_recording(paths: RuntimePaths, capsys: pytest.CaptureFixture[str]) -> None:
     write_status(paths.status_file, SessionStatus(SessionPhase.RECORDING, "audio", "2026-11-24T14:00", "/r/x"))
     main(["status", "--json"], FakeSystem(paths, unit_state="active").dependencies())
     reported = json.loads(capsys.readouterr().out)

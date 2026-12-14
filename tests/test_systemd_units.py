@@ -129,7 +129,7 @@ def test_a_refused_signal_keeps_systemds_own_words(monkeypatch: pytest.MonkeyPat
         signal_unit(OBS_UNIT, signal.SIGINT)
 
 
-def test_parse_main_pid() -> None:
+def test_parse_main_pid_reads_the_pid_and_none_for_zero_or_empty() -> None:
     from duotape.systemd_units import parse_main_pid
 
     assert parse_main_pid("4242\n") == 4242

@@ -93,7 +93,7 @@ def test_read_status_malformed_returns_none(tmp_path: Path) -> None:
     assert read_status(status_file) is None
 
 
-def test_debounce_window(tmp_path: Path) -> None:
+def test_only_a_toggle_within_the_debounce_window_counts_as_a_bounce(tmp_path: Path) -> None:
     stamp_file = tmp_path / "toggle.stamp"
     assert not is_debounced(stamp_file, 100.0)
     record_toggle(stamp_file, 100.0)
@@ -109,7 +109,7 @@ def test_toggle_lock_is_reentrant_across_calls(tmp_path: Path) -> None:
         pass
 
 
-def test_stop_request_roundtrip(tmp_path: Path) -> None:
+def test_a_request_to_stop_without_transcribing_applies_to_one_stop_only(tmp_path: Path) -> None:
     paths = RuntimePaths(tmp_path)
     assert consume_stop_request(paths) is True
     request_stop_without_transcription(paths)

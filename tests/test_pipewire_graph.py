@@ -6,7 +6,7 @@ BLUEZ_OUTPUT = "bluez_output.AA:BB:CC:DD:EE:FF"
 BLUEZ_INPUT = "bluez_input.AA:BB:CC:DD:EE:FF"
 
 
-def test_defaults_parsed(laptop_graph: PipeWireGraph) -> None:
+def test_the_default_sink_and_source_are_parsed_as_audio_nodes(laptop_graph: PipeWireGraph) -> None:
     assert laptop_graph.default_sink_name and laptop_graph.default_source_name
     default_sink = laptop_graph.node_by_name(laptop_graph.default_sink_name)
     default_source = laptop_graph.node_by_name(laptop_graph.default_source_name)
@@ -14,7 +14,7 @@ def test_defaults_parsed(laptop_graph: PipeWireGraph) -> None:
     assert default_source is not None and default_source.media_class == "Audio/Source"
 
 
-def test_bluetooth_device(bluetooth_graph: PipeWireGraph) -> None:
+def test_a_bluetooth_output_belongs_to_a_bluetooth_headset_device(bluetooth_graph: PipeWireGraph) -> None:
     headset_output = bluetooth_graph.node_by_name(BLUEZ_OUTPUT)
     assert headset_output is not None and headset_output.device_id is not None
     headset = bluetooth_graph.device_by_id(headset_output.device_id)
@@ -43,7 +43,7 @@ def test_laptop_device_is_not_bluetooth(laptop_graph: PipeWireGraph) -> None:
     assert laptop_graph.devices and not any(device.is_bluetooth for device in laptop_graph.devices)
 
 
-def test_unknown_objects_ignored() -> None:
+def test_unknown_pipewire_objects_are_ignored() -> None:
     graph = parse_pw_dump([{"id": 1, "type": "PipeWire:Interface:Module", "info": {"props": {}}}])
     assert graph.nodes == [] and graph.default_sink_name is None
 

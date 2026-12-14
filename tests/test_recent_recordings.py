@@ -136,11 +136,11 @@ def test_a_clash_suffix_is_dropped_only_when_its_base_exists(tmp_path: Path) -> 
     ]
 
 
-def test_label_this_year() -> None:
+def test_a_meeting_from_this_year_is_labelled_without_the_year() -> None:
     assert meeting_label(a_meeting(datetime(2026, 12, 2, 9, 36)), TODAY) == "Wed 2 Dec, 09:36"
 
 
-def test_label_another_year() -> None:
+def test_a_meeting_from_another_year_is_labelled_with_the_year() -> None:
     assert meeting_label(a_meeting(datetime(2025, 12, 31, 9, 36)), TODAY) == "Wed 31 Dec 2025, 09:36"
 
 

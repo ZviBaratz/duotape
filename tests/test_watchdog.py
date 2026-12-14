@@ -32,7 +32,7 @@ def test_healthy_session_has_no_warnings() -> None:
     assert assess_health(HEALTHY) == set()
 
 
-def test_recorder_stopped() -> None:
+def test_a_stopped_audio_recorder_raises_its_warning() -> None:
     assert assess_health(replace(HEALTHY, recorder_alive=False)) == {HealthWarning.AUDIO_RECORDER_STOPPED}
 
 
@@ -74,7 +74,7 @@ def test_a_dead_microphone_may_be_muted() -> None:
     assert "It may be muted, or a Bluetooth headset" in body
 
 
-def test_mic_silent_threshold() -> None:
+def test_the_mic_counts_as_silent_from_ten_seconds() -> None:
     assert assess_health(replace(HEALTHY, mic_silent_for_s=9)) == set()
     assert assess_health(replace(HEALTHY, mic_silent_for_s=10)) == {HealthWarning.MIC_SILENT}
 
@@ -97,7 +97,7 @@ def test_video_stopped_only_when_expected() -> None:
     assert assess_health(replace(HEALTHY, video_expected=False, video_active=False)) == set()
 
 
-def test_latch_reports_once() -> None:
+def test_the_latch_reports_a_warning_once_when_it_starts_and_once_when_it_clears() -> None:
     latch = WarningLatch()
     assert latch.update({HealthWarning.MIC_SILENT}) == ({HealthWarning.MIC_SILENT}, set())
     assert latch.update({HealthWarning.MIC_SILENT}) == (set(), set())
