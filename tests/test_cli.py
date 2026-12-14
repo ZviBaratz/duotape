@@ -56,6 +56,8 @@ from duotape.transcription import TranscriptionError
 from duotape.transcription_job import TranscriptionJob, launch_transcription_unit, write_transcription_job
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, read_live_phases
 from fake_desktop_tools import NO_GNOME_ENV_VAR, TrialDesktop, read_duotape_shortcut_key, set_custom_list
+from fakes import FAKE_LAUNCHER as LAUNCHER
+from fakes import make_cli_dependencies
 from whisper_fakes import (
     WhisperRunNotes,
     fake_the_steps_before_whisper,
@@ -63,7 +65,6 @@ from whisper_fakes import (
     whisper_that_reaches_its_limit,
 )
 
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 SUBPROCESS_TIMEOUT_S = 30
 
@@ -111,29 +112,20 @@ class FakeSystem:
         self.manager_stop_questions = 0
 
     def dependencies(self, settings: Settings | None = None) -> CliDependencies:
-        return CliDependencies(
-            paths=self.paths,
+        return make_cli_dependencies(
+            self.paths,
             load_settings=lambda: settings or Settings(),
             unit_state=lambda unit: self.tray_state if unit == TRAY_UNIT else self.state,
             start_unit=self.start_unit,
             stop_unit=self.stop_unit,
             notify=self.record_notification,
             wall_clock=lambda: self.now_s,
-            find_launcher=lambda: LAUNCHER,
             environment={"WAYLAND_DISPLAY": "wayland-0"},
             close_leftover_obs=self.close_leftover_obs,
             serve_buttons=self.serve_buttons,
-            is_interactive=lambda: False,
-            ask=lambda _prompt: "",
-            unit_invocation_id=lambda _unit: None,
-            request_discard=lambda _invocation_id: "not-that-recording",
             notify_replacing=lambda _id_file, summary, _body: self.launch_notices.append(summary),
-            tray_introduced_marker_file=self.paths.root / "tray-introduced",
-            read_tray_host_presence=lambda: True,
-            is_call_running=lambda _settings: False,
             read_manager_stop_state=self.read_manager_stop_state,
             hold_transcription_turn=self.hold_transcription_turn,
-            sleep=lambda _seconds: None,
         )
 
     def read_manager_stop_state(self) -> ManagerStopState:

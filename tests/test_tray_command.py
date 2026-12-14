@@ -6,13 +6,13 @@ from pathlib import Path
 import pytest
 
 from duotape.cli import CliDependencies, main
-from duotape.config import Settings
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import SessionPhase, SessionStatus, write_status
-from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, ManagerStopState, UnitError, tray_unit_properties
+from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, UnitError, tray_unit_properties
 from duotape.tray_command import launch_tray, start_resident_if_absent
+from fakes import FAKE_LAUNCHER as LAUNCHER
+from fakes import make_cli_dependencies
 
-LAUNCHER = Path("/opt/duotape/bin/duotape")
 IDLE_SUMMARY = "duotape is in the tray"
 IDLE_BODY = "Click its icon to start a recording."
 RECORDING_BODY = "Stop it from its red icon or your key."
@@ -42,28 +42,14 @@ class FakeTraySystem:
         self.tray_host_questions = 0
 
     def dependencies(self) -> CliDependencies:
-        return CliDependencies(
-            paths=self.paths,
-            load_settings=lambda: Settings(),
+        return make_cli_dependencies(
+            self.paths,
             unit_state=lambda unit: self.unit_states[unit],
             start_unit=self.start_unit,
-            stop_unit=lambda *_arguments, **_options: None,
             notify=lambda summary, *_arguments, **_options: self.errors.append(summary),
-            wall_clock=lambda: 0.0,
-            find_launcher=lambda: LAUNCHER,
-            environment={},
-            close_leftover_obs=lambda: True,
-            serve_buttons=lambda _notice, _buttons: True,
-            is_interactive=lambda: False,
-            ask=lambda _prompt: "",
-            unit_invocation_id=lambda _unit: None,
-            request_discard=lambda _invocation_id: "not-that-recording",
             notify_replacing=lambda id_file, summary, body: self.launch_notices.append((id_file, summary, body)),
             tray_introduced_marker_file=self.marker_file,
             read_tray_host_presence=self.read_tray_host_presence,
-            is_call_running=lambda _settings: False,
-            read_manager_stop_state=lambda: ManagerStopState.CANNOT_TELL,
-            sleep=lambda _seconds: None,
         )
 
     def read_tray_host_presence(self) -> bool | None:

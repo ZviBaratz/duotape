@@ -17,12 +17,11 @@ from duotape.cli import (
     interruption_message,
     main,
 )
-from duotape.config import Settings
 from duotape.discard import DISCARDING_ANSWER, NOT_THAT_RECORDING_ANSWER, TOO_LATE_ANSWER
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_control import SessionControlError
 from duotape.session_state import SessionPhase, SessionStatus, write_status
-from duotape.systemd_units import ManagerStopState
+from fakes import make_cli_dependencies
 
 STARTED_AT = "2026-12-02T09:36:00"
 FOLDER = "/recordings/2026-12-02_0936_standup"
@@ -53,27 +52,14 @@ class FakeDiscardSystem:
         self.sleeps_until_interrupted = False
 
     def dependencies(self) -> CliDependencies:
-        return CliDependencies(
-            paths=self.paths,
-            load_settings=lambda: Settings(),
+        return make_cli_dependencies(
+            self.paths,
             unit_state=self.read_unit_state,
-            start_unit=lambda *_arguments, **_options: None,
-            stop_unit=lambda *_arguments, **_options: None,
-            notify=lambda *_arguments, **_options: None,
             wall_clock=lambda: datetime_to_seconds("2026-12-02T09:48:34"),
-            find_launcher=lambda: Path("/opt/duotape/bin/duotape"),
-            environment={},
-            close_leftover_obs=lambda: True,
-            serve_buttons=lambda _notice, _buttons: True,
             is_interactive=lambda: self.is_interactive,
             ask=self.ask,
             unit_invocation_id=self.read_invocation_id,
             request_discard=self.request_discard,
-            notify_replacing=lambda *_arguments, **_options: None,
-            tray_introduced_marker_file=self.paths.root / "tray-introduced",
-            read_tray_host_presence=lambda: True,
-            is_call_running=lambda _settings: False,
-            read_manager_stop_state=lambda: ManagerStopState.CANNOT_TELL,
             sleep=self.sleep,
         )
 
