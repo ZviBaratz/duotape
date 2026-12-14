@@ -97,7 +97,7 @@ def test_video_stopped_only_when_expected() -> None:
     assert assess_health(replace(HEALTHY, video_expected=False, video_active=False)) == set()
 
 
-def test_the_latch_reports_a_warning_when_it_starts_and_when_it_clears() -> None:
+def test_the_latch_reports_a_warning_once_when_it_starts_and_once_when_it_clears() -> None:
     latch = WarningLatch()
     assert latch.update({HealthWarning.MIC_SILENT}) == ({HealthWarning.MIC_SILENT}, set())
     assert latch.update({HealthWarning.MIC_SILENT}) == (set(), set())

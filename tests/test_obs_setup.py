@@ -49,7 +49,7 @@ def read_ini(path: Path) -> configparser.ConfigParser:
     return parser
 
 
-def test_the_meeting_profile_records_with_the_software_encoder_settings(obs_config_dir: Path) -> None:
+def test_the_meeting_profile_holds_the_recording_settings_and_encoder(obs_config_dir: Path) -> None:
     write_meeting_profile(obs_config_dir, Settings(), SOFTWARE_CHOICE)
     profile = read_ini(obs_config_dir / "basic" / "profiles" / "Meeting" / "basic.ini")
     assert profile["AdvOut"]["RecEncoder"] == "obs_x264"

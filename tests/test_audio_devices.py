@@ -127,7 +127,7 @@ def test_resolve_fails_for_unknown_configured_node(laptop_graph: PipeWireGraph) 
         choose_nodes(laptop_graph, Settings(microphone="alsa_input.missing"))
 
 
-def test_only_headsets_and_headphones_are_personal(bluetooth_graph: PipeWireGraph, laptop_graph: PipeWireGraph) -> None:
+def test_headphones_are_personal_unlike_a_speaker(bluetooth_graph: PipeWireGraph, laptop_graph: PipeWireGraph) -> None:
     headset_output = bluetooth_graph.node_by_name(BLUEZ_OUTPUT)
     laptop_speaker = next(node for node in laptop_graph.nodes if node.name.endswith("Speaker__sink"))
     laptop_headphones = next(node for node in laptop_graph.nodes if node.name.endswith("Headphones__sink"))
@@ -176,7 +176,7 @@ def test_a_bluetooth_device_without_a_form_factor_is_judged_by_its_name(
     assert is_personal_output(graph, output) is is_personal
 
 
-def test_a_capturing_app_is_a_call_unless_ignored(bluetooth_graph: PipeWireGraph, laptop_graph: PipeWireGraph) -> None:
+def test_capture_is_a_call_unless_ignored_or_ours(bluetooth_graph: PipeWireGraph, laptop_graph: PipeWireGraph) -> None:
     # The laptop snapshot was taken while OBS had the laptop mic open, so OBS counts as a capturing app too.
     assert is_call_in_progress(laptop_graph, ignored_apps=(), own_process_ids=set())
     assert not is_call_in_progress(laptop_graph, ignored_apps=("OBS",), own_process_ids=set())

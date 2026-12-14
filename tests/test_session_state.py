@@ -109,7 +109,7 @@ def test_toggle_lock_is_reentrant_across_calls(tmp_path: Path) -> None:
         pass
 
 
-def test_a_stop_without_transcription_request_is_consumed_once(tmp_path: Path) -> None:
+def test_a_request_to_stop_without_transcribing_applies_to_one_stop_only(tmp_path: Path) -> None:
     paths = RuntimePaths(tmp_path)
     assert consume_stop_request(paths) is True
     request_stop_without_transcription(paths)
