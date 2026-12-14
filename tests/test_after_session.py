@@ -26,8 +26,12 @@ pytestmark = pytest.mark.usefixtures("runtime_obs_dir")
 NOTIFY_EVENT_PREFIX = "notify "
 
 
-class FakeCrashedVideo:
-    """Stands in for OBS after a crash, and records what the after-session step asked of it."""
+class FakeCrashedVideo(CrashedVideo):
+    """Stands in for OBS after a crash, and records what the after-session step asked of it.
+
+    It subclasses ``CrashedVideo`` only to be accepted where one is; it never calls the real ``__init__``, so the real
+    class's OBS wiring is never set up, and only the methods below run.
+    """
 
     def __init__(
         self,

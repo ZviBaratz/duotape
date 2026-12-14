@@ -7,7 +7,7 @@ import fcntl
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -798,7 +798,7 @@ def test_a_refused_launch_whose_unit_is_loaded_counts_as_running(
     mark = mark_due(folder, DueKind.LISTENING_COPY)
     loaded_units: set[str] = set()
 
-    def refuse_as_another_start_won(unit: str, _command: list[str], **_options: object) -> None:
+    def refuse_as_another_start_won(unit: str, command: Sequence[str], **_options: object) -> None:
         loaded_units.add(unit)
         raise UnitError(f"Unit {unit}.service was already loaded or has a fragment file.")
 

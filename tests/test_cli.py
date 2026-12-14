@@ -14,6 +14,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 
@@ -49,6 +50,7 @@ from duotape.notifications import Urgency
 from duotape.package_data import DESKTOP_ENTRY_TEMPLATE, ICON_APP, ICON_WARNING
 from duotape.pipewire_graph import PipeWireError
 from duotape.runtime_paths import RuntimePaths
+from duotape.session_dependencies import SessionRequest
 from duotape.session_request import take_session_title
 from duotape.session_state import SessionPhase, SessionStatus, read_status, write_status
 from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, ManagerStopState, UnitError, session_properties
@@ -158,7 +160,7 @@ class FakeSystem:
         self.obs_closes += 1
         return True
 
-    def start_unit(self, unit: str, command: list[str], **_options: object) -> None:
+    def start_unit(self, unit: str, command: Sequence[str], **_options: object) -> None:
         self.started.append((unit, list(command)))
         if unit == TRAY_UNIT:
             self.tray_state = "active"
@@ -804,7 +806,7 @@ def test_start_marks_the_session_starting_before_the_unit_exists(paths: RuntimeP
     system = FakeSystem(paths)
     phases_seen_by_systemd: list[SessionPhase | None] = []
 
-    def start_unit_noting_the_status(unit: str, command: list[str], **options: object) -> None:
+    def start_unit_noting_the_status(unit: str, command: Sequence[str], **options: object) -> None:
         status = read_status(paths.status_file)
         phases_seen_by_systemd.append(status.phase if status else None)
         system.start_unit(unit, command, **options)
@@ -820,7 +822,7 @@ def test_start_marks_the_session_starting_before_the_unit_exists(paths: RuntimeP
 def test_a_refused_unit_start_marks_the_session_failed(paths: RuntimePaths) -> None:
     system = FakeSystem(paths)
 
-    def refuse_to_start(unit: str, command: list[str], **options: object) -> None:
+    def refuse_to_start(unit: str, command: Sequence[str], **options: object) -> None:
         raise UnitError("could not start duotape-session: unit already loaded")
 
     dependencies = system.dependencies()
@@ -862,7 +864,7 @@ def test_the_title_reaches_the_session_in_a_private_file_not_its_arguments(paths
 def test_a_refused_session_unit_leaves_no_title_behind(paths: RuntimePaths) -> None:
     system = FakeSystem(paths)
 
-    def refuse_to_start(unit: str, command: list[str], **options: object) -> None:
+    def refuse_to_start(unit: str, command: Sequence[str], **options: object) -> None:
         raise UnitError("could not start duotape-session: unit already loaded")
 
     dependencies = system.dependencies()
@@ -911,10 +913,10 @@ def test_the_session_reads_its_title_from_the_private_file(
 ) -> None:
     from duotape import session
 
-    requests: list[object] = []
+    requests: list[SessionRequest] = []
 
     class SupervisorThatRecordsItsRequest:
-        def __init__(self, request: object, *_arguments: object) -> None:
+        def __init__(self, request: SessionRequest, *_arguments: object) -> None:
             requests.append(request)
 
         def run(self) -> int:
@@ -1284,7 +1286,7 @@ def test_desktop_commands_still_notify_on_a_config_error(
     assert desktop_notifications == []
 
 
-def raise_keyboard_interrupt(*_arguments: object, **_options: object) -> None:
+def raise_keyboard_interrupt(*_arguments: object, **_options: object) -> NoReturn:
     raise KeyboardInterrupt
 
 
@@ -1459,8 +1461,8 @@ def transcription_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> list
     """Return the arguments the transcription unit, started after a recording, gives duotape."""
     unit_commands: list[list[str]] = []
 
-    def capture_unit_command(_unit: str, command: list[str], **_options: object) -> None:
-        unit_commands.append(command)
+    def capture_unit_command(unit: str, command: Sequence[str], **_options: object) -> None:
+        unit_commands.append(list(command))
 
     launch_transcription_unit(
         tmp_path / "meeting.mka", "en", paths=paths, launcher=LAUNCHER, environment={}, start_unit=capture_unit_command
@@ -1473,8 +1475,8 @@ def listening_copy_unit_command_line(paths: RuntimePaths, tmp_path: Path) -> lis
     """Return the arguments the listening-copy unit, started after a recording, gives duotape."""
     unit_commands: list[list[str]] = []
 
-    def capture_unit_command(_unit: str, command: list[str], **_options: object) -> None:
-        unit_commands.append(command)
+    def capture_unit_command(unit: str, command: Sequence[str], **_options: object) -> None:
+        unit_commands.append(list(command))
 
     launch_listening_copy_unit(
         saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path),
@@ -1529,7 +1531,7 @@ def write_listening_copy_job_file(paths: RuntimePaths, job: ListeningCopyJob) ->
     """Write ``job`` as the supervisor's launch does, and return the job file."""
     job_file_names: list[Path] = []
 
-    def keep_job_file_name(_unit: str, command: list[str], **_options: object) -> None:
+    def keep_job_file_name(unit: str, command: Sequence[str], **_options: object) -> None:
         job_file_names.append(Path(command[3]))
 
     launch_listening_copy_unit(job, paths=paths, launcher=LAUNCHER, environment={}, start_unit=keep_job_file_name)
@@ -1706,7 +1708,7 @@ def run_listening_copy_command_without_a_saved_notice(
     job_file = write_listening_copy_job_file(paths, ListeningCopyJob(recording, recording.parent, saved_notice=None))
     shown: list[str] = []
     dependencies = system.dependencies()
-    dependencies.notify = lambda summary, _body, *_urgency, **_options: shown.append(summary)
+    dependencies.notify = lambda summary, body, *_urgency, **_options: shown.append(summary)
     return main(["_listening-copy", "--job", str(job_file)], dependencies), shown
 
 
@@ -1784,7 +1786,7 @@ def test_the_no_listening_copy_notice_shows_the_warning_icon(paths: RuntimePaths
     job_file = write_listening_copy_job_file(paths, saved_listening_copy_job(tmp_path / "meeting.mka", tmp_path))
     icons_shown: list[str] = []
     dependencies = FakeSystem(paths).dependencies()
-    dependencies.notify = lambda _summary, _body, *_urgency, icon=ICON_APP: icons_shown.append(icon)
+    dependencies.notify = lambda summary, body, *_urgency, icon=ICON_APP, **_options: icons_shown.append(icon)
     assert main(["_listening-copy", "--job", str(job_file)], dependencies) == 1
     assert icons_shown == [ICON_WARNING]
 
@@ -1841,10 +1843,12 @@ def test_a_stop_signal_during_the_listening_copy_leaves_no_part_file(
     recording.write_bytes(b"not really matroska")
     real_write_listening_copy = listening_copy.write_listening_copy
 
-    def stopped_mid_encode(_command: list[str], **options: object) -> None:
+    def stopped_mid_encode(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         output_descriptor = options["pass_fds"][-1]  # type: ignore[index]
         os.write(output_descriptor, b"half a copy")
         os.kill(os.getpid(), signal.SIGTERM)
+        # Not reached: the SIGTERM handler raises SystemExit first. A finished ffmpeg run would return this.
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     def write_copy_stopped_mid_encode(recording_given: Path) -> Path:
         return real_write_listening_copy(recording_given, run=stopped_mid_encode, free_space_gb=lambda _folder: 100)
@@ -2433,7 +2437,7 @@ def test_a_failed_launcher_start_leaves_no_resident(paths: RuntimePaths) -> None
     system = FakeSystem(paths)
     attempted_units: list[str] = []
 
-    def refuse_only_the_session(unit: str, command: list[str], **options: object) -> None:
+    def refuse_only_the_session(unit: str, command: Sequence[str], **options: object) -> None:
         attempted_units.append(unit)
         if unit == SESSION_UNIT:
             raise UnitError("could not start duotape-session: refused")
@@ -2595,7 +2599,7 @@ def test_a_failed_unit_transcription_clears_its_mark_and_says_so(
     attempts_at_the_notice: list[int | None] = []
     dependencies = system.dependencies()
 
-    def notify_and_note(summary: str, body: str, *urgency: object, **options: object) -> None:
+    def notify_and_note(summary: str, body: str, *urgency: Any, **options: Any) -> None:
         attempts_at_the_notice.append(attempts_on(recording, DueKind.TRANSCRIPT))
         system.record_notification(summary, body, *urgency, **options)
 
@@ -2627,7 +2631,7 @@ def test_a_unit_transcription_stopped_at_its_time_limit_is_reported_and_not_trie
     notification_bodies: list[str] = []
     dependencies = system.dependencies()
 
-    def notify_and_note(summary: str, body: str, *urgency: object, **options: object) -> None:
+    def notify_and_note(summary: str, body: str, *urgency: Any, **options: Any) -> None:
         notification_bodies.append(body)
         system.record_notification(summary, body, *urgency, **options)
 

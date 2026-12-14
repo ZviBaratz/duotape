@@ -57,7 +57,7 @@ def command_log(monkeypatch: pytest.MonkeyPatch) -> CommandLog:
     real_popen = subprocess.Popen
 
     class LoggedPopen(real_popen):  # type: ignore[misc, valid-type]
-        def __init__(self, command: Sequence[object], *arguments: Any, **options: Any) -> None:
+        def __init__(self, command: Sequence[str | os.PathLike[str]], *arguments: Any, **options: Any) -> None:
             log.note(command, options)
             super().__init__(command, *arguments, **options)
 
@@ -201,7 +201,7 @@ def test_no_job_units_name_holds_the_meeting(meeting_folder: Path, tmp_path: Pat
     saved_notice = ButtonNotice(f"Saved: {TITLE}", str(meeting_folder), ICON_APP, Urgency.NORMAL, replaces_id=7)
     started_units: list[str] = []
 
-    def note_the_unit(unit: str, _command: list[str], **_options: object) -> None:
+    def note_the_unit(unit: str, command: Sequence[str], **_options: object) -> None:
         started_units.append(unit)
 
     launch_transcription_unit(recording, "en", paths=paths, launcher=LAUNCHER, environment={}, start_unit=note_the_unit)
@@ -219,9 +219,9 @@ def test_no_job_units_name_holds_the_meeting(meeting_folder: Path, tmp_path: Pat
 def test_the_catch_up_units_arguments_hold_no_path_of_a_meeting(tmp_path: Path) -> None:
     from duotape.catch_up import build_catch_up_run_command, start_catch_up_unit
 
-    started_commands: list[list[str]] = []
+    started_commands: list[Sequence[str]] = []
 
-    def note_the_command(_unit: str, command: list[str], **_options: object) -> None:
+    def note_the_command(unit: str, command: Sequence[str], **_options: object) -> None:
         started_commands.append(command)
 
     start_catch_up_unit(LAUNCHER, {}, start_unit=note_the_command)

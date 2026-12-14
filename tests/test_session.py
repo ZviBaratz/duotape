@@ -617,7 +617,7 @@ def test_a_tray_that_first_appears_while_the_video_starts_is_drawn(paths, settin
         tray = dependencies.trays[0]
         tray.on_host_returned()
         states_after_the_return.append(
-            (tray.status_lines[-1] if tray.states else "", tray.menu_ids[-1:] and tray.menu_ids[-1])
+            (tray.status_lines[-1] if tray.states else "", tray.menu_ids[-1] if tray.menu_ids else [])
         )
 
     run_while_obs_loads(dependencies, return_the_tray)
@@ -1266,6 +1266,7 @@ def test_saved_is_handed_to_the_listening_copy_unit_with_its_id(paths, settings,
     assert "listening-copy:.mka:4242" in events
     job = dependencies.listening_copy_jobs[0]
     final = final_notification(dependencies)
+    assert job.saved_notice is not None
     assert (job.saved_notice.summary, job.saved_notice.body) == (final["summary"], final["body"])
     assert (job.saved_notice.icon, job.saved_notice.urgency) == (ICON_APP, Urgency.NORMAL)
     assert job.recording == folder / f"{folder.name}.mka" and job.folder == folder
@@ -1278,6 +1279,7 @@ def test_a_save_with_problems_hands_the_warning_icon_and_critical_urgency_to_the
     dependencies.probe_audio_stream_count = lambda _recording: 1
     supervisor.stop()
     notice = dependencies.listening_copy_jobs[0].saved_notice
+    assert notice is not None
     assert (notice.icon, notice.urgency) == (ICON_WARNING, Urgency.CRITICAL)
     assert notice.summary.endswith("with problems")
 
@@ -2229,7 +2231,9 @@ def test_nothing_is_red_once_the_recording_stops(paths, settings, laptop_graph, 
     assert red_notices == []
     assert GUARD_NOTIFICATION_KEY not in showing
     assert dependencies.trays[0].states[-1] == ICON_WORKING
-    assert not dependencies.listening_copy_jobs[0].saved_notice.icon.startswith(ICON_RECORDING)
+    saved_notice = dependencies.listening_copy_jobs[0].saved_notice
+    assert saved_notice is not None
+    assert not saved_notice.icon.startswith(ICON_RECORDING)
 
 
 def test_the_starting_notices_are_red(paths, settings, laptop_graph, tmp_path) -> None:
@@ -3055,6 +3059,7 @@ def test_a_discard_after_obs_refused_to_record_looks_for_no_video(
     obs_that_refuses_to_record(dependencies, exits=exits, is_recording_by_hand_running=is_recording_by_hand_running)
     supervisor.start()
     folder = supervisor._folder
+    assert folder is not None
     discard_from_the_tray(supervisor, dependencies)
     supervisor.stop()
     status = read_status(paths.status_file)
@@ -3252,6 +3257,7 @@ def test_a_discard_that_crashed_after_the_video_was_given_up_is_finished_by_its_
     make_obs_fail(dependencies, exits=is_obs_gone_after_closing)
     supervisor.start()
     folder = supervisor._folder
+    assert folder is not None
     discard_from_the_tray(supervisor, dependencies)
     assert dependencies.backends[0].state is not None
     write_the_obs_report(paths, dependencies.backends[0].state)
@@ -3270,7 +3276,7 @@ def test_a_discard_that_crashed_after_the_video_was_given_up_is_finished_by_its_
     assert files_obs_wrote
 
 
-def crash_after_a_late_obs_start(paths, settings, laptop_graph, tmp_path, *, exits: bool):
+def crash_after_a_late_obs_start(paths, settings, laptop_graph, tmp_path, *, exits: bool) -> tuple[Path, Path]:
     """Start a video recording whose OBS begins too late and names its video, then let the supervisor die.
 
     Parameters
@@ -3289,6 +3295,7 @@ def crash_after_a_late_obs_start(paths, settings, laptop_graph, tmp_path, *, exi
     obs = dependencies.backends[0]
     assert obs.state is not None
     write_the_obs_report(paths, obs.state)
+    assert supervisor._folder is not None
     return supervisor._folder, obs.recording_file
 
 
@@ -3375,9 +3382,11 @@ def test_a_crash_during_the_stop_renames_the_late_clip_into_the_meeting_folder(
     supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
     supervisor.start()
+    assert supervisor._status is not None
     supervisor._status.phase = SessionPhase.STOPPING
     supervisor._write_status()
     folder = supervisor._folder
+    assert folder is not None
     late_clip = dependencies.backends[0].recording_file
     clip_inode = late_clip.stat().st_ino
     assert notices_after_the_crash(paths) == [plain_crash_notice(folder)]
@@ -3485,6 +3494,7 @@ def test_a_late_video_is_never_taken_for_the_recording(paths, settings, laptop_g
     obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=True)
     supervisor.start()
     folder = supervisor._folder
+    assert folder is not None
     (folder / f"{folder.name}.mka").unlink()
     supervisor.stop()
     status = read_status(paths.status_file)
@@ -3822,6 +3832,7 @@ def test_a_discard_during_the_start_that_leaves_files_says_what(paths, settings,
     def sleep_then_add_notes_and_discard_once(seconds: float) -> None:
         sleep(seconds)
         if not answers:
+            assert supervisor._folder is not None
             (supervisor._folder / "notes.txt").write_text("agenda")
             answers.append(supervisor.on_discard_request(""))
 
@@ -3829,6 +3840,7 @@ def test_a_discard_during_the_start_that_leaves_files_says_what(paths, settings,
     assert supervisor.start_or_fail() is False
     assert answers == ["discarding"]
     folder = supervisor._folder
+    assert folder is not None
     files_kept_sentence = f"Your other files in {folder} were kept."
     end_notice = final_notification(dependencies)
     assert (end_notice["summary"], end_notice["body"]) == ("Discarded, with problems", files_kept_sentence)

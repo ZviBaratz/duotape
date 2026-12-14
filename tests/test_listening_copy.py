@@ -7,7 +7,7 @@ import os
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -116,7 +116,7 @@ def test_an_existing_copy_is_replaced(two_track_recording: Path) -> None:
 
 
 def test_a_failed_encode_leaves_no_part_file(unprobed_recording: Path) -> None:
-    def failing_run(command: list[str], **_options: object) -> None:
+    def failing_run(command: list[str], **_options: object) -> NoReturn:
         raise subprocess.CalledProcessError(1, command, stderr="No space left on device")
 
     with pytest.raises(ListeningCopyError, match="No space left"):
@@ -128,7 +128,7 @@ def test_a_failed_encode_keeps_the_previous_copy(unprobed_recording: Path) -> No
     previous_copy = listening_copy_of(unprobed_recording)
     previous_copy.write_bytes(b"previous")
 
-    def failing_run(command: list[str], **_options: object) -> None:
+    def failing_run(command: list[str], **_options: object) -> NoReturn:
         raise subprocess.CalledProcessError(1, command, stderr="boom")
 
     with pytest.raises(ListeningCopyError):
@@ -137,7 +137,7 @@ def test_a_failed_encode_keeps_the_previous_copy(unprobed_recording: Path) -> No
 
 
 def test_an_interrupted_encode_leaves_no_part_file(unprobed_recording: Path) -> None:
-    def interrupted_run(command: list[str], **_options: object) -> None:
+    def interrupted_run(command: list[str], **_options: object) -> NoReturn:
         raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
@@ -146,7 +146,7 @@ def test_an_interrupted_encode_leaves_no_part_file(unprobed_recording: Path) -> 
 
 
 def test_the_error_message_names_no_path(unprobed_recording: Path) -> None:
-    def failing_run(command: list[str], **_options: object) -> None:
+    def failing_run(command: list[str], **_options: object) -> NoReturn:
         stderr = f"Error opening {unprobed_recording}: broken\nmiddle line\nlast line"
         raise subprocess.CalledProcessError(1, command, stderr=stderr)
 
@@ -157,7 +157,7 @@ def test_the_error_message_names_no_path(unprobed_recording: Path) -> None:
 
 
 def test_an_ffmpeg_that_cannot_start_is_reported_without_a_path(unprobed_recording: Path) -> None:
-    def missing_ffmpeg(command: list[str], **_options: object) -> None:
+    def missing_ffmpeg(command: list[str], **_options: object) -> NoReturn:
         raise FileNotFoundError(2, os.strerror(2), "ffmpeg")
 
     with pytest.raises(ListeningCopyError, match="ffmpeg could not be run"):
@@ -166,7 +166,7 @@ def test_an_ffmpeg_that_cannot_start_is_reported_without_a_path(unprobed_recordi
 
 
 def test_low_free_space_skips_the_copy(unprobed_recording: Path) -> None:
-    def fail_if_called(*_arguments: object, **_options: object) -> None:
+    def fail_if_called(*_arguments: object, **_options: object) -> NoReturn:
         raise AssertionError("ffmpeg must not run when the disk is nearly full")
 
     with pytest.raises(ListeningCopyError, match="1 GB free") as raised:
@@ -195,9 +195,10 @@ def test_a_folder_renamed_during_the_encode_gets_the_copy_and_no_part_file(unpro
     # The default title is "meeting", so renaming the folder right after "Saved" is likely.
     renamed_folder = unprobed_recording.parent.with_name("renamed-meeting")
 
-    def encode_while_the_folder_is_renamed(_command: list[str], **options: Any) -> None:
+    def encode_while_the_folder_is_renamed(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         write_into_the_part_file(options, b"the whole copy")
         unprobed_recording.parent.rename(renamed_folder)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     write_listening_copy(unprobed_recording, run=encode_while_the_folder_is_renamed, free_space_gb=lambda _folder: 100)
     copy_name = listening_copy_of(unprobed_recording).name
@@ -208,7 +209,7 @@ def test_a_folder_renamed_during_the_encode_gets_the_copy_and_no_part_file(unpro
 def test_a_folder_renamed_during_a_failed_encode_keeps_no_part_file(unprobed_recording: Path) -> None:
     renamed_folder = unprobed_recording.parent.with_name("renamed-meeting")
 
-    def fail_after_the_folder_is_renamed(command: list[str], **options: Any) -> None:
+    def fail_after_the_folder_is_renamed(command: list[str], **options: Any) -> NoReturn:
         write_into_the_part_file(options, b"half a copy")
         unprobed_recording.parent.rename(renamed_folder)
         raise subprocess.CalledProcessError(1, command, stderr="Conversion failed!")
@@ -238,7 +239,7 @@ def test_an_ffmpeg_that_writes_nothing_is_an_error_and_keeps_the_previous_copy(u
 def test_a_part_file_that_cannot_be_deleted_does_not_hide_why_the_copy_failed(
     unprobed_recording: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def failing_run(command: list[str], **_options: object) -> None:
+    def failing_run(command: list[str], **_options: object) -> NoReturn:
         raise subprocess.CalledProcessError(1, command, stderr="Conversion failed!")
 
     def refuse_to_delete(path: str, *, dir_fd: int | None = None) -> None:
@@ -252,7 +253,7 @@ def test_a_part_file_that_cannot_be_deleted_does_not_hide_why_the_copy_failed(
 
 
 def test_a_recording_deleted_before_the_copy_is_said_to_be_unreadable(unprobed_recording: Path) -> None:
-    def fail_if_called(*_arguments: object, **_options: object) -> None:
+    def fail_if_called(*_arguments: object, **_options: object) -> NoReturn:
         raise AssertionError("ffmpeg must not run without the recording")
 
     unprobed_recording.unlink()
@@ -262,7 +263,7 @@ def test_a_recording_deleted_before_the_copy_is_said_to_be_unreadable(unprobed_r
 
 
 def test_a_part_file_that_cannot_be_created_is_said_to_be(unprobed_recording: Path) -> None:
-    def fail_if_called(*_arguments: object, **_options: object) -> None:
+    def fail_if_called(*_arguments: object, **_options: object) -> NoReturn:
         raise AssertionError("ffmpeg must not run without a file to write")
 
     copy = listening_copy_of(unprobed_recording)
@@ -272,7 +273,7 @@ def test_a_part_file_that_cannot_be_created_is_said_to_be(unprobed_recording: Pa
 
 
 def test_an_os_error_without_a_reason_is_named_as_unknown(unprobed_recording: Path) -> None:
-    def fail_without_a_reason(*_arguments: object, **_options: object) -> int:
+    def fail_without_a_reason(*_arguments: object, **_options: object) -> NoReturn:
         raise OSError("no errno, so no strerror")
 
     with pytest.raises(ListeningCopyError) as free_space_raised:
@@ -286,7 +287,7 @@ def test_an_os_error_without_a_reason_is_named_as_unknown(unprobed_recording: Pa
 def failure_message_for_stderr(recording: Path, stderr: str) -> str:
     """Return the error a failed ffmpeg run with this stderr gives."""
 
-    def failing_run(command: list[str], **_options: object) -> None:
+    def failing_run(command: list[str], **_options: object) -> NoReturn:
         raise subprocess.CalledProcessError(1, command, stderr=stderr)
 
     with pytest.raises(ListeningCopyError) as raised:

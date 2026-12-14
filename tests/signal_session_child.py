@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 import gi
 
@@ -44,7 +45,7 @@ def send_signal_just_before_the_sources_are_installed() -> None:
     install_signal_source = session_module.add_unix_signal_source
     has_sent_signal = False
 
-    def install_after_a_signal(*arguments: object) -> int:
+    def install_after_a_signal(*arguments: Any) -> int:
         nonlocal has_sent_signal
         if not has_sent_signal:
             has_sent_signal = True
@@ -84,7 +85,7 @@ def send_a_second_signal_during_the_save(dependencies: FakeSessionDependencies) 
             main_context.iteration(False)
         fake_sleep(seconds)
 
-    def arm_the_first_signal_as_the_main_loop_listens(*arguments: object) -> int:
+    def arm_the_first_signal_as_the_main_loop_listens(*arguments: Any) -> int:
         nonlocal has_armed_first_signal
         if not has_armed_first_signal:
             has_armed_first_signal = True

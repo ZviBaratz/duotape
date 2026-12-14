@@ -278,6 +278,9 @@ def test_each_item_maps_to_its_file_or_folder() -> None:
     full, bare = recent.children
     play, watch, transcript, full_folder = (action.item_id for action in full.children)
     (bare_folder,) = (action.item_id for action in bare.children)
+    assert FULL_MEETING.listening_copy is not None
+    assert FULL_MEETING.video is not None
+    assert FULL_MEETING.transcript is not None
     assert targets == {
         play: RecentTarget(FULL_MEETING.listening_copy, is_folder=False),
         watch: RecentTarget(FULL_MEETING.video, is_folder=False),

@@ -38,7 +38,7 @@ class FakeTrayMenuBus:
         is_obs_item = bus_name == OBS_BUS_NAME and item_path == "/StatusNotifierItem"
         return "/MenuBar" if is_obs_item else None
 
-    def top_level_menu_items(self, _bus_name: str, _menu_path: str) -> list[tuple[int, str]]:
+    def top_level_menu_items(self, bus_name: str, menu_path: str) -> list[tuple[int, str]]:
         return self.menu
 
     def click(self, bus_name: str, menu_path: str, item_id: int) -> None:

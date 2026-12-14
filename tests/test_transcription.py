@@ -5,6 +5,7 @@ import re
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -347,7 +348,9 @@ def test_an_automatic_transcription_limits_each_whisper_run_by_its_own_audio(
     noted_runs: WhisperRunNotes = []
     monkeypatch.setattr(transcription, "run_with_time_limit", whisper_that_finishes(noted_runs))
     transcribe_recording(recording, "en", Settings(), limit_whisper_time=True)
-    assert sorted(time_limit_s for _command, time_limit_s in noted_runs) == [HALF_AN_HOUR_S, FORTY_MINUTES_S]
+    # A limited transcription gives every run a limit (a None would still fail the sort).
+    time_limits_s = cast("list[float]", [time_limit_s for _command, time_limit_s in noted_runs])
+    assert sorted(time_limits_s) == [HALF_AN_HOUR_S, FORTY_MINUTES_S]
 
 
 def test_a_transcription_typed_in_a_terminal_has_no_time_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

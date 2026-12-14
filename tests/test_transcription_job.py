@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -94,7 +95,7 @@ def test_a_refused_transcription_unit_leaves_no_job_file(paths: RuntimePaths) ->
 def test_a_unit_that_fails_to_start_in_any_way_leaves_no_job_file(
     paths: RuntimePaths, failure_to_start: BaseException
 ) -> None:
-    def fail_to_start(_unit: str, _command: list[str], **_options: object) -> None:
+    def fail_to_start(unit: str, command: Sequence[str], **_options: object) -> None:
         raise failure_to_start
 
     with pytest.raises(type(failure_to_start)) as raised:
@@ -154,7 +155,7 @@ def assert_the_deletion_was_warned_of_without_the_meeting(caplog: pytest.LogCapt
 def test_a_job_file_that_cannot_be_deleted_does_not_hide_why_the_unit_did_not_start(
     paths: RuntimePaths, caplog: pytest.LogCaptureFixture, failure_to_start: BaseException
 ) -> None:
-    def fail_to_start(_unit: str, _command: list[str], **_options: object) -> None:
+    def fail_to_start(unit: str, command: Sequence[str], **_options: object) -> None:
         raise failure_to_start
 
     with pytest.raises(type(failure_to_start)) as raised:
