@@ -2,23 +2,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import contextlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from duotape.audio_recorder import AudioRecordingPlan
+from duotape.button_notice import ButtonNotice, NoticeButton
+from duotape.cli import CliDependencies
+from duotape.config import Settings
+from duotape.discard import NOT_THAT_RECORDING_ANSWER
 from duotape.due_work import DueKind, DueMark
 from duotape.listening_copy_job import ListeningCopyJob
+from duotape.notifications import OneOffNotifier
 from duotape.obs_backend import ObsScriptState, ObsUnavailableError
 from duotape.package_data import ICON_RECORDING
 from duotape.pipewire_graph import PipeWireGraph
+from duotape.runtime_paths import RuntimePaths
 from duotape.session_dependencies import SessionDependencies
+from duotape.systemd_units import ManagerStopState, UnitStarter
 from duotape.tray_menu import FIRST_WARNING_ITEM_ID, MenuItem
 
 FIXED_NOW = datetime(2026, 11, 24, 15, 0)
 # The server's id of any notification the fake notifier has shown.
 FAKE_NOTIFICATION_ID = 4242
+# What the command line's stand-ins built by ``make_cli_dependencies`` report unless a test says otherwise.
+FAKE_LAUNCHER = Path("/opt/duotape/bin/duotape")
+INERT_UNIT_STATE = "inactive"
+INERT_WALL_CLOCK_S = 0.0
+TRAY_INTRODUCED_MARKER_NAME = "tray-introduced"
 
 
 class FakeClock:
@@ -429,6 +442,82 @@ def make_dependencies(
         listening_copy_jobs=listening_copy_jobs,
         due_marks=due_marks,
     )
+
+
+def make_cli_dependencies(
+    paths: RuntimePaths,
+    *,
+    load_settings: Callable[[], Settings] = lambda: Settings(),
+    unit_state: Callable[[str], str] = lambda _unit: INERT_UNIT_STATE,
+    start_unit: UnitStarter = lambda *_arguments, **_options: None,
+    stop_unit: Callable[..., None] = lambda *_arguments, **_options: None,
+    notify: OneOffNotifier = lambda *_arguments, **_options: None,
+    wall_clock: Callable[[], float] = lambda: INERT_WALL_CLOCK_S,
+    environment: Mapping[str, str] | None = None,
+    close_leftover_obs: Callable[[], bool] = lambda: True,
+    serve_buttons: Callable[[ButtonNotice, Sequence[NoticeButton]], bool] = lambda _notice, _buttons: True,
+    is_interactive: Callable[[], bool] = lambda: False,
+    ask: Callable[[str], str] = lambda _prompt: "",
+    unit_invocation_id: Callable[[str], str | None] = lambda _unit: None,
+    request_discard: Callable[[str], str] = lambda _invocation_id: NOT_THAT_RECORDING_ANSWER,
+    notify_replacing: Callable[[Path, str, str], None] = lambda *_arguments, **_options: None,
+    tray_introduced_marker_file: Path | None = None,
+    read_tray_host_presence: Callable[[], bool | None] = lambda: True,
+    read_manager_stop_state: Callable[[], ManagerStopState] = lambda: ManagerStopState.CANNOT_TELL,
+    hold_transcription_turn: Callable[[RuntimePaths], contextlib.AbstractContextManager[None]] | None = None,
+    sleep: Callable[[float], None] = lambda _seconds: None,
+) -> CliDependencies:
+    """Return the command line's dependencies with inert stand-ins, but for those a test passes.
+
+    Each keyword stands in for the ``CliDependencies`` field of the same name. An inert stand-in does nothing and
+    answers as an idle desktop would: no unit active, nothing typed, a tray that shows icons, no call.
+    ``find_launcher`` always returns ``FAKE_LAUNCHER`` and ``is_call_running`` always ``False``; ``monotonic_clock`` is
+    always the dataclass's own, and so is ``hold_transcription_turn`` unless a test passes one.
+
+    Parameters
+    ----------
+    paths
+        The runtime folder.
+    environment
+        The environment the commands see; empty if not given.
+    tray_introduced_marker_file
+        The first-launch marker; ``TRAY_INTRODUCED_MARKER_NAME`` in ``paths.root`` if not given.
+    hold_transcription_turn
+        Replaces the real wait for the transcription turn if given.
+
+    Returns
+    -------
+    CliDependencies
+        The dependencies.
+    """
+    if tray_introduced_marker_file is None:
+        tray_introduced_marker_file = paths.root / TRAY_INTRODUCED_MARKER_NAME
+    dependencies = CliDependencies(
+        paths=paths,
+        load_settings=load_settings,
+        unit_state=unit_state,
+        start_unit=start_unit,
+        stop_unit=stop_unit,
+        notify=notify,
+        wall_clock=wall_clock,
+        find_launcher=lambda: FAKE_LAUNCHER,
+        environment={} if environment is None else environment,
+        close_leftover_obs=close_leftover_obs,
+        serve_buttons=serve_buttons,
+        is_interactive=is_interactive,
+        ask=ask,
+        unit_invocation_id=unit_invocation_id,
+        request_discard=request_discard,
+        notify_replacing=notify_replacing,
+        tray_introduced_marker_file=tray_introduced_marker_file,
+        read_tray_host_presence=read_tray_host_presence,
+        is_call_running=lambda _settings: False,
+        read_manager_stop_state=read_manager_stop_state,
+        sleep=sleep,
+    )
+    if hold_transcription_turn is not None:
+        dependencies.hold_transcription_turn = hold_transcription_turn
+    return dependencies
 
 
 class FakeScheduler:
