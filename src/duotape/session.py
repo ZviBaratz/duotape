@@ -233,6 +233,7 @@ class SessionSupervisor:
             read_session=self._read_the_session_for_the_discard,
             adopt_status=self._adopt_the_discarded_status,
             request_stop=self._request_stop,
+            on_question_action=self.on_discard_question_action,
         )
         # What answers `duotape discard`: served once the status exists, until the session ends.
         self._session_control: ServedSessionControl | None = None
@@ -1035,29 +1036,35 @@ class SessionSupervisor:
     # --- discard ----------------------------------------------------------------------------------------------
 
     def on_discard_request(self, invocation_id: str) -> str:
-        """Answer ``duotape discard`` (see ``SessionDiscard.on_discard_request``).
+        """Answer ``duotape discard``: discard this recording, unless it is not the one asked about or it is too late.
 
         Parameters
         ----------
         invocation_id
-            The session unit's invocation ID, which ``duotape discard`` read before it asked its question.
+            The session unit's invocation ID, which ``duotape discard`` read before it asked its question. Empty
+            outside systemd, where it matches a supervisor that runs outside systemd too.
 
         Returns
         -------
         str
-            The answer to ``duotape discard``.
+            ``DISCARDING_ANSWER`` when the discard began (or already had), ``NOT_THAT_RECORDING_ANSWER`` when the
+            question was about another recording, and ``TOO_LATE_ANSWER`` once a stop that keeps the recording has
+            begun, or the start has ended.
         """
         return self._discard.on_discard_request(invocation_id)
 
     def on_discard_question_action(self, action_id: str) -> None:
-        """Handle a button of the discard question (see ``SessionDiscard.on_discard_question_action``).
+        """Handle a button of the discard question: "Discard" discards unless a stop has begun; "Keep recording" closes.
+
+        The question has a handler of its own: its "Keep recording" has the guard prompt's action id, and must not
+        answer the guard.
 
         Parameters
         ----------
         action_id
             ``DISCARD_ACTION`` or ``KEEP_RECORDING_ACTION``.
         """
-        self._discard.on_discard_question_action(action_id)
+        self._discard.answer_the_discard_question(action_id)
 
     @property
     def _is_discarding(self) -> bool:
@@ -1069,7 +1076,6 @@ class SessionSupervisor:
         has_a_stop_begun = self._is_stop_requested or self._has_stopped
         return SessionForTheDiscard(
             status=self._status,
-            is_discarding=self._is_discarding,
             has_a_stop_begun=has_a_stop_begun,
             is_video_active=self._is_video_active,
             is_video_starting=self._is_video_starting,

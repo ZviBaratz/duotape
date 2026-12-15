@@ -1,8 +1,9 @@
 """The discard's question and its start: ``duotape discard``, the tray's "Discard…" and the question's buttons.
 
-A discard begins by marking the recording as discarded in the status, then asking the supervisor for the stop, whose
-sequence finishes it. Every side effect goes through ``SessionDependencies``; what the discard reads of the session
-comes from the supervisor at each use (``SessionForTheDiscard``).
+A discard begins by marking the recording as discarded in the status file, then asking the supervisor for the stop,
+whose sequence finishes it. The question is shown and closed through ``SessionDependencies``; the status file is written
+directly (``session_state.write_status``). What the discard reads of the session comes from the supervisor at each use
+(``SessionForTheDiscard``), and it changes the session only through the supervisor's callbacks.
 """
 
 from __future__ import annotations
@@ -32,14 +33,14 @@ DISCARD_QUESTION_NOTIFICATION_KEY = "discard-question"
 
 @dataclass(frozen=True)
 class SessionForTheDiscard:
-    """What the discard reads of the session at one moment.
+    """What the discard reads of the session, built anew at each use.
+
+    The flags are copied when it is built; ``status`` is the session's own status object, not a copy.
 
     Attributes
     ----------
     status
         The session's status, or None before it exists.
-    is_discarding
-        Whether a confirmed discard is under way.
     has_a_stop_begun
         Whether a stop was asked for, or the stop sequence has run.
     is_video_active
@@ -51,18 +52,23 @@ class SessionForTheDiscard:
     """
 
     status: SessionStatus | None
-    is_discarding: bool
     has_a_stop_begun: bool
     is_video_active: bool
     is_video_starting: bool
     given_up_obs: GivenUpObs | None
+
+    @property
+    def is_discarding(self) -> bool:
+        """Whether a confirmed discard is under way (it is in the status before the stop is asked for)."""
+        return self.status is not None and self.status.is_discard_requested
 
 
 class SessionDiscard:
     """Asks whether to discard the recording, answers ``duotape discard``, and begins a confirmed discard.
 
     It owns whether the question is on screen. It reads the session through ``read_session`` and changes it only
-    through ``adopt_status`` and ``request_stop``.
+    through ``adopt_status`` and ``request_stop``. The question's buttons go to ``on_question_action``, the
+    supervisor's handler, which hands them back to ``answer_the_discard_question``.
 
     Parameters
     ----------
@@ -76,6 +82,8 @@ class SessionDiscard:
         Makes a status the discard wrote the session's own.
     request_stop
         Asks for the session to stop, and shows that it is stopping.
+    on_question_action
+        Handles a button of the discard question.
     """
 
     def __init__(
@@ -86,12 +94,14 @@ class SessionDiscard:
         read_session: Callable[[], SessionForTheDiscard],
         adopt_status: Callable[[SessionStatus], None],
         request_stop: Callable[[], None],
+        on_question_action: Callable[[str], None],
     ) -> None:
         self._dependencies = dependencies
         self._status_file = status_file
         self._read_session = read_session
         self._adopt_status = adopt_status
         self._request_stop = request_stop
+        self._on_question_action = on_question_action
         self._is_discard_question_shown = False
 
     def on_discard_request(self, invocation_id: str) -> str:
@@ -117,7 +127,7 @@ class SessionDiscard:
         has_discard_begun = self._begin_the_discard()
         return DISCARDING_ANSWER if has_discard_begun else TOO_LATE_ANSWER
 
-    def on_discard_question_action(self, action_id: str) -> None:
+    def answer_the_discard_question(self, action_id: str) -> None:
         """Handle a button of the discard question: "Discard" discards unless a stop has begun; "Keep recording" closes.
 
         The question has a handler of its own: its "Keep recording" has the guard prompt's action id, and must not
@@ -163,7 +173,7 @@ class SessionDiscard:
             urgency=Urgency.CRITICAL,
             icon=ICON_RECORDING_WARNING,
             actions=DISCARD_QUESTION_ACTIONS,
-            on_action=self.on_discard_question_action,
+            on_action=self._on_question_action,
         )
         self._is_discard_question_shown = True
 
