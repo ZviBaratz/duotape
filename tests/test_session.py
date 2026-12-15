@@ -2348,6 +2348,218 @@ def test_a_private_recordings_folder_gets_no_privacy_warning(paths, settings, la
     assert "private" not in recording["body"]
 
 
+# The "Recording" body's lines, in the code's words: written out here, so no test takes them from the code under test.
+LAPTOP_MICROPHONE_LINE = f"Mic: {LAPTOP_MICROPHONE_DESCRIPTION}"
+LAPTOP_SPEAKER_LINE = f"Speaker: {LAPTOP_SPEAKER_DESCRIPTION}"
+SPEAKERS_IN_USE_LINE = "Speakers in use: your track will also pick up the other side."
+FOLDER_NOT_PRIVATE_LINE = (
+    "The meeting folder could not be made private: other users of this computer may read it. Its drive has no Unix "
+    "permissions (FAT, exFAT, a network share?)."
+)
+# What a video start says when the disk is too full for video (``free_space_gb=10``).
+LOW_DISK_VIDEO_LINE = "Video unavailable: only 10 GB free; video needs 20 GB."
+HOW_TO_STOP_LINE = "Stop with the button here, your duotape key, or 'duotape stop'."
+FAR_SIDE_RISK_LINE = (
+    "WirePlumber 0.5.12 replaces a headset's speaker when it switches the headset to call mode, so the other side may "
+    "not be recorded: start the call before the recording, or use another microphone (fixed in WirePlumber 0.5.13)."
+)
+HEADSET_DESCRIPTION = "Test Headphones"
+
+
+def test_the_recording_notice_names_the_devices_and_says_the_speakers_are_shared(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    _supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    (recording,) = [shown for shown in dependencies.notifier.shown if shown["key"] == "recording"]
+    assert (recording["summary"], recording["body"]) == (
+        "Recording · audio only",
+        f"{LAPTOP_MICROPHONE_LINE}\n{LAPTOP_SPEAKER_LINE}\n{SPEAKERS_IN_USE_LINE}",
+    )
+    assert (recording["urgency"], recording["icon"], recording["actions"]) == (Urgency.NORMAL, ICON_RECORDING, ())
+
+
+def test_a_device_without_a_description_is_named_by_its_node_name(
+    paths, settings, laptop_objects, laptop_graph, tmp_path
+) -> None:
+    undescribed_objects = copy_without_node_descriptions(laptop_objects)
+    _supervisor, _events, dependencies, _folder = started_session(
+        paths, settings, parse_pw_dump(undescribed_objects), tmp_path
+    )
+    body_lines = recording_notification_body(dependencies).splitlines()
+    assert body_lines[:2] == [
+        f"Mic: {laptop_graph.default_source_name}",
+        f"Speaker: {laptop_graph.default_sink_name}",
+    ]
+
+
+def copy_without_node_descriptions(pw_objects: list[dict]) -> list[dict]:
+    """Return a deep copy of ``pw_objects`` whose nodes have no ``node.description``."""
+    undescribed_objects = json.loads(json.dumps(pw_objects))
+    for pw_object in undescribed_objects:
+        ((pw_object.get("info") or {}).get("props") or {}).pop("node.description", None)
+    return undescribed_objects
+
+
+def test_the_recording_notice_lists_every_note_in_order(paths, settings, laptop_graph, tmp_path, monkeypatch) -> None:
+    # Shared speakers, a folder that cannot be made private, no video, and no tray icon: every line at once.
+    settings.recordings_dir.mkdir(mode=0o755)
+    act_like_a_fat_drive(monkeypatch, inside=settings.recordings_dir)
+    _supervisor, _events, dependencies, _folder = started_session(
+        paths, settings, laptop_graph, tmp_path, mode="video", free_space_gb=10, tray_available=False
+    )
+    recording = dependencies.notifier.showing["recording"]
+    assert recording["summary"] == "Recording · audio only"
+    assert recording["body"].splitlines() == [
+        LAPTOP_MICROPHONE_LINE,
+        LAPTOP_SPEAKER_LINE,
+        SPEAKERS_IN_USE_LINE,
+        FOLDER_NOT_PRIVATE_LINE,
+        LOW_DISK_VIDEO_LINE,
+        HOW_TO_STOP_LINE,
+    ]
+    assert (recording["urgency"], recording["actions"]) == (Urgency.CRITICAL, (("stop", "Stop and save"),))
+
+
+def test_the_recording_notice_puts_the_far_side_risk_after_the_devices(
+    paths, settings, bluetooth_music_mode_graph, tmp_path, monkeypatch
+) -> None:
+    settings.recordings_dir.mkdir(mode=0o755)
+    act_like_a_fat_drive(monkeypatch, inside=settings.recordings_dir)
+    _supervisor, _events, dependencies, _folder = started_session(
+        paths, settings, bluetooth_music_mode_graph, tmp_path, wireplumber_version=(0, 5, 12), tray_available=False
+    )
+    assert dependencies.notifier.showing["recording"]["body"].splitlines() == [
+        f"Mic: {HEADSET_DESCRIPTION}",
+        f"Speaker: {HEADSET_DESCRIPTION}",
+        FAR_SIDE_RISK_LINE,
+        FOLDER_NOT_PRIVATE_LINE,
+        HOW_TO_STOP_LINE,
+    ]
+
+
+def test_a_video_recording_notice_says_video(paths, settings, laptop_graph, tmp_path) -> None:
+    _supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    recording = dependencies.notifier.showing["recording"]
+    assert (recording["summary"], recording["body"]) == (
+        "Recording · video + audio",
+        f"{LAPTOP_MICROPHONE_LINE}\n{LAPTOP_SPEAKER_LINE}\n{SPEAKERS_IN_USE_LINE}",
+    )
+
+
+# The guard's prompts share their buttons and look; only the summary and the promise differ.
+GUARD_PROMPT_BUTTONS = (("stop", "Stop now"), ("keep", "Keep recording"))
+AUTO_STOP_PROMISE = "It stops by itself in 5 min unless you keep it going."
+
+
+@pytest.mark.parametrize("call_end_auto_stop_s", [5 * 60, 10 * 60])
+def test_the_call_ended_prompt_says_when_it_stops_and_offers_both_answers(
+    paths, settings, laptop_graph, tmp_path, call_end_auto_stop_s: int
+) -> None:
+    settings = dataclasses.replace(settings, call_end_auto_stop_s=call_end_auto_stop_s)
+    supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor._handle_guard(GuardAction.PROMPT_CALL_ENDED)
+    prompt = dependencies.notifier.showing[GUARD_NOTIFICATION_KEY]
+    minutes = call_end_auto_stop_s // 60
+    assert (prompt["summary"], prompt["body"]) == (
+        "The call seems over — still recording",
+        f"It stops by itself in {minutes} min unless you keep it going.",
+    )
+    assert (prompt["urgency"], prompt["icon"], prompt["actions"]) == (
+        Urgency.CRITICAL,
+        ICON_RECORDING_WARNING,
+        GUARD_PROMPT_BUTTONS,
+    )
+
+
+@pytest.mark.parametrize(
+    ("soft_cap_auto_stop", "promise"),
+    [
+        (SoftCapAutoStop.ALWAYS, AUTO_STOP_PROMISE),
+        (
+            SoftCapAutoStop.UNLESS_IN_CALL,
+            "It stops by itself in 5 min unless you keep it going; during a call, it waits for the call to end, at "
+            "most 4 h more.",
+        ),
+        (SoftCapAutoStop.NEVER, "It keeps recording until you stop it."),
+    ],
+)
+def test_the_soft_cap_prompt_is_shown_whole(
+    paths, settings, laptop_graph, tmp_path, soft_cap_auto_stop: SoftCapAutoStop, promise: str
+) -> None:
+    settings = dataclasses.replace(settings, soft_cap_auto_stop=soft_cap_auto_stop)
+    supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor._handle_guard(GuardAction.PROMPT_SOFT_CAP)
+    prompt = dependencies.notifier.showing[GUARD_NOTIFICATION_KEY]
+    assert (prompt["summary"], prompt["body"]) == ("Still recording after a long time", promise)
+    assert (prompt["urgency"], prompt["icon"], prompt["actions"]) == (
+        Urgency.CRITICAL,
+        ICON_RECORDING_WARNING,
+        GUARD_PROMPT_BUTTONS,
+    )
+
+
+def test_an_unanswered_prompt_says_it_stops_because_nobody_answered(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor._handle_guard(GuardAction.PROMPT_CALL_ENDED)
+    supervisor._handle_guard(GuardAction.AUTO_STOP)
+    auto_stop = [shown for shown in dependencies.notifier.shown if shown["key"] == GUARD_NOTIFICATION_KEY][-1]
+    assert auto_stop == {
+        "key": GUARD_NOTIFICATION_KEY,
+        "summary": "Stopping the recording",
+        "body": "Nobody answered.",
+        "urgency": Urgency.NORMAL,
+        "icon": ICON_WORKING,
+    }
+    assert "request_stop" in events
+
+
+SEPARATE_TRACK_AUDIO_NOT_SAVED_PROBLEM = "The separate-track audio was not saved; the video has its own audio tracks."
+
+
+def test_a_video_saved_without_its_audio_file_says_the_separate_tracks_are_missing(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    supervisor, _events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    notification = final_notification(dependencies)
+    assert notification["summary"] == "Saved 00:01, with problems"
+    assert notification["body"].splitlines()[-3:] == [
+        SEPARATE_TRACK_AUDIO_NOT_SAVED_PROBLEM,
+        TRANSCRIPT_FOLLOWS_NOTE,
+        str(folder),
+    ]
+    assert (notification["urgency"], notification["icon"]) == (Urgency.CRITICAL, ICON_WARNING)
+    status = read_status(paths.status_file)
+    assert status is not None and status.warnings[-1] == SEPARATE_TRACK_AUDIO_NOT_SAVED_PROBLEM
+
+
+def test_a_failed_recording_lists_its_problems_then_the_folder(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, _events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor._stop_problems.append("A problem.")
+    (folder / f"{folder.name}.mka").unlink()
+    supervisor.stop()
+    notification = final_notification(dependencies)
+    assert (notification["summary"], notification["body"]) == (
+        "Recording failed: no audio was saved",
+        f"A problem.\n{folder}",
+    )
+    assert (notification["urgency"], notification["icon"]) == (Urgency.CRITICAL, ICON_WARNING)
+
+
+def test_a_clean_save_is_shown_at_normal_urgency_with_the_app_icon(paths, settings, laptop_graph, tmp_path) -> None:
+    supervisor, _events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor.stop()
+    notification = final_notification(dependencies)
+    assert notification == {
+        "key": "recording",
+        "summary": "Saved 00:01",
+        "body": f"{TRANSCRIPT_FOLLOWS_NOTE}\n{folder}",
+        "urgency": Urgency.NORMAL,
+        "icon": ICON_APP,
+    }
+
+
 def test_an_obs_left_open_is_not_blamed_on_a_tray_that_went_away(paths, settings, laptop_graph, tmp_path) -> None:
     # With GNOME's tray gone (it goes while the screen is locked), SIGINT still closed a hidden OBS 32.1 at once
     # (live check, 2026-11-26), so a lost tray explains nothing.
