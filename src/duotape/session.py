@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar, cast
 
-from duotape.audio_devices import DeviceResolutionError, ResolvedDevices, is_call_in_progress, resolve_devices
+from duotape.audio_devices import DeviceResolutionError, ResolvedDevices, resolve_devices
 from duotape.audio_recorder import (
     CLEAN_EXIT_CODES,
     ME_TRACK,
@@ -24,7 +24,7 @@ from duotape.audio_recorder import (
     AudioRecordingPlan,
 )
 from duotape.button_notice import ButtonNotice
-from duotape.call_guard import CallEndGuard, GuardAction, describe_unanswered_soft_cap
+from duotape.call_guard import GuardAction, describe_unanswered_soft_cap
 from duotape.config import AUDIO_MODE, SECONDS_PER_MINUTE, VIDEO_MODE, Settings
 from duotape.discard import (
     DISCARDING_BODY,
@@ -32,14 +32,12 @@ from duotape.discard import (
     DISCARDING_TOOLTIP,
 )
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
-from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
 from duotape.listening_copy_job import ListeningCopyJob
 from duotape.notifications import Urgency
 from duotape.obs_backend import (
     LEFTOVER_OBS_STILL_OPEN,
     OBS_EXIT_TIMEOUT_S,
     OBS_READY_TIMEOUT_S,
-    OBS_STATE_STALE_AFTER_S,
     OBS_WINDOW_SETTLE_S,
     ObsRefusedError,
     ObsUnavailableError,
@@ -62,7 +60,7 @@ from duotape.package_data import (
     ICON_WARNING,
     ICON_WORKING,
 )
-from duotape.pipewire_graph import PipeWireError, PipeWireGraph, foreign_streams
+from duotape.pipewire_graph import PipeWireError
 from duotape.preflight import MIN_FREE_SPACE_AUDIO_GB, MIN_FREE_SPACE_VIDEO_GB
 from duotape.recording_folder import (
     AUDIO_SUFFIX,
@@ -83,6 +81,7 @@ from duotape.session_dependencies import (
     SessionTray,
 )
 from duotape.session_discard import SessionDiscard, SessionDiscardEnd, SessionForTheDiscard
+from duotape.session_health import SessionHealth
 from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
 from duotape.session_state import (
     CANCELLED_BODY,
@@ -110,9 +109,7 @@ from duotape.tray_menu import (
 from duotape.watchdog import (
     WARNINGS_OF_LOST_MATERIAL,
     DeviceDescriptions,
-    HealthInputs,
-    WarningLatch,
-    assess_health,
+    HealthWarning,
     describe_warning,
 )
 from duotape.wireplumber import (
@@ -132,11 +129,6 @@ STOP_SIGNAL_SETTLE_S = 0.2
 TRANSCRIPT_FOLLOWS_NOTE = "The transcript follows once the call has ended."
 # The line in "Saved" that says why no transcript follows, when whisper.cpp is missing.
 TRANSCRIBER_NOT_SET_UP_NOTE = "No transcript: whisper.cpp is not set up (see duotape doctor)"
-# How many health checks in a row must find nothing recording before the session stops itself. A dead ffmpeg is
-# final, so audio-only needs one. Whether OBS records is read from its last report, and one stale report (the first
-# check after a resume from suspend, say) must not end a live video.
-NOTHING_RECORDED_CHECKS_AUDIO_ONLY = 1
-NOTHING_RECORDED_CHECKS_WITH_VIDEO = 2
 EXPECTED_AUDIO_STREAMS = 2
 GUARD_NOTIFICATION_KEY = "guard"
 # The recordings folder is on a filesystem without Unix permissions, such as a FAT or exFAT drive.
@@ -155,8 +147,6 @@ SAVING_BODY = "Finishing the recording files."
 VIDEO_STARTING_SUMMARY = "Starting the video…"
 # The longest a video start waits: closing the OBS an earlier session left open, then OBS getting ready.
 OBS_START_NOTICE_SECONDS = round(OBS_WINDOW_SETTLE_S + OBS_EXIT_TIMEOUT_S + OBS_READY_TIMEOUT_S)
-# During a video session OBS is duotape's own and captures the microphone too; it is not "a call".
-OBS_APPLICATION_NAME = "OBS"
 
 
 class SessionSupervisor:
@@ -246,16 +236,8 @@ class SessionSupervisor:
         self._is_folder_private = True
         self._video_file: Path | None = None
         self._stop_problems: list[str] = []
-        self._silence_tracker = SilenceTracker()
-        self._track_stall_tracker = TwoTrackStallTracker()
-        self._checks_that_found_nothing_recording = 0
-        self._warning_latch = WarningLatch()
-        self._guard = CallEndGuard(
-            settings.call_end_grace_s,
-            settings.call_end_auto_stop_s,
-            settings.soft_cap_s,
-            soft_cap_auto_stop=settings.soft_cap_auto_stop,
-        )
+        # The health check's reading and what it remembers: the trackers, the warnings, the call-end guard.
+        self._health = SessionHealth(settings, paths, dependencies)
 
     # --- start ------------------------------------------------------------------------------------------------
 
@@ -746,65 +728,41 @@ class SessionSupervisor:
             self._obs.write_heartbeat()
 
     def check_health(self, elapsed_s: float | None = None) -> None:
-        """Run the watchdog and the forgotten-recording guard once."""
+        """Run the watchdog and the forgotten-recording guard once.
+
+        ``SessionHealth`` reads the recording and keeps what the checks remember; this shows and closes the warnings,
+        writes the status, stops a session that records nothing, answers the guard and redraws the tray, in that order.
+
+        Parameters
+        ----------
+        elapsed_s
+            The time since the recording began; None to take it from the clock.
+        """
         if self._has_stopped or self._devices is None or self._status is None:
             return
-        dependencies = self._dependencies
-        elapsed = dependencies.monotonic() - self._started_at_s if elapsed_s is None else elapsed_s
-        try:
-            graph: PipeWireGraph | None = dependencies.read_graph()
-        except PipeWireError as err:
-            LOGGER.warning("cannot read the audio graph: %s", err)
-            graph = None
+        elapsed = self._dependencies.monotonic() - self._started_at_s if elapsed_s is None else elapsed_s
+        health = self._health
+        graph = health.read_the_audio_graph()
         # The recorder's state is read once, and only now: reading the graph is the slow part of this check, so it
         # is where a stop signal is most likely to land. Whatever is decided below is decided on this one reading.
         is_recorder_alive = self._recorder is not None and self._recorder.is_alive()
         if not is_recorder_alive and self._is_a_stop_under_way():
             return
-        own_process_ids = {pid for pid in (getattr(self._recorder, "pid", None),) if pid}
-        own_app_names = (OBS_APPLICATION_NAME,) if self._is_video_active else ()
-        ignored_apps = (*self._settings.ignored_capture_apps, *own_app_names)
-        speaker_node = graph.node_by_name(self._devices.speaker.name) if graph else None
-        microphone_node = graph.node_by_name(self._devices.microphone.name) if graph else None
-        call_in_progress = graph is not None and is_call_in_progress(graph, ignored_apps, own_process_ids)
-        sink_streams = graph.streams_playing_to(speaker_node.id) if graph and speaker_node else []
-        mic_levels_file = self._paths.levels_file(ME_TRACK)
-        mic_level = latest_level_dbfs(mic_levels_file)
-        far_side_levels_size = levels_file_size(self._paths.levels_file(THEM_TRACK))
-        track_stalls = self._track_stall_tracker.update(
-            elapsed, mic_size_bytes=levels_file_size(mic_levels_file), far_side_size_bytes=far_side_levels_size
+        reading = health.read(
+            elapsed,
+            graph,
+            devices=self._devices,
+            recorder=self._recorder,
+            is_recorder_alive=is_recorder_alive,
+            is_video_active=self._is_video_active,
+            obs=self._obs,
         )
-        video_active = self._is_video_recording() if self._is_video_active else None
-        inputs = HealthInputs(
-            elapsed_s=elapsed,
-            recorder_alive=is_recorder_alive,
-            speaker_present=graph is None or speaker_node is not None,
-            microphone_present=graph is None or microphone_node is not None,
-            mic_silent_for_s=self._silence_tracker.update(elapsed, mic_level),
-            call_in_progress=call_in_progress,
-            sink_has_app_stream=bool(foreign_streams(sink_streams, ignored_apps, own_process_ids)),
-            video_expected=self._is_video_active,
-            video_active=video_active,
-            mic_stalled_for_s=track_stalls.mic_stalled_for_s,
-            far_side_stalled_for_s=track_stalls.far_side_stalled_for_s,
-            far_side_growths_since_mic_grew=track_stalls.far_side_growths_since_mic_grew,
-            mic_growths_since_far_side_grew=track_stalls.mic_growths_since_far_side_grew,
-        )
-        self._report_warnings(assess_health(inputs))
-        is_recording_nothing = not is_recorder_alive and video_active is not True
-        self._checks_that_found_nothing_recording = (
-            self._checks_that_found_nothing_recording + 1 if is_recording_nothing else 0
-        )
-        checks_needed = (
-            NOTHING_RECORDED_CHECKS_WITH_VIDEO if self._is_video_active else NOTHING_RECORDED_CHECKS_AUDIO_ONLY
-        )
-        if self._checks_that_found_nothing_recording >= checks_needed:
+        new_warnings, cleared_warnings = health.update_the_warnings(reading)
+        self._report_warnings(new_warnings, cleared_warnings)
+        if health.has_recorded_nothing_long_enough(reading):
             self._stop_a_session_that_records_nothing()
             return
-        # Without a graph nobody knows whether the call is still running. Counting that as "the call ended" would,
-        # after a few minutes of pw-dump failures, stop a live recording, so the guard is told it is unknown.
-        is_call_running = call_in_progress if graph is not None else None
-        self._handle_guard(self._guard.observe(elapsed, is_call_running))
+        self._handle_guard(health.observe_the_call(elapsed, reading))
         self._update_tray(elapsed)
 
     def _is_a_stop_under_way(self) -> bool:
@@ -845,10 +803,20 @@ class SessionSupervisor:
             microphone=microphone.description or microphone.name, speaker=speaker.description or speaker.name
         )
 
-    def _report_warnings(self, current_warnings: set) -> None:
+    def _report_warnings(self, new_warnings: set[HealthWarning], cleared_warnings: set[HealthWarning]) -> None:
+        """Show the warnings that are new, close those that cleared, and write the active ones to the status.
+
+        The status is written only when something changed.
+
+        Parameters
+        ----------
+        new_warnings
+            The warnings that started at this check, shown in their sorted order.
+        cleared_warnings
+            The warnings that cleared at this check.
+        """
         if self._devices is None or self._status is None:
             return
-        new_warnings, cleared_warnings = self._warning_latch.update(current_warnings)
         device_descriptions = self._device_descriptions()
         for warning in sorted(new_warnings):
             summary, body = describe_warning(warning, device_descriptions)
@@ -864,7 +832,7 @@ class SessionSupervisor:
         for warning in cleared_warnings:
             self._dependencies.notifier.close(f"warning:{warning}")
         if new_warnings or cleared_warnings:
-            self._status.warnings = sorted(str(warning) for warning in self._warning_latch.active)
+            self._status.warnings = sorted(str(warning) for warning in self._health.active_warnings)
             self._write_status()
 
     def _handle_guard(self, action: GuardAction) -> None:
@@ -919,11 +887,11 @@ class SessionSupervisor:
         """
         if not self._is_tray_shown or self._status is None or self._is_stop_requested:
             return
-        icon_name = ICON_RECORDING_WARNING if self._warning_latch.active else ICON_RECORDING
+        icon_name = ICON_RECORDING_WARNING if self._health.active_warnings else ICON_RECORDING
         status_line = describe_recording(elapsed_s, self._status.mode)
         device_descriptions = self._device_descriptions()
         warning_lines = [
-            describe_warning(warning, device_descriptions)[0] for warning in sorted(self._warning_latch.active)
+            describe_warning(warning, device_descriptions)[0] for warning in sorted(self._health.active_warnings)
         ]
         menu = recording_menu(status_line, warning_lines, can_discard=self._can_discard)
         # A shown tray is a made one (`_show_tray`); `cast` tells the type checker so.
@@ -962,7 +930,7 @@ class SessionSupervisor:
             self._request_stop()
         elif action_id == KEEP_ACTION:
             elapsed = self._dependencies.monotonic() - self._started_at_s
-            self._guard.keep_recording(elapsed)
+            self._health.keep_recording(elapsed)
             self._dependencies.notifier.close(GUARD_NOTIFICATION_KEY)
             self._is_guard_prompt_shown = False
 
@@ -1020,14 +988,6 @@ class SessionSupervisor:
         else:
             self._update_tray(elapsed_s=self._dependencies.monotonic() - self._started_at_s)
             self._dependencies.notifier.close(RECORDING_NOTIFICATION_KEY)
-
-    def _is_video_recording(self) -> bool:
-        """Return whether OBS reports recording, in a report fresh enough to trust (a dead OBS writes nothing)."""
-        state = self._obs.read_state() if self._obs is not None else None
-        if state is None:
-            return False
-        state_age_s = self._dependencies.now().timestamp() - state.written_at
-        return state.recording and state_age_s <= OBS_STATE_STALE_AFTER_S
 
     def run_timer_tick(self, tick: Callable[[], None]) -> bool:
         """Run one timer tick; log any error and keep the timer alive (a raise would silently remove it)."""
@@ -1155,7 +1115,7 @@ class SessionSupervisor:
 
     def _close_health_warnings(self) -> None:
         """Close the health warnings on screen; their stop buttons would act on a recording that is ending."""
-        for warning in sorted(self._warning_latch.active):
+        for warning in sorted(self._health.active_warnings):
             self._dependencies.notifier.close(f"warning:{warning}")
 
     def _note_the_stop_time(self) -> None:
@@ -1209,7 +1169,7 @@ class SessionSupervisor:
         something the user chose, and would turn a complete recording into one "with problems".
         """
         device_descriptions = self._device_descriptions()
-        for warning in sorted(self._warning_latch.active):
+        for warning in sorted(self._health.active_warnings):
             if warning in WARNINGS_OF_LOST_MATERIAL:
                 warning_summary, _warning_body = describe_warning(warning, device_descriptions)
                 self._stop_problems.append(f"Not resolved when the recording ended: {warning_summary}.")
