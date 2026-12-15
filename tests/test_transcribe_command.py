@@ -446,8 +446,9 @@ def test_a_failed_unit_transcription_lets_the_turn_go(
     assert system.notifications == ["Transcription failed"]
 
 
+@pytest.mark.parametrize("failure", [TranscriptionError("no model"), RuntimeError("boom")])
 def test_a_failed_unit_transcription_clears_its_mark_and_reports_while_it_holds_the_turn(
-    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
     # The mark is cleared before the failure is reported, and both happen with the turn held and the phase file said.
     recording = make_dated_recording(tmp_path)
@@ -455,7 +456,7 @@ def test_a_failed_unit_transcription_clears_its_mark_and_reports_while_it_holds_
     system = FakeSystem(paths)
 
     def fail() -> Path:
-        raise TranscriptionError("no model")
+        raise failure
 
     def clear_and_note(_recording: Path, _kind: DueKind) -> None:
         system.job_events.append(f"mark cleared ({live_phase_names(paths)})")

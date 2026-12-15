@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import logging
 import os
 import sys
@@ -33,6 +34,8 @@ CALL_END_POLL_INTERVAL_S = 15
 CALL_END_WAIT_LIMIT_S = 2 * 3600
 RECORDING_STARTED_TIME_FORMAT = "%H:%M"
 TRANSCRIPT_READY_SUMMARY = "Transcript ready"
+# Imported lazily, not with this module, but at the start of ``command_transcribe``, before any wait.
+MODULES_LOADED_BEFORE_ANY_WAIT = ("duotape.transcription", "duotape.transcription_job")
 
 
 def _wait_for_call_end(settings: Settings, wait_limit_s: float, dependencies: CliDependencies) -> float:
@@ -111,6 +114,10 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     the length of its audio, and at least 30 minutes, is stopped and reported as "Transcription failed", and its mark
     removed like any reported failure's, so it is not tried again. A terminal transcription has no limit.
     """
+    # Loaded before any wait, where they were before the request and the making moved into functions of their own:
+    # a package upgraded during a wait cannot mix versions.
+    for module_name in MODULES_LOADED_BEFORE_ANY_WAIT:
+        importlib.import_module(module_name)
     settings = dependencies.load_settings()
     request = _read_the_request(arguments, settings, dependencies)
     if isinstance(request, int):
@@ -122,7 +129,7 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     stop_signal_scope = stop_signal_exits() if request.is_unit else contextlib.nullcontext()
     with stop_signal_scope:
         try:
-            with _hold_the_turn_once_the_call_ends(request, settings, arguments, dependencies, own_pid):
+            with _wait_for_the_call_and_hold_the_turn(request, settings, arguments, dependencies, own_pid):
                 transcript_or_exit_code = _make_the_transcript(request, settings, arguments, dependencies, own_pid)
                 if isinstance(transcript_or_exit_code, int):
                     # A reported failure returns with the turn still held, so the turn is let go on the way out.
@@ -185,18 +192,19 @@ def _read_the_request(
 
 
 @contextlib.contextmanager
-def _hold_the_turn_once_the_call_ends(
+def _wait_for_the_call_and_hold_the_turn(
     request: _TranscriptionRequest,
     settings: Settings,
     arguments: argparse.Namespace,
     dependencies: CliDependencies,
     own_pid: int,
 ) -> Iterator[None]:
-    """Wait for the call to end, then hold the unit's transcription turn while the transcript is made.
+    """Wait for the call to end, then, in the unit, hold the transcription turn while the transcript is made.
 
     With ``--wait-for-call-end``, it first waits for a call to end, the unit saying it waits. A unit then waits for the
-    turn and, holding it, waits again for a call that began meanwhile, with what the first wait left of the shared
-    ``CALL_END_WAIT_LIMIT_S`` budget. The turn is let go when the ``with`` block ends, however it ends.
+    turn and, holding it, waits again with ``--wait-for-call-end`` for a call that began meanwhile, with what the first
+    wait left of the shared ``CALL_END_WAIT_LIMIT_S`` budget. The turn is let go when the ``with`` block ends, however
+    it ends. A terminal run takes no turn, so it waits at most once, for the call.
 
     Parameters
     ----------
@@ -245,8 +253,9 @@ def _make_the_transcript(
 ) -> Path | int:
     """Make the transcript and, in the unit, keep its mark: count the attempt, then clear the mark once it is settled.
 
-    The unit counts an attempt and says it makes the transcript before it begins, and removes the mark once the
-    transcript is written or its failure reported. A failure is reported here, with the turn still held.
+    The unit counts an attempt and says it makes the transcript before it begins. It removes the mark once the
+    transcript is written or, on a failure, just before the failure is reported. A failure is reported here, with the
+    unit's turn still held; a terminal run holds no turn.
 
     Parameters
     ----------
