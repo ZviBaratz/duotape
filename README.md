@@ -658,7 +658,8 @@ a GPU whisper.cpp.
 
 ```sh
 uv run --offline --no-project --python /usr/bin/python3 --with pytest pytest -q   # tests (drop --offline once)
-ruff check src tests packaging && ruff format --check src tests packaging
+ruff check src tests packaging typings && ruff format --check src tests packaging typings
+uv run --offline --no-project --python /usr/bin/python3 --with pytest pyright   # type check; CI pins its version
 shellcheck src/duotape/data/*.sh .github/scripts/*.sh packaging/deb/postinst packaging/deb/prerm
 uvx zizmor --offline .github/workflows/   # a security audit of the workflows; CI pins its version
 bash .github/scripts/build-distributions.sh   # the sdist, the wheel and the .deb, in dist/ (needs uv, git and dpkg-deb)
@@ -677,7 +678,7 @@ CI (`.github/workflows/ci.yml`) runs on every pull request:
 - the tests on Ubuntu 26.04, Debian 13, Fedora 45 and Arch, each with its own Python and PyGObject, as an unprivileged
   user (`.github/scripts/`);
 - the tests on Python 3.11, the oldest version supported, and 3.12, without PyGObject;
-- ruff, shellcheck, zizmor on the workflows, and a LuaJIT compile of the control script;
+- ruff, Pyright, shellcheck, zizmor on the workflows, and a LuaJIT compile of the control script;
 - the packages: the sdist, the wheel, and a Debian package made from the wheel by `packaging/deb/build_deb.py`, all
   dated from the commit so that a rebuild gives the same bytes. The `.deb` is installed, run and purged on Debian 13
   and Ubuntu 26.04, and the wheel is installed with pipx as the install section describes. On Arch, makepkg builds
