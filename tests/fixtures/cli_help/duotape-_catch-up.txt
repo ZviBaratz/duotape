@@ -1,0 +1,4 @@
+usage: duotape _catch-up [-h]
+
+options:
+  -h, --help  show this help message and exit

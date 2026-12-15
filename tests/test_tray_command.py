@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from duotape.cli import CliDependencies, main
+from duotape.cli import main
+from duotape.cli_dependencies import CliDependencies
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_state import SessionPhase, SessionStatus, write_status
 from duotape.systemd_units import SESSION_UNIT, TRAY_UNIT, UnitError, tray_unit_properties

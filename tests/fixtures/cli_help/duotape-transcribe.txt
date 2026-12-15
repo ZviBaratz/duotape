@@ -1,0 +1,15 @@
+usage: duotape transcribe [-h] [--language LANGUAGE] [--output OUTPUT] [--notify] RECORDING
+
+Transcribe a recording locally, each speaker from their own audio. It reads
+duotape's .mka (two mono streams: the other side and you), an OBS recording
+from duotape's profile (track 2 = you, track 3 = the other side), or a stereo
+file: left = the other side, right = you.
+
+positional arguments:
+  RECORDING            duotape's .mka, an OBS recording, or a stereo file
+
+options:
+  -h, --help           show this help message and exit
+  --language LANGUAGE  spoken language (default: from the config)
+  --output OUTPUT      transcript path (default: next to the recording)
+  --notify             show a notification when done

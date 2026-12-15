@@ -10,7 +10,7 @@ from pathlib import Path
 
 from duotape.audio_recorder import AudioRecordingPlan
 from duotape.button_notice import ButtonNotice, NoticeButton
-from duotape.cli import CliDependencies
+from duotape.cli_dependencies import CliDependencies
 from duotape.config import Settings
 from duotape.discard import NOT_THAT_RECORDING_ANSWER
 from duotape.due_work import DueKind, DueMark

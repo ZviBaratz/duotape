@@ -22,7 +22,7 @@ from duotape.tray_resident import NO_TRAY_BODY, NO_TRAY_SUMMARY
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from duotape.cli import CliDependencies
+    from duotape.cli_dependencies import CliDependencies
 
 LOGGER = logging.getLogger(__name__)
 TRAY_INTRODUCED_MARKER_PATH = ("duotape", "tray-introduced")  # under $XDG_DATA_HOME

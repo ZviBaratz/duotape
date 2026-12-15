@@ -30,7 +30,6 @@ from duotape.cli import (
     STOP_WAIT_INTERRUPTED_MESSAGE,
     TRANSCRIBE_USAGE,
     TRANSCRIPTION_INTERRUPTED_MESSAGE,
-    CliDependencies,
     _session_command,
     build_parser,
     describe_saved_session,
@@ -40,6 +39,7 @@ from duotape.cli import (
     notifies_on_error,
     run_and_exit,
 )
+from duotape.cli_dependencies import CliDependencies
 from duotape.config import DEFAULT_CONFIG_TEMPLATE, VIDEO_MODE, ConfigError, Settings, load_settings
 from duotape.desktop_entry import render_desktop_entry
 from duotape.due_work import DueKind, DueMark, read_due_mark, write_due_mark
@@ -715,7 +715,9 @@ def raise_config_error() -> Settings:
 def desktop_notifications(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Catch what would otherwise be sent to the real desktop through ``notify-send``."""
     sent_summaries: list[str] = []
+    # main's own report before the dependencies exist, and the production dependencies' notifier.
     monkeypatch.setattr("duotape.cli.notify_once", lambda summary, *_rest: sent_summaries.append(summary))
+    monkeypatch.setattr("duotape.cli_dependencies.notify_once", lambda summary, *_rest: sent_summaries.append(summary))
     return sent_summaries
 
 
@@ -952,9 +954,9 @@ def test_commands_that_start_nothing_need_no_launcher(
 ) -> None:
     # As `python -m duotape status` with no duotape command beside Python or on PATH.
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("duotape.cli.launcher_path", no_launcher)
+    monkeypatch.setattr("duotape.cli_dependencies.launcher_path", no_launcher)
     # Not this machine's systemd: a CI container has none, and the test is about the launcher.
-    monkeypatch.setattr("duotape.cli.unit_active_state", lambda _unit: "inactive")
+    monkeypatch.setattr("duotape.cli_dependencies.unit_active_state", lambda _unit: "inactive")
     assert main(["status", "--json"]) == 0
     assert desktop_notifications == []
 

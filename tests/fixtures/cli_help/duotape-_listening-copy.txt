@@ -1,0 +1,5 @@
+usage: duotape _listening-copy [-h] --job JOB
+
+options:
+  -h, --help  show this help message and exit
+  --job JOB

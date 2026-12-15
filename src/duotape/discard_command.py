@@ -19,11 +19,11 @@ from duotape.cli import (
     STARTING_STATE,
     STOPPING_STATE,
     USAGE_EXIT_CODE,
-    CliDependencies,
     describe_saved_session,
     elapsed_seconds_since,
     wait_until_saved,
 )
+from duotape.cli_dependencies import CliDependencies
 from duotape.discard import (
     DISCARDED_CLEANLY_MESSAGE,
     DISCARDED_WITH_PROBLEMS_MESSAGE,

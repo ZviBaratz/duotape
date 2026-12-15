@@ -1,0 +1,34 @@
+usage: duotape [-h] [--version] [--print-default-config] COMMAND ...
+
+Start-anytime local meeting recorder.
+
+positional arguments:
+  COMMAND
+    toggle              start a recording, or stop the one that is running
+    start               start a recording
+    stop                stop the recording and save it
+    discard             delete the recording that is running, after asking
+                        (the audio and any screen video; nothing is saved)
+    status              show whether a recording is running
+    transcribe          transcribe a recording locally
+    doctor              check that everything duotape needs is in place
+                        (changes nothing)
+    setup-obs           create the OBS Meeting profile and install the control
+                        script
+    tray                put duotape in the tray (start its icon), or say where
+                        it is if it is there already
+    install-desktop     add the launcher entry, the icons and (if there is
+                        none) a config for this user
+    uninstall-desktop   remove the launcher entry, the icons, the OBS control
+                        script and the GNOME shortcut (the config and OBS's
+                        profile only when asked; recordings never)
+    gnome-shortcut      add, check or remove the GNOME keyboard shortcut
+
+options:
+  -h, --help            show this help message and exit
+  --version             show program's version number and exit
+  --print-default-config
+                        print a commented config file and exit
+
+First run 'duotape doctor'. Documentation:
+https://github.com/ZviBaratz/duotape#readme

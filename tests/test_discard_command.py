@@ -10,12 +10,11 @@ from duotape.cli import (
     BUSY_MESSAGE,
     INTERRUPTED_EXIT_CODE,
     USAGE_EXIT_CODE,
-    CliDependencies,
-    ask_on_terminal,
     build_parser,
     interruption_message,
     main,
 )
+from duotape.cli_dependencies import CliDependencies, ask_on_terminal
 from duotape.discard import DISCARDING_ANSWER, NOT_THAT_RECORDING_ANSWER, TOO_LATE_ANSWER
 from duotape.runtime_paths import RuntimePaths
 from duotape.session_control import SessionControlError

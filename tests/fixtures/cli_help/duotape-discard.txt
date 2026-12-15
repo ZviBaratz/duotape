@@ -1,0 +1,5 @@
+usage: duotape discard [-h] [--yes]
+
+options:
+  -h, --help  show this help message and exit
+  --yes, -y   do not ask first
