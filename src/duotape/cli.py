@@ -120,8 +120,9 @@ def command_setup_obs(arguments: argparse.Namespace, dependencies: CliDependenci
 
 def command_session(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
     """Run the session supervisor (inside the ``duotape-session`` unit)."""
-    from duotape.session import SessionSupervisor, production_dependencies
+    from duotape.session import SessionSupervisor
     from duotape.session_dependencies import SessionRequest
+    from duotape.session_runtime import production_dependencies
 
     settings = dependencies.load_settings()
     title = take_session_title(dependencies.paths) or settings.default_title

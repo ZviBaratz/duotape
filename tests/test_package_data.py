@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 import duotape
-from duotape import session
 from duotape.config import Settings
 from duotape.package_data import (
     DESKTOP_ENTRY_TEMPLATE,
@@ -25,6 +24,7 @@ from duotape.package_data import (
     icon_file,
 )
 from duotape.runtime_paths import RuntimePaths
+from duotape.session_runtime import production_dependencies
 from duotape.tray_protocol import SESSION_ITEM_ID
 from system_requirements import needs_gi
 
@@ -69,7 +69,7 @@ def test_the_tray_takes_its_icons_from_the_package(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr("duotape.tray.TrayIcon", record_tray)
     monkeypatch.setattr("duotape.notifications.Notifier", lambda: None)
     elsewhere_launcher = tmp_path / "venv" / "bin" / "duotape"
-    dependencies = session.production_dependencies(Settings(), RuntimePaths(tmp_path / "run"), elsewhere_launcher)
+    dependencies = production_dependencies(Settings(), RuntimePaths(tmp_path / "run"), elsewhere_launcher)
     dependencies.make_tray(lambda _item: None, lambda: None, lambda: None)
     assert tray_icon_folders == [ICONS_DIR]
     # KDE remembers "hidden" per Id, so the session's icon must keep the session's Id.

@@ -19,12 +19,13 @@ gi.require_version("GLib", "2.0")
 from gi.repository import GLib  # noqa: E402  (the version must be required first)
 
 from conftest import load_fixture_objects  # noqa: E402
-from duotape import session as session_module  # noqa: E402
+from duotape import session_runtime  # noqa: E402
 from duotape.config import Settings  # noqa: E402
 from duotape.pipewire_graph import PipeWireGraph, parse_pw_dump  # noqa: E402
 from duotape.runtime_paths import RuntimePaths  # noqa: E402
-from duotape.session import SessionSupervisor, sleep_serving_events  # noqa: E402
+from duotape.session import SessionSupervisor  # noqa: E402
 from duotape.session_dependencies import SessionRequest  # noqa: E402
+from duotape.session_runtime import sleep_serving_events  # noqa: E402
 from duotape.session_state import read_status  # noqa: E402
 from fakes import FakeSessionDependencies, make_dependencies  # noqa: E402
 
@@ -42,7 +43,7 @@ def send_stop_signal() -> None:
 
 def send_signal_just_before_the_sources_are_installed() -> None:
     """Make the stop signal land after ``run()`` checked for one, and before GLib listens for the next."""
-    install_signal_source = session_module.add_unix_signal_source
+    install_signal_source = session_runtime.add_unix_signal_source
     has_sent_signal = False
 
     def install_after_a_signal(*arguments: Any) -> int:
@@ -52,7 +53,7 @@ def send_signal_just_before_the_sources_are_installed() -> None:
             send_stop_signal()
         return install_signal_source(*arguments)
 
-    session_module.add_unix_signal_source = install_after_a_signal
+    session_runtime.add_unix_signal_source = install_after_a_signal
 
 
 def send_a_second_signal_during_the_save(dependencies: FakeSessionDependencies) -> None:
@@ -63,7 +64,7 @@ def send_a_second_signal_during_the_save(dependencies: FakeSessionDependencies) 
     cancels the session instead of testing the save.
     """
     fake_sleep = dependencies.sleep
-    install_signal_source = session_module.add_unix_signal_source
+    install_signal_source = session_runtime.add_unix_signal_source
     has_armed_first_signal = False
     has_sent_first_signal = False
     has_sent_second_signal = False
@@ -92,7 +93,7 @@ def send_a_second_signal_during_the_save(dependencies: FakeSessionDependencies) 
             GLib.timeout_add(FIRST_SIGNAL_DELAY_MS, send_first_signal)
         return install_signal_source(*arguments)
 
-    session_module.add_unix_signal_source = arm_the_first_signal_as_the_main_loop_listens
+    session_runtime.add_unix_signal_source = arm_the_first_signal_as_the_main_loop_listens
     dependencies.sleep = sleep_after_a_second_signal
 
 
