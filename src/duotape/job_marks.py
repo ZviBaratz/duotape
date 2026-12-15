@@ -3,7 +3,7 @@
 The transcription and listening-copy units both turn their stop signal into an exit (``stop_signal_exits``), count an
 attempt on their mark in the meeting folder as they begin (``due_work.py``), remove it once their output is written or
 their failure reported, and settle it after a stop. A mark must never cost the job it marks, so a failure to count or
-remove one is only logged.
+remove one is only logged (``due_work.touch_a_mark_without_costing_the_job``).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from duotape.cli_dependencies import CliDependencies
-from duotape.due_work import DueKind, clear_due_mark, count_attempt
+from duotape.due_work import DueKind, clear_due_mark, count_attempt, touch_a_mark_without_costing_the_job
 from duotape.systemd_units import ManagerStopState
 
 # The `duotape` logger, not this module's own: these lines logged as `duotape` before they moved out of cli.py.
@@ -37,13 +37,12 @@ def count_an_attempt(recording: Path, kind: DueKind) -> None:
     kind
         Which job's mark.
     """
-    try:
-        count_attempt(recording.parent, kind)
-    except OSError as err:
-        # The reason only: the error's own text names the meeting folder.
-        LOGGER.warning("cannot count an attempt on the %s mark: %s", kind, err.strerror)
-    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
-        LOGGER.exception("cannot count an attempt on the %s mark", kind)
+    touch_a_mark_without_costing_the_job(
+        lambda: count_attempt(recording.parent, kind),
+        kind=kind,
+        failure_template="cannot count an attempt on the %s mark",
+        logger=LOGGER,
+    )
 
 
 def clear_the_due_mark(recording: Path, kind: DueKind) -> None:
@@ -58,13 +57,12 @@ def clear_the_due_mark(recording: Path, kind: DueKind) -> None:
     kind
         Which job's mark.
     """
-    try:
-        clear_due_mark(recording.parent, kind)
-    except OSError as err:
-        # The reason only: the error's own text names the meeting folder.
-        LOGGER.warning("cannot remove the %s mark: %s", kind, err.strerror)
-    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
-        LOGGER.exception("cannot remove the %s mark", kind)
+    touch_a_mark_without_costing_the_job(
+        lambda: clear_due_mark(recording.parent, kind),
+        kind=kind,
+        failure_template="cannot remove the %s mark",
+        logger=LOGGER,
+    )
 
 
 def settle_the_mark_after_a_stop(recording: Path, kind: DueKind, dependencies: CliDependencies) -> None:

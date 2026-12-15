@@ -8,15 +8,19 @@ so two jobs never write one file; another kind is one more ``DueKind`` and one m
 A mark is a small owner-only JSON file, hidden in the meeting folder it belongs to, so it goes where the folder goes:
 a deleted folder takes its mark along, and a renamed one keeps it. It holds the recording's name inside the folder,
 which the folder's own name already carries, never a path; a transcript's mark also holds the spoken language.
+
+A mark must never cost the job it marks: the supervisor writes it, and the job counts and removes it, through
+``touch_a_mark_without_costing_the_job``, which only logs a failure.
 """
 
 from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -40,6 +44,7 @@ __all__ = [
     "count_attempt",
     "due_recording",
     "read_due_mark",
+    "touch_a_mark_without_costing_the_job",
     "write_due_mark",
 ]
 
@@ -250,6 +255,35 @@ def clear_due_mark(folder: Path, kind: DueKind) -> None:
         If the mark cannot be removed (the folder is not writable, or the mark is a folder).
     """
     due_mark_path(folder, kind).unlink(missing_ok=True)
+
+
+def touch_a_mark_without_costing_the_job(
+    mark_operation: Callable[[], object], *, kind: DueKind, failure_template: str, logger: logging.Logger
+) -> None:
+    """Write, count or remove a job's mark; a failure is only logged, since a mark must never cost the job it marks.
+
+    No ``Exception`` reaches the caller; a stop signal's ``SystemExit`` still does. An OS error is a warning that gives
+    its reason only; any other ``Exception`` is logged with its traceback.
+
+    Parameters
+    ----------
+    mark_operation
+        What to do to the mark, called once with no arguments; its result is ignored.
+    kind
+        Which job's mark, the only argument of ``failure_template``.
+    failure_template
+        The log message for a failure, with one ``%s`` for the kind; a warning adds ``: <reason>`` to it.
+    logger
+        The logger the failure is logged on, so each caller's lines keep the logger name they have always had.
+    """
+    try:
+        mark_operation()
+    except OSError as err:
+        # The reason only: the error's own text names the meeting folder.
+        reason_template = failure_template + ": %s"
+        logger.warning(reason_template, kind, err.strerror)
+    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
+        logger.exception(failure_template, kind)
 
 
 def due_recording(folder: Path, mark: DueMark) -> Path | None:
