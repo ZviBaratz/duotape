@@ -2032,6 +2032,202 @@ def test_a_recorder_stopped_by_a_stop_already_under_way_is_not_reported_as_dead(
     assert final_notification(dependencies)["summary"] == "Saved 00:01"
 
 
+def note_each_status_write(monkeypatch, events: list[str]) -> None:
+    """Note in ``events`` every write of the status file, with the warnings it writes, and still write it."""
+
+    def write_status_noting_the_write(path: Path, status: SessionStatus) -> None:
+        events.append(f"status:{','.join(status.warnings)}")
+        write_status(path, status)
+
+    monkeypatch.setattr(session_module, "write_status", write_status_noting_the_write)
+
+
+def note_each_tray_redraw(monkeypatch, tray, events: list[str]) -> None:
+    """Note in ``events`` every redraw of the tray icon, with the icon it draws, and still draw it."""
+    draw = tray.set_state
+
+    def set_state_noting_the_redraw(icon_name: str, tooltip: str, menu) -> None:
+        events.append(f"tray.set_state:{icon_name}")
+        draw(icon_name, tooltip, menu)
+
+    monkeypatch.setattr(tray, "set_state", set_state_noting_the_redraw)
+
+
+def note_the_health_reads(monkeypatch, dependencies, events: list[str]) -> None:
+    """Note in ``events`` each read of a health check: the audio graph, the recorder, the pause and OBS's report."""
+    read_graph, sleep, recorder = dependencies.read_graph, dependencies.sleep, dependencies.recorders[0]
+    is_alive = recorder.is_alive
+
+    def read_graph_noting_the_read() -> PipeWireGraph:
+        events.append("read_graph")
+        return read_graph()
+
+    def is_alive_noting_the_read() -> bool:
+        events.append("recorder.is_alive")
+        return is_alive()
+
+    def sleep_noting_the_pause(seconds: float) -> None:
+        events.append("sleep")
+        sleep(seconds)
+
+    monkeypatch.setattr(dependencies, "read_graph", read_graph_noting_the_read)
+    monkeypatch.setattr(dependencies, "sleep", sleep_noting_the_pause)
+    monkeypatch.setattr(recorder, "is_alive", is_alive_noting_the_read)
+    for obs in dependencies.backends:
+        read_state = obs.read_state
+
+        def read_state_noting_the_read(read_state=read_state) -> ObsScriptState | None:
+            events.append("obs.read_state")
+            return read_state()
+
+        monkeypatch.setattr(obs, "read_state", read_state_noting_the_read)
+
+
+AUDIO_RECORDER_STOPPED_EVENT = "notify:warning:audio-recorder-stopped:Audio recorder stopped"
+
+
+def test_a_health_check_reads_the_graph_then_the_recorder_once_then_obs(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # The recorder is read once, after the graph (the slow read, where a stop signal lands), and a recorder found gone
+    # first waits for a pending stop signal; only then is OBS's report read.
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    note_the_health_reads(monkeypatch, dependencies, events)
+    checked_from = len(events)
+    supervisor.check_health(elapsed_s=30)
+    assert events[checked_from:] == ["read_graph", "recorder.is_alive", "obs.read_state"]
+    dependencies.recorders[0].alive = False
+    checked_from = len(events)
+    supervisor.check_health(elapsed_s=35)
+    assert events[checked_from:] == [
+        "read_graph",
+        "recorder.is_alive",
+        "sleep",
+        "obs.read_state",
+        AUDIO_RECORDER_STOPPED_EVENT,
+    ]
+
+
+def test_a_health_check_that_finds_a_stop_under_way_reads_nothing_more(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # A recorder stopped by the stop is the stop working: the check neither reads OBS's report nor shows anything.
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    note_the_health_reads(monkeypatch, dependencies, events)
+    noted_sleep = dependencies.sleep
+
+    def sleep_while_the_pending_stop_signal_is_handled(seconds: float) -> None:
+        supervisor._remember_stop_signal(signal.SIGINT, None)  # what serving the pending events does
+        noted_sleep(seconds)
+
+    monkeypatch.setattr(dependencies, "sleep", sleep_while_the_pending_stop_signal_is_handled)
+    dependencies.recorders[0].alive = False
+    checked_from = len(events)
+    supervisor.check_health(elapsed_s=30)
+    assert events[checked_from:] == ["read_graph", "recorder.is_alive", "sleep"]
+
+
+def test_a_health_check_reads_the_levels_before_obs(paths, settings, laptop_graph, tmp_path, monkeypatch) -> None:
+    # Levels written while OBS's report is read count at the next check, not this one.
+    supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    for frame, elapsed_s in enumerate((5, 10), start=1):
+        append_level(paths.levels_file("me"), frame)
+        append_level(paths.levels_file("them"), frame)
+        supervisor.check_health(elapsed_s=elapsed_s)
+    obs = dependencies.backends[0]
+    read_state = obs.read_state
+
+    def read_state_while_both_tracks_resume() -> ObsScriptState | None:
+        append_level(paths.levels_file("me"), 3)
+        append_level(paths.levels_file("them"), 3)
+        return read_state()
+
+    monkeypatch.setattr(obs, "read_state", read_state_while_both_tracks_resume)
+    supervisor.check_health(elapsed_s=25)
+    assert stall_warnings(paths) == ["both-tracks-stalled"]
+
+
+def test_a_check_that_finds_nothing_recording_warns_then_stops_and_asks_the_guard_nothing(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # At the soft cap the guard asks "Still recording after a long time" (see the soft-cap tests). A check that stops
+    # the session for recording nothing shows its warnings and writes them first, then stops, and returns before the
+    # guard and the tray's "Recording" redraw.
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    note_each_status_write(monkeypatch, events)
+    note_each_tray_redraw(monkeypatch, dependencies.trays[0], events)
+    dependencies.recorders[0].alive = False
+    checked_from = len(events)
+    supervisor.check_health(elapsed_s=settings.soft_cap_s)
+    assert events[checked_from:] == [
+        AUDIO_RECORDER_STOPPED_EVENT,
+        "notify:warning:call-not-routed:Is the call using this speaker?",
+        "status:audio-recorder-stopped,call-not-routed",
+        "request_stop",
+        f"tray.set_state:{ICON_WORKING}",
+        "notify:recording:Saving…",
+    ]
+
+
+def test_one_check_shows_then_closes_warnings_then_writes_them_then_asks_the_guard_then_redraws_the_tray(
+    paths, settings, laptop_objects, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    note_each_status_write(monkeypatch, events)
+    note_each_tray_redraw(monkeypatch, dependencies.trays[0], events)
+    microphone_name, speaker_name = laptop_graph.default_source_name, laptop_graph.default_sink_name
+    dependencies.read_graph = lambda: graph_without(laptop_objects, [microphone_name])
+    supervisor.check_health(elapsed_s=60)
+    dependencies.read_graph = lambda: graph_without(laptop_objects, [microphone_name, speaker_name])
+    checked_from = len(events)
+    supervisor.check_health(elapsed_s=settings.soft_cap_s)
+    assert events[checked_from:] == [
+        "notify:warning:devices-missing:Recording device disconnected",
+        "notify:warning:mic-silent:Your microphone seems dead",
+        "notify.close:warning:microphone-missing",
+        "status:devices-missing,mic-silent",
+        "notify:guard:Still recording after a long time",
+        f"tray.set_state:{ICON_RECORDING_WARNING}",
+    ]
+
+
+def test_a_warning_is_shown_once_closed_once_and_written_only_when_it_changes(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # With the video still recording, a dead audio recorder only warns, so the session stays up to see it come back.
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    note_each_status_write(monkeypatch, events)
+    checked_from = len(events)
+    for frame, (elapsed_s, is_recorder_alive) in enumerate(((30, False), (35, False), (40, True), (45, True)), start=1):
+        # Both tracks advance with sound, so the recorder's is the only warning.
+        append_level(paths.levels_file("me"), frame)
+        append_level(paths.levels_file("them"), frame)
+        dependencies.recorders[0].alive = is_recorder_alive
+        supervisor.check_health(elapsed_s=elapsed_s)
+    assert events[checked_from:] == [
+        AUDIO_RECORDER_STOPPED_EVENT,
+        "status:audio-recorder-stopped",
+        "notify.close:warning:audio-recorder-stopped",
+        "status:",
+    ]
+
+
+def test_keep_recording_on_the_soft_cap_question_asks_again_a_soft_cap_after_the_click(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    supervisor, events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path)
+    supervisor.check_health(elapsed_s=settings.soft_cap_s)
+    question = dependencies.notifier.showing[GUARD_NOTIFICATION_KEY]
+    clicked_at_s = settings.soft_cap_s + 60
+    dependencies.clock.now_s = supervisor._started_at_s + clicked_at_s
+    question["on_action"]("keep")
+    assert events[-1] == "notify.close:guard"
+    supervisor.check_health(elapsed_s=clicked_at_s + settings.soft_cap_s - 1)
+    assert events.count("notify:guard:Still recording after a long time") == 1
+    supervisor.check_health(elapsed_s=clicked_at_s + settings.soft_cap_s)
+    assert events.count("notify:guard:Still recording after a long time") == 2
+
+
 def test_a_stop_requested_before_the_start_touches_no_audio_device(paths, settings, laptop_graph, tmp_path) -> None:
     # A session that is already stopped must not even read the audio setup.
     graph_reads: list[str] = []
