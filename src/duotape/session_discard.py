@@ -4,8 +4,8 @@ A discard begins by marking the recording as discarded in the status file, then 
 whose sequence finishes it (``SessionDiscardEnd``): it stops the recorders, deletes the recording's files and says how
 it ended. The question is shown and closed through ``SessionDependencies``; the status file is written directly
 (``session_state.write_status``) when the discard begins, and through the supervisor when it ends. What the discard
-reads of the session comes from the supervisor at each use (``SessionForTheDiscard``), and it changes the session only
-through the supervisor's callbacks.
+reads of the session comes from the supervisor at each use (``SessionForTheDiscard``). At its end it marks the session's
+own status object as cancelled, and otherwise it changes the session only through the supervisor's callbacks.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ class SessionForTheDiscard:
     given_up_obs
         An OBS asked to record that the start gave up and closed, or None.
     obs
-        The session's OBS, or None when it was never started or has been closed.
+        The session's OBS, or None when none was started or the start gave it up (``_close_unused_obs``).
     folder
         The meeting folder, or None before it was made.
     has_the_recorder_started
@@ -261,9 +261,9 @@ class SessionDiscardEnd:
     """Finishes a confirmed discard: stops the recorders, deletes the recording's files and says how it ended.
 
     It reads the session through ``read_session`` at each point that needs it, never earlier: its steps change the
-    session (closing an unused OBS forgets it, keeps it as the given-up OBS, or names it as left open). It changes the
-    session only through the supervisor's callbacks, and runs the video and recorder steps through ``run_stop_step``,
-    as any stop does.
+    session (closing an unused OBS forgets it, keeps it as the given-up OBS, or names it as left open). It marks the
+    session's own status object as cancelled, and otherwise changes the session only through the supervisor's
+    callbacks; it runs the video and recorder steps through ``run_stop_step``, as any stop does.
 
     Parameters
     ----------
@@ -431,7 +431,7 @@ class SessionDiscardEnd:
         if session.folder is not None and not session.folder.exists():
             status.folder = ""  # `duotape status` must not point at a folder that is gone
         status.warnings = list(items_left)
-        self._write_the_status()  # writes the session's status, which ``status`` is
+        self._write_the_status()
         end_notice = discard_end_notice(items_left)
         self._dependencies.notifier.show(
             RECORDING_NOTIFICATION_KEY,
