@@ -5,7 +5,9 @@ import errno
 import json
 import os
 import shutil
+import signal
 import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +118,32 @@ def runtime_obs_dir(paths: RuntimePaths) -> Path:
     """
     paths.obs_dir.mkdir()
     return paths.obs_dir
+
+
+@pytest.fixture
+def desktop_notifications(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Catch what would otherwise be sent to the real desktop through ``notify-send``."""
+    sent_summaries: list[str] = []
+    # main's own report before the dependencies exist, and the production dependencies' notifier.
+    monkeypatch.setattr("duotape.cli.notify_once", lambda summary, *_rest: sent_summaries.append(summary))
+    monkeypatch.setattr("duotape.cli_dependencies.notify_once", lambda summary, *_rest: sent_summaries.append(summary))
+    return sent_summaries
+
+
+class UnhandledStopSignalError(Exception):
+    """Raised by the test's own SIGTERM handler: the code under test did not handle the stop signal itself."""
+
+
+@pytest.fixture
+def previous_stop_signal_handler() -> Iterator[Callable[[int, object], None]]:
+    """Install a SIGTERM handler that fails the test rather than end pytest, and put the original one back after."""
+
+    def previous_handler(_signal_number: int, _frame: object) -> None:
+        raise UnhandledStopSignalError
+
+    original_handler = signal.signal(signal.SIGTERM, previous_handler)
+    yield previous_handler
+    signal.signal(signal.SIGTERM, original_handler)
 
 
 # Object ids in pw_dump_bluetooth_call.json.
