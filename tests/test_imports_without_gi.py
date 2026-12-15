@@ -13,6 +13,7 @@ SOURCE_DIR = Path(__file__).resolve().parent.parent / "src"
 # Every module the command line loads before it shows a tray icon or a notification with buttons.
 MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.cli",
+    "duotape.cli_dependencies",
     "duotape.session",
     "duotape.session_dependencies",
     "duotape.obs_backend",
