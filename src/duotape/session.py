@@ -12,7 +12,6 @@ import os
 import signal
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TypeVar, cast
@@ -29,20 +28,12 @@ from duotape.button_notice import ButtonNotice
 from duotape.call_guard import CallEndGuard, GuardAction, describe_unanswered_soft_cap
 from duotape.config import AUDIO_MODE, SECONDS_PER_MINUTE, VIDEO_MODE, Settings
 from duotape.discard import (
-    DISCARD_ACTION,
-    DISCARD_QUESTION_ACTIONS,
-    DISCARD_QUESTION_SUMMARY,
-    DISCARDING_ANSWER,
     DISCARDING_BODY,
     DISCARDING_STATUS,
     DISCARDING_TOOLTIP,
-    KEEP_RECORDING_ACTION,
-    NOT_THAT_RECORDING_ANSWER,
-    TOO_LATE_ANSWER,
     DiscardOutcome,
     delete_recording_files,
     discard_end_notice,
-    discard_question_body,
     items_moved_during_the_recording,
 )
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
@@ -103,6 +94,7 @@ from duotape.session_dependencies import (
     SessionStartError,
     SessionTray,
 )
+from duotape.session_discard import SessionDiscard, SessionForTheDiscard
 from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
 from duotape.session_state import (
     CANCELLED_BODY,
@@ -159,7 +151,6 @@ NOTHING_RECORDED_CHECKS_WITH_VIDEO = 2
 EXPECTED_AUDIO_STREAMS = 2
 RECORDING_NOTIFICATION_KEY = "recording"
 GUARD_NOTIFICATION_KEY = "guard"
-DISCARD_QUESTION_NOTIFICATION_KEY = "discard-question"
 # The recordings folder is on a filesystem without Unix permissions, such as a FAT or exFAT drive.
 FOLDER_NOT_PRIVATE_NOTE = (
     "The meeting folder could not be made private: other users of this computer may read it. Its drive has no Unix "
@@ -235,7 +226,15 @@ class SessionSupervisor:
         # Whether the notification server shows buttons, asked once when the tray is made: the discard's question needs
         # them, so without them the menu offers no discard.
         self._can_discard = False
-        self._is_discard_question_shown = False
+        # The discard's question and its start: whether the question is shown, `duotape discard`'s answer, the mark.
+        self._discard = SessionDiscard(
+            dependencies,
+            paths.status_file,
+            read_session=self._read_the_session_for_the_discard,
+            adopt_status=self._adopt_the_discarded_status,
+            request_stop=self._request_stop,
+            on_question_action=self.on_discard_question_action,
+        )
         # What answers `duotape discard`: served once the status exists, until the session ends.
         self._session_control: ServedSessionControl | None = None
         self._video_note = ""
@@ -630,8 +629,8 @@ class SessionSupervisor:
         """Write to the status the late video a given-up OBS's report named, so that a crash does not lose it.
 
         The status is the one current now, not the one before OBS was closed: a discard confirmed while the close
-        waited replaced it with a copy (``_begin_the_discard``). Every later write changes this status, and keeps the
-        video in it.
+        waited replaced it with a copy (``SessionDiscard._begin_the_discard``). Every later write changes this status,
+        and keeps the video in it.
 
         Parameters
         ----------
@@ -951,7 +950,7 @@ class SessionSupervisor:
         elif item_id == OPEN_FOLDER_ITEM_ID:
             self._dependencies.open_folder(self._folder or self._settings.recordings_dir)
         elif item_id == DISCARD_ITEM_ID:
-            self._ask_whether_to_discard()
+            self._discard.ask_whether_to_discard()
 
     def on_notification_action(self, action_id: str) -> None:
         """Handle a notification button."""
@@ -1052,12 +1051,7 @@ class SessionSupervisor:
             question was about another recording, and ``TOO_LATE_ANSWER`` once a stop that keeps the recording has
             begun, or the start has ended.
         """
-        if invocation_id != self._dependencies.invocation_id:
-            return NOT_THAT_RECORDING_ANSWER
-        if self._is_discarding:
-            return DISCARDING_ANSWER  # asked again while the discard is under way
-        has_discard_begun = self._begin_the_discard()
-        return DISCARDING_ANSWER if has_discard_begun else TOO_LATE_ANSWER
+        return self._discard.on_discard_request(invocation_id)
 
     def on_discard_question_action(self, action_id: str) -> None:
         """Handle a button of the discard question: "Discard" discards unless a stop has begun; "Keep recording" closes.
@@ -1070,75 +1064,27 @@ class SessionSupervisor:
         action_id
             ``DISCARD_ACTION`` or ``KEEP_RECORDING_ACTION``.
         """
-        if action_id == DISCARD_ACTION:
-            self._begin_the_discard()
-        elif action_id == KEEP_RECORDING_ACTION:
-            self._close_discard_question()
+        self._discard.answer_the_discard_question(action_id)
 
     @property
     def _is_discarding(self) -> bool:
         """Whether a confirmed discard is under way (it is in the status before the stop is asked for)."""
         return self._status is not None and self._status.is_discard_requested
 
-    def _can_still_be_discarded(self) -> bool:
-        """Return whether a discard can begin: the recording is starting or recording, and no stop has begun."""
-        if self._status is None or self._is_stop_requested or self._has_stopped:
-            return False
-        return self._status.phase in (SessionPhase.STARTING, SessionPhase.RECORDING)
-
-    def _ask_whether_to_discard(self) -> None:
-        """Ask whether to discard the recording, in a critical notification with two buttons; not once a stop began.
-
-        The question never expires and has no default action, so closing it, ignoring it or clicking its body keeps
-        recording. It shows no running time, which would go stale while it waits.
-        """
-        status = self._status
-        if status is None or not self._can_still_be_discarded():
-            return
-        # The question must not name less than is deleted: while OBS starts, the video may begin before the answer.
-        # So a given-up OBS's video is named whenever OBS noted one as the start closed it: whether it is deleted is
-        # known only at the end (``obs_stop.find_the_video_of_a_given_up_obs``), and one left undeleted is named then.
-        given_up_obs = self._given_up_obs
-        has_a_given_up_video = given_up_obs is not None and given_up_obs.has_noted_a_video
-        has_video = self._is_video_active or self._is_video_starting or has_a_given_up_video
-        self._dependencies.notifier.show(
-            DISCARD_QUESTION_NOTIFICATION_KEY,
-            DISCARD_QUESTION_SUMMARY,
-            discard_question_body(status.started_at, has_video),
-            urgency=Urgency.CRITICAL,
-            icon=ICON_RECORDING_WARNING,
-            actions=DISCARD_QUESTION_ACTIONS,
-            on_action=self.on_discard_question_action,
+    def _read_the_session_for_the_discard(self) -> SessionForTheDiscard:
+        """Return what the discard reads of the session now."""
+        has_a_stop_begun = self._is_stop_requested or self._has_stopped
+        return SessionForTheDiscard(
+            status=self._status,
+            has_a_stop_begun=has_a_stop_begun,
+            is_video_active=self._is_video_active,
+            is_video_starting=self._is_video_starting,
+            given_up_obs=self._given_up_obs,
         )
-        self._is_discard_question_shown = True
 
-    def _begin_the_discard(self) -> bool:
-        """Mark the recording as discarded in the status, then ask for the stop; nothing once a stop has begun.
-
-        The mark is written before the stop is asked for, so that after a crash the after-session step finishes the
-        discard instead of keeping the files. A status that cannot be written raises before anything is marked, and
-        the recording goes on: a mark held only in memory would turn a later stop by key into a discard.
-
-        Returns
-        -------
-        bool
-            Whether the discard began.
-        """
-        status = self._status
-        if status is None or not self._can_still_be_discarded():
-            return False
-        discarded_status = replace(status, is_discard_requested=True)
-        write_status(self._paths.status_file, discarded_status)
+    def _adopt_the_discarded_status(self, discarded_status: SessionStatus) -> None:
+        """Make the status a beginning discard wrote, marked as discarded, the session's own."""
         self._status = discarded_status
-        self._request_stop()
-        return True
-
-    def _close_discard_question(self) -> None:
-        """Close the discard question when it is on screen."""
-        if not self._is_discard_question_shown:
-            return
-        self._is_discard_question_shown = False
-        self._dependencies.notifier.close(DISCARD_QUESTION_NOTIFICATION_KEY)
 
     def _stop_serving_the_session_control(self) -> None:
         """Stop answering ``duotape discard``: the recording has ended, or never began."""
@@ -1330,7 +1276,7 @@ class SessionSupervisor:
         which any stop makes moot, closes here. A stop during the start can ask for it up to three times (the click,
         the start seeing the stop, and the stop sequence), and a second notification would add nothing.
         """
-        self._close_discard_question()
+        self._discard.close_discard_question()
         if self._is_stopping_state_shown:
             return
         self._is_stopping_state_shown = True
@@ -1679,7 +1625,7 @@ class SessionSupervisor:
         # which serve events: that would stop the unit and send ffmpeg a second SIGINT on top of the interrupt below.
         self._hide_tray()
         # Likewise the discard's question and `duotape discard`: a recording that did not start has nothing to discard.
-        self._close_discard_question()
+        self._discard.close_discard_question()
         self._stop_serving_the_session_control()
         if self._recorder is not None:
             self._recorder.interrupt()
