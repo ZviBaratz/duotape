@@ -28,7 +28,7 @@ LISTENING_COPY_UNEXPECTED_REASON = f"an unexpected error stopped it; {SESSION_LO
 
 
 class SessionJobs:
-    """Marks, starts and catches up the jobs that follow a save: the listening copy and the transcription.
+    """Marks and starts a save's jobs (the listening copy and the transcription), then the catch-up of missed work.
 
     Parameters
     ----------
