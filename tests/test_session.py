@@ -13,6 +13,7 @@ import pytest
 
 import duotape.crash_recovery as crash_recovery_module
 import duotape.session as session_module
+import duotape.session_discard as session_discard_module
 from conftest import act_like_a_fat_drive
 from duotape.after_session import run_after_session
 from duotape.audio_recorder import FFPROBE_TIMEOUT_S, ME_TRACK, METER_WINDOW_SAMPLES, THEM_TRACK
@@ -2495,14 +2496,14 @@ def test_a_discard_never_moves_the_video(paths, settings, laptop_graph, tmp_path
         moved_videos.append(video_file)
 
     monkeypatch.setattr(session_module, "move_video_into_meeting_folder", move_noting_the_video)
-    delete_recording_files = session_module.delete_recording_files
+    delete_recording_files = session_discard_module.delete_recording_files
     videos_at_the_deletion: list[tuple[Path | None, bytes]] = []
 
     def delete_noting_the_video(meeting_folder, video_file, **options):
         videos_at_the_deletion.append((video_file, video_file.read_bytes() if video_file else b""))
         return delete_recording_files(meeting_folder, video_file, **options)
 
-    monkeypatch.setattr(session_module, "delete_recording_files", delete_noting_the_video)
+    monkeypatch.setattr(session_discard_module, "delete_recording_files", delete_noting_the_video)
     discard_from_the_tray(supervisor, dependencies)
     supervisor.stop()
     assert moved_videos == []

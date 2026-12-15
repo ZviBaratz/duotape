@@ -23,6 +23,8 @@ CANCELLED_SUMMARY = "Recording cancelled"
 # The summary of the notification that says a session ended before it recorded anything.
 START_FAILED_SUMMARY = "Recording did not start"
 CANCELLED_BODY = "Stopped as it began; nothing was saved."
+# The key of the session's own notification ("Recording", "Saving…", how it ended): each replaces the one before.
+RECORDING_NOTIFICATION_KEY = "recording"
 
 
 # How a recording mode is worded wherever it is shown to the user (the tray menu and the "Recording" notification).
