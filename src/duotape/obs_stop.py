@@ -59,7 +59,7 @@ class ObsToClose(ObsReportAndUnit, Protocol):
 
 
 class ObsToStop(ObsToClose, Protocol):
-    """What a discard needs of the session's OBS backend (``obs_backend.ObsBackend``)."""
+    """What a save or a discard needs of the session's OBS backend (``obs_backend.ObsBackend``)."""
 
     def stop_recording(self) -> Path | None:
         """Stop OBS's recording; return its video, or None when OBS did not confirm the stop."""
@@ -383,6 +383,9 @@ class VideoSaveOutcome:
 
     def add_problems_to(self, stop_problems: list[str]) -> None:
         """Add the problems found to the end's: each one said first ahead of them all, the others after them all.
+
+        Each path says at most one problem first. More than one would come newest first, as the old repeated
+        ``insert(0, ...)`` put them.
 
         Parameters
         ----------
