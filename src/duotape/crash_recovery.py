@@ -3,10 +3,10 @@
 A crashed discard stops OBS's recording and closes OBS, but never moves the video: ``CrashedVideo.stop_and_locate``
 only finds it, and ``after_session`` deletes it or names it.
 
-A clean stop does all three (``Session._stop_video``). After a crash the supervisor is gone, so the session unit's
-``ExecStopPost`` (``after_session``) does them instead. Without it, OBS records on until the control script finds the
-heartbeat stale (15 s), its video stays where OBS wrote it under OBS's own name, and OBS stays open, hidden, until the
-next start closes it (live check, 2026-11-30).
+A clean stop does all three (``obs_stop.stop_obs_for_a_save``). After a crash the supervisor is gone, so the session
+unit's ``ExecStopPost`` (``after_session``) does them instead. Without it, OBS records on until the control script finds
+the heartbeat stale (15 s), its video stays where OBS wrote it under OBS's own name, and OBS stays open, hidden, until
+the next start closes it (live check, 2026-11-30).
 
 Like the rest of the after-session step it reads no settings: what it needs is in OBS's ``state.json`` and in the
 session's status. Only a video session's OBS is stopped and its video located: a video start deletes the earlier

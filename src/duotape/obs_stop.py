@@ -1,24 +1,29 @@
-"""OBS at the end of a recording: whether its stop is confirmed, what to say when it is not, and a discard's video.
+"""OBS at the end of a recording: whether its stop is confirmed, what to say when it is not, and where its video goes.
 
-The save path (``Session._stop_video``, and ``Session._collect_the_late_video`` for an OBS the start gave up on) and
-a discard share the sentences and the test of a confirmed stop. A discard never moves or copies the video: it is
-deleted where OBS wrote it once OBS has stopped (it handed the video back, its fresh report says it stopped, or it
-exited), and only named while OBS may still be writing it. An OBS the start gave up on and could not close has also
-stopped writing this recording once it has left its unit, or while someone records in it by hand
-(``has_the_given_up_obs_stopped_writing_this_recording``): the save and the discard then say nothing of it. Nothing
-here moves, copies or deletes a file; ``discard.delete_recording_files`` deletes what this module decides.
+The save path (``stop_obs_for_a_save``, and ``collect_the_late_video`` for an OBS the start gave up on) and a
+discard share the sentences and the test of a confirmed stop. A save moves the video into the meeting folder. A
+discard never moves or copies the video: it is deleted where OBS wrote it once OBS has stopped (it handed the video
+back, its fresh report says it stopped, or it exited), and only named while OBS may still be writing it. An OBS the
+start gave up on and could not close has also stopped writing this recording once it has left its unit, or while
+someone records in it by hand (``has_the_given_up_obs_stopped_writing_this_recording``): the save and the discard then
+say nothing of it. Nothing here deletes a file; ``discard.delete_recording_files`` deletes what this module decides.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
 from duotape.crash_recovery import was_written_since
 from duotape.obs_backend import OBS_STATE_STALE_AFTER_S, ObsScriptState
+from duotape.recording_folder import (
+    are_on_one_filesystem,
+    move_video_into_meeting_folder,
+    rename_video_into_meeting_folder,
+)
 
 # Said first, and only when it may be true: OBS neither confirmed the stop nor exited, and it is never killed.
 OBS_MAY_BE_RECORDING_PROBLEM = "OBS may still be recording. Close it now."
@@ -54,7 +59,7 @@ class ObsToClose(ObsReportAndUnit, Protocol):
 
 
 class ObsToStop(ObsToClose, Protocol):
-    """What a discard needs of the session's OBS backend (``obs_backend.ObsBackend``)."""
+    """What a save or a discard needs of the session's OBS backend (``obs_backend.ObsBackend``)."""
 
     def stop_recording(self) -> Path | None:
         """Stop OBS's recording; return its video, or None when OBS did not confirm the stop."""
@@ -350,3 +355,154 @@ def find_the_video_of_a_given_up_obs(
         has_exited=has_stopped_writing,
         recordings_dir=recordings_dir,
     )
+
+
+@dataclass
+class VideoSaveOutcome:
+    """What the OBS end of a save has done so far, filled in as it goes, so that a step that raises midway keeps it.
+
+    The supervisor makes it, hands it to ``stop_obs_for_a_save`` or ``collect_the_late_video``, and takes it in
+    whether or not they raise: the video already collected and the problems already found then stay, ahead of the
+    failed step's own problem.
+
+    Attributes
+    ----------
+    video_file
+        The recording's video, moved into the meeting folder; None until then, or when it could not be moved. Never a
+        late video (``collect_the_late_video``): that holds only the seconds a given-up OBS recorded late.
+    problems_said_first
+        Problems that go ahead of every problem of the end, those found before the video step included: that OBS may
+        still be recording.
+    problems
+        The other problems, in the order they were found: they follow the problems found before the video step.
+    """
+
+    video_file: Path | None = None
+    problems_said_first: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    def add_problems_to(self, stop_problems: list[str]) -> None:
+        """Add the problems found to the end's: each one said first ahead of them all, the others after them all.
+
+        Each path says at most one problem first. More than one would come newest first, as the old repeated
+        ``insert(0, ...)`` put them.
+
+        Parameters
+        ----------
+        stop_problems
+            The end's problems so far, changed in place.
+        """
+        for problem in self.problems_said_first:
+            stop_problems.insert(0, problem)
+        stop_problems.extend(self.problems)
+
+
+def stop_obs_for_a_save(
+    obs: ObsToStop, *, folder: Path, recordings_dir: Path, now: Callable[[], datetime], outcome: VideoSaveOutcome
+) -> None:
+    """Stop OBS's recording, collect its file into the meeting folder, and close OBS.
+
+    Parameters
+    ----------
+    obs
+        The session's OBS backend.
+    folder
+        The meeting folder.
+    recordings_dir
+        Where OBS writes, named when no video is known.
+    now
+        The wall clock, to tell how old OBS's report is; read only when OBS hands no video back at the stop.
+    outcome
+        Filled in as the steps go: the video once moved, and the problems found.
+    """
+    obs_file = obs.stop_recording()
+    is_stop_confirmed = obs_file is not None or has_obs_confirmed_the_stop(obs.read_state(), now())
+    video_file = obs_file if obs_file is not None and obs_file.exists() else None
+    # The video is collected before OBS is asked to close, because closing can fail or hang. Within one
+    # filesystem the move is a rename, which is safe even while OBS still has the file open.
+    if video_file is not None and are_on_one_filesystem(video_file, folder):
+        outcome.video_file = move_video_into_meeting_folder(video_file, folder)
+    if video_file is None:
+        outcome.problems.append(no_video_file_problem(recordings_dir))
+    has_exited = obs.shutdown()
+    if not has_exited and is_stop_confirmed:
+        outcome.problems.append(OBS_STILL_OPEN_PROBLEM)
+    elif not has_exited:
+        outcome.problems_said_first.append(OBS_MAY_BE_RECORDING_PROBLEM)
+    if video_file is not None and outcome.video_file is None:
+        # Across filesystems a move is a copy, which has to wait until OBS has let go of the file.
+        outcome.video_file = move_video_into_meeting_folder(video_file, folder)
+    if video_file is not None and outcome.video_file is None:
+        outcome.problems.append(video_not_moved_problem(video_file))
+
+
+def collect_the_late_video(
+    given_up_obs: GivenUpObs, *, folder: Path, now: Callable[[], datetime], outcome: VideoSaveOutcome
+) -> None:
+    """Collect the video an OBS began after the start gave it up, and say what is left of that OBS.
+
+    The video is a short clip: once the start gave up no heartbeat came, so the control script stopped the
+    recording within 15 s, unless OBS's exit ended it sooner. Only the video OBS's report named just after the
+    start closed it is collected (``close_a_given_up_obs``): a later report may name a recording the user made by
+    hand. An OBS that exited then writes nothing more, so its video is moved like any video. An OBS that did not exit
+    may still hold its file, so its video is only renamed into the meeting folder (safe while OBS has it open), never
+    copied, and the end names that OBS unless it has stopped writing this recording since: it left its unit, or
+    someone records in it by hand (``_name_the_given_up_obs_left_open``). A video that cannot be moved is named where
+    it is. Nothing of OBS's is collected when it named nothing of this recording's.
+
+    The video collected holds only the seconds OBS recorded late, so it is never taken for the recording (it is not
+    ``outcome.video_file``): it is never transcribed, and never makes an end without audio a save.
+
+    Parameters
+    ----------
+    given_up_obs
+        The OBS the start asked to record, then gave up on and closed.
+    folder
+        The meeting folder.
+    now
+        The wall clock, to tell how old OBS's report is; read only for an OBS that did not exit.
+    outcome
+        Filled in with the problems found; its video is left as it is.
+    """
+    video_at_close = given_up_obs.video_at_close
+    # Gone since the start closed OBS (the user deleted it, say): there is nothing left to collect or to name.
+    late_video = video_at_close if video_at_close is not None and video_at_close.exists() else None
+    collected_video: Path | None = None
+    if late_video is not None and given_up_obs.has_exited:
+        collected_video = move_video_into_meeting_folder(late_video, folder)
+    elif late_video is not None:
+        collected_video = rename_video_into_meeting_folder(late_video, folder)
+    if not given_up_obs.has_exited:
+        _name_the_given_up_obs_left_open(given_up_obs, now=now, outcome=outcome)
+    if late_video is not None and collected_video is None:
+        outcome.problems.append(video_not_moved_problem(late_video))
+
+
+def _name_the_given_up_obs_left_open(
+    given_up_obs: GivenUpObs, *, now: Callable[[], datetime], outcome: VideoSaveOutcome
+) -> None:
+    """Say that the given-up OBS, which did not exit, could not be closed, or first that it may still be recording.
+
+    Neither is said once it has stopped writing this recording
+    (``has_the_given_up_obs_stopped_writing_this_recording``): it has left its unit since, as when it exited later in
+    the meeting, or a fresh report says someone records by hand, in an OBS that may be the user's own. Otherwise its
+    report, read now once, chooses between the two: it may still be recording unless a fresh report confirms the stop.
+
+    Parameters
+    ----------
+    given_up_obs
+        The OBS the start asked to record, then gave up on and closed, and that did not exit.
+    now
+        The wall clock, read once, after the report.
+    outcome
+        Filled in with what is said of that OBS.
+    """
+    obs = given_up_obs.obs
+    state = obs.read_state()
+    now_at_the_end = now()
+    if has_the_given_up_obs_stopped_writing_this_recording(obs, state, now_at_the_end):
+        return
+    if has_obs_confirmed_the_stop(state, now_at_the_end):
+        outcome.problems.append(OBS_STILL_OPEN_PROBLEM)
+    else:
+        outcome.problems_said_first.append(OBS_MAY_BE_RECORDING_PROBLEM)
