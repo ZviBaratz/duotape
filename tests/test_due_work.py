@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -22,6 +25,7 @@ from duotape.due_work import (
     count_attempt,
     due_recording,
     read_due_mark,
+    touch_a_mark_without_costing_the_job,
     write_due_mark,
 )
 
@@ -35,6 +39,9 @@ MARK_NAMES = {DueKind.TRANSCRIPT: TRANSCRIPT_DUE_MARK_NAME, DueKind.LISTENING_CO
 UNENCODABLE_RECORDING_NAME = "\ud800.mka"
 # A valid transcript mark's fields, as a test changes them one at a time.
 VALID_TRANSCRIPT_FIELDS = {"version": DUE_MARK_VERSION, "recording": RECORDING_NAME, "language": "en", "attempts": 1}
+# A logger of the test's own, to show the helper logs on the logger it is given and on no other.
+MARK_FAILURE_LOGGER_NAME = "duotape.test_due_work"
+MARK_FAILURE_TEMPLATE = "cannot touch the %s mark"
 
 
 @pytest.fixture
@@ -295,3 +302,53 @@ def test_a_due_recording_outside_its_folder_is_none(folder: Path) -> None:
 
 def test_a_due_recording_whose_name_no_file_can_have_is_none(folder: Path) -> None:
     assert due_recording(folder, DueMark(UNENCODABLE_RECORDING_NAME, language="en")) is None
+
+
+def failing_mark_operation(error: BaseException) -> Callable[[], object]:
+    """Return a mark operation that raises ``error``."""
+
+    def mark_operation() -> object:
+        raise error
+
+    return mark_operation
+
+
+def touch_a_mark(mark_operation: Callable[[], object]) -> None:
+    """Touch a transcript's mark through the helper, logging on the test's own logger."""
+    touch_a_mark_without_costing_the_job(
+        mark_operation,
+        kind=DueKind.TRANSCRIPT,
+        failure_template=MARK_FAILURE_TEMPLATE,
+        logger=logging.getLogger(MARK_FAILURE_LOGGER_NAME),
+    )
+
+
+def test_a_mark_that_cannot_be_touched_logs_only_the_reason(caplog: pytest.LogCaptureFixture) -> None:
+    folder_error = PermissionError(errno.EACCES, "Permission denied", "/home/someone/2026-12-05_1200_board-call")
+    with caplog.at_level(logging.DEBUG, logger=MARK_FAILURE_LOGGER_NAME):
+        touch_a_mark(failing_mark_operation(folder_error))
+    assert [(record.name, record.levelno, record.getMessage()) for record in caplog.records] == [
+        (MARK_FAILURE_LOGGER_NAME, logging.WARNING, "cannot touch the transcript mark: Permission denied")
+    ]
+    assert caplog.records[0].msg == "cannot touch the %s mark: %s"
+    assert caplog.records[0].args == (DueKind.TRANSCRIPT, "Permission denied")
+
+
+def test_a_mark_that_fails_unexpectedly_logs_the_traceback(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG, logger=MARK_FAILURE_LOGGER_NAME):
+        touch_a_mark(failing_mark_operation(ValueError("not a valid transcript mark")))
+    assert [(record.name, record.levelno, record.getMessage()) for record in caplog.records] == [
+        (MARK_FAILURE_LOGGER_NAME, logging.ERROR, "cannot touch the transcript mark")
+    ]
+    assert caplog.records[0].args == (DueKind.TRANSCRIPT,)
+    exc_info = caplog.records[0].exc_info
+    assert exc_info is not None
+    assert isinstance(exc_info[1], ValueError)
+
+
+def test_a_mark_touched_without_a_failure_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    mark_operation_calls: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger=MARK_FAILURE_LOGGER_NAME):
+        touch_a_mark(lambda: mark_operation_calls.append("touched"))
+    assert mark_operation_calls == ["touched"]
+    assert caplog.records == []

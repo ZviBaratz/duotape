@@ -50,7 +50,7 @@ from duotape.discard import (
     discard_question_body,
     items_moved_during_the_recording,
 )
-from duotape.due_work import DueKind, DueMark, write_due_mark
+from duotape.due_work import DueKind, DueMark, touch_a_mark_without_costing_the_job, write_due_mark
 from duotape.file_manager import open_folder
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
 from duotape.glib_signals import add_unix_signal_source
@@ -1690,7 +1690,8 @@ class SessionSupervisor:
     def _mark_work_due(self, kind: DueKind, recording: Path, language: str | None = None) -> None:
         """Mark a job's work due in the recording's folder, where it stays until the job has made it or said it failed.
 
-        Every mark goes through here. A mark that cannot be written is logged, never shown: it must not cost the job.
+        Every mark goes through here. A mark that cannot be written is logged, never shown: it must not cost the job
+        (``touch_a_mark_without_costing_the_job``).
 
         Parameters
         ----------
@@ -1702,13 +1703,12 @@ class SessionSupervisor:
             The spoken language, for a transcript; None for a kind that needs none.
         """
         mark = DueMark(recording.name, language=language, attempts=0)
-        try:
-            self._dependencies.mark_work_due(recording.parent, kind, mark)
-        except OSError as err:
-            # The reason only: the error's own text names the meeting folder.
-            LOGGER.warning("the %s mark could not be written; the job starts all the same: %s", kind, err.strerror)
-        except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
-            LOGGER.exception("the %s mark could not be written; the job starts all the same", kind)
+        touch_a_mark_without_costing_the_job(
+            lambda: self._dependencies.mark_work_due(recording.parent, kind, mark),
+            kind=kind,
+            failure_template="the %s mark could not be written; the job starts all the same",
+            logger=LOGGER,
+        )
 
     def _launch_the_jobs(
         self,
