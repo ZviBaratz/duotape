@@ -8,7 +8,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
@@ -25,8 +25,15 @@ from duotape.config import (
     Settings,
     is_language_code,
 )
-from duotape.due_work import DueKind, clear_due_mark, count_attempt
+from duotape.due_work import DueKind
 from duotape.fs_utils import PRIVATE_UMASK
+from duotape.job_marks import (
+    StopSignalExit,
+    clear_the_due_mark,
+    count_an_attempt,
+    settle_the_mark_after_a_stop,
+    stop_signal_exits,
+)
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
 from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import OneOffNotifier, Urgency, notify_once
@@ -68,7 +75,6 @@ from duotape.status_command import command_status
 from duotape.systemd_units import (
     ACTIVE_STATE,
     SESSION_UNIT,
-    ManagerStopState,
     UnitError,
     session_properties,
 )
@@ -98,8 +104,6 @@ STOP_WAIT_HELP = (
     f"behind, or is still saving after {STOP_WAIT_LIMIT_S} s"
 )
 CALL_END_WAIT_LIMIT_S = 2 * 3600
-# The same convention for a command ended by SIGTERM, which is how systemd stops a unit.
-TERMINATED_EXIT_CODE = 128 + signal.SIGTERM
 TRANSCRIPTION_INTERRUPTED_MESSAGE = "transcription interrupted; no transcript was written"
 STOP_WAIT_INTERRUPTED_MESSAGE = "stopped waiting; the recording is still being saved; see 'duotape status'"
 INTERRUPTED_MESSAGE = "interrupted"
@@ -445,7 +449,7 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     The unit also keeps the transcript's mark in the meeting folder (``due_work.py``). It counts an attempt on it as it
     begins to make the transcript, after both waits, and removes it once the transcript is written or its failure
     reported. A recording that is not a file leaves the mark as it is, and so does a stop signal, unless the job was
-    stopped by hand (``_settle_the_mark_after_a_stop``). A terminal transcription has no mark.
+    stopped by hand (``settle_the_mark_after_a_stop``). A terminal transcription has no mark.
 
     Only the unit's whisper.cpp runs have a time limit (``whisper_time_limit.py``): one still working after four times
     the length of its audio, and at least 30 minutes, is stopped and reported as "Transcription failed", and its mark
@@ -473,7 +477,7 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     # The unit is stopped with SIGTERM (logout, shutdown, a stop): as SystemExit it unwinds, so the phase file is
     # removed, a running ffmpeg is ended by subprocess.run and a running whisper.cpp by run_with_time_limit (both
     # reaped first), and the work folder is removed by hold_work_folder.
-    stop_signal_scope = _stop_signal_exits() if is_unit else contextlib.nullcontext()
+    stop_signal_scope = stop_signal_exits() if is_unit else contextlib.nullcontext()
     with stop_signal_scope:
         try:
             # The waits for calls share one budget; once it is spent, the transcript is made.
@@ -495,7 +499,7 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                     _wait_for_call_end(settings, call_wait_left_s, dependencies)
                 if is_unit:
                     # The run begins its work now, so it costs an attempt; a run stopped while it waited cost none.
-                    _count_an_attempt(recording, DueKind.TRANSCRIPT)
+                    count_an_attempt(recording, DueKind.TRANSCRIPT)
                     _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
                 # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only
                 # its whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a
@@ -513,21 +517,21 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
                     if is_unit:
                         # A reported failure is final, as after a stop: a retry could say "Transcription failed"
                         # again at every start. A whisper.cpp run stopped at its time limit is one too.
-                        _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+                        clear_the_due_mark(recording, DueKind.TRANSCRIPT)
                     return _report_transcription_failure(str(err), arguments, dependencies)
                 except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
                     # Its notification is the only way the job can say it failed; a journal traceback is not enough.
                     LOGGER.exception("the transcription failed unexpectedly")
                     unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
                     if is_unit:
-                        _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+                        clear_the_due_mark(recording, DueKind.TRANSCRIPT)
                     return _report_transcription_failure(unexpected_failure, arguments, dependencies)
                 if is_unit:
-                    _clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+                    clear_the_due_mark(recording, DueKind.TRANSCRIPT)
         except StopSignalExit:
             # Only a unit turns its stop signal into this exit, wherever it waits or makes the transcript. Still inside
             # the stop signal's scope, so a second stop signal during the managers' check ends the job the same way.
-            _settle_the_mark_after_a_stop(recording, DueKind.TRANSCRIPT, dependencies)
+            settle_the_mark_after_a_stop(recording, DueKind.TRANSCRIPT, dependencies)
             raise
         finally:
             if is_unit:
@@ -551,76 +555,6 @@ def _say_transcription_phase(
         write_phase(dependencies.paths, pid, TranscriptionProgress(phase, recording_started))
     except OSError as err:
         LOGGER.warning("cannot say the transcription's phase: %s", err)
-
-
-def _count_an_attempt(recording: Path, kind: DueKind) -> None:
-    """Count an attempt on a job's mark as the job begins its work; a mark that cannot be counted is only logged.
-
-    A mark must never cost the job it marks, so no failure here reaches the job.
-
-    Parameters
-    ----------
-    recording
-        The recording the job works on; its meeting folder holds the mark.
-    kind
-        Which job's mark.
-    """
-    try:
-        count_attempt(recording.parent, kind)
-    except OSError as err:
-        # The reason only: the error's own text names the meeting folder.
-        LOGGER.warning("cannot count an attempt on the %s mark: %s", kind, err.strerror)
-    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
-        LOGGER.exception("cannot count an attempt on the %s mark", kind)
-
-
-def _clear_the_due_mark(recording: Path, kind: DueKind) -> None:
-    """Remove a job's mark once its output is written or its failure reported; a failure to remove it is only logged.
-
-    A mark must never cost the job it marks, so no failure here reaches the job.
-
-    Parameters
-    ----------
-    recording
-        The recording the job worked on; its meeting folder holds the mark.
-    kind
-        Which job's mark.
-    """
-    try:
-        clear_due_mark(recording.parent, kind)
-    except OSError as err:
-        # The reason only: the error's own text names the meeting folder.
-        LOGGER.warning("cannot remove the %s mark: %s", kind, err.strerror)
-    except Exception:  # noqa: BLE001  (fault isolation: a mark must never cost the job it marks)
-        LOGGER.exception("cannot remove the %s mark", kind)
-
-
-def _settle_the_mark_after_a_stop(recording: Path, kind: DueKind, dependencies: CliDependencies) -> None:
-    """Keep a stopped job's mark when a systemd manager stops, and remove it when the job was stopped by hand.
-
-    Every stop is SIGTERM. A logout or a power-off stops the job with the rest of the user's units, and the catch-up
-    of missed work starts it again at the next start. ``systemctl --user stop`` meant it: its mark is removed, as
-    after a reported failure, and nothing is shown, as for any stop. When the managers cannot tell, the mark stays:
-    work owed is worth more than a job stopped by hand coming back once. A power-off leaves the job a few seconds; one
-    killed before the managers answer keeps its mark too.
-
-    Parameters
-    ----------
-    recording
-        The recording the job worked on; its meeting folder holds the mark.
-    kind
-        Which job's mark.
-    dependencies
-        Whether a systemd manager is stopping.
-    """
-    manager_stop_state = dependencies.read_manager_stop_state()
-    if manager_stop_state is ManagerStopState.NOT_STOPPING:
-        LOGGER.info("the %s job was stopped by hand: its mark is removed, and it is not started again", kind)
-        _clear_the_due_mark(recording, kind)
-    elif manager_stop_state is ManagerStopState.STOPPING:
-        LOGGER.info("a systemd manager is stopping: the %s job's mark stays, to be started again", kind)
-    else:
-        LOGGER.info("cannot tell why the %s job was stopped: its mark stays, to be started again", kind)
 
 
 def _remove_transcription_phase(dependencies: CliDependencies, pid: int) -> None:
@@ -662,32 +596,6 @@ def _notify_no_listening_copy(reason: str, dependencies: CliDependencies) -> int
     return 1
 
 
-class StopSignalExit(SystemExit):
-    """The exit a job's stop signal becomes (``_stop_signal_exits``), told apart from any other exit."""
-
-
-def _exit_on_stop_signal(_signal_number: int, _frame: object) -> NoReturn:
-    """Turn the unit's stop signal into an exit, so the cleanup on the way out runs; Python's default skips it."""
-    raise StopSignalExit(TERMINATED_EXIT_CODE)
-
-
-@contextlib.contextmanager
-def _stop_signal_exits() -> Iterator[None]:
-    """Make SIGTERM raise ``SystemExit`` inside the block, and put the previous handler back after it.
-
-    systemd stops a unit with SIGTERM, at logout and shutdown among other times. By default the signal ends the
-    process at once and leaves a half-written file behind. As ``SystemExit`` it passes ``except Exception`` but runs
-    every ``finally`` and ``except BaseException`` cleanup. The handler is kept to the block, so it never fires in
-    code that does not expect it.
-    """
-    previous_handler = signal.signal(signal.SIGTERM, _exit_on_stop_signal)
-    try:
-        yield
-    finally:
-        # None means the previous handler was not set from Python; the default is the closest one to put back.
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous_handler is None else previous_handler)
-
-
 def _serve_saved_buttons(job: ListeningCopyJob, copy_path: Path | None, dependencies: CliDependencies) -> None:
     """Show "Saved" again with its buttons, unless there is no "Saved", nothing to replace or nowhere to open.
 
@@ -726,7 +634,7 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
 
     The copy's mark in the meeting folder (``due_work.py``) gets an attempt counted as the copy begins, and is removed
     once the copy is written or its failure reported. A stop signal leaves it, unless the copy was stopped by hand
-    (``_settle_the_mark_after_a_stop``).
+    (``settle_the_mark_after_a_stop``).
     """
     from duotape.job_files import JobFileError
     from duotape.listening_copy import ListeningCopyError, write_listening_copy
@@ -742,31 +650,31 @@ def command_listening_copy(arguments: argparse.Namespace, dependencies: CliDepen
     exit_code = 0
     if job.recording is not None:
         try:
-            with _stop_signal_exits():
+            with stop_signal_exits():
                 try:
                     # Inside the stop signal's scope, so a stop while the mark is written leaves no temporary file.
-                    _count_an_attempt(job.recording, DueKind.LISTENING_COPY)
+                    count_an_attempt(job.recording, DueKind.LISTENING_COPY)
                     copy_path = write_listening_copy(job.recording)
                 except StopSignalExit:
                     # Still inside it, so a second stop signal during the managers' check ends the job the same way.
-                    _settle_the_mark_after_a_stop(job.recording, DueKind.LISTENING_COPY, dependencies)
+                    settle_the_mark_after_a_stop(job.recording, DueKind.LISTENING_COPY, dependencies)
                     raise
         except ListeningCopyError as err:
             # Its message is safe to show: it holds no path.
             LOGGER.error("no listening copy: %s", err)
             # A reported failure is final, as after a stop: a retry could say "No listening copy" again at every start.
-            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
+            clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
             exit_code = _notify_no_listening_copy(str(err), dependencies)
         except Exception:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
             # The notification is the only way the job can say it failed; the traceback may name paths, so only the
             # journal gets it.
             LOGGER.exception("the listening copy failed unexpectedly")
-            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
+            clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
             exit_code = _notify_no_listening_copy(UNEXPECTED_LISTENING_COPY_FAILURE_REASON, dependencies)
         else:
             # The unit's output is the journal, which only its owner reads; the live check looks for the path there.
             LOGGER.info("listening copy written: %s", copy_path)
-            _clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
+            clear_the_due_mark(job.recording, DueKind.LISTENING_COPY)
     _serve_saved_buttons(job, copy_path, dependencies)
     return exit_code
 
