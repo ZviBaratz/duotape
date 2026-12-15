@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from duotape.button_notice import ButtonNotice, transcript_buttons
@@ -31,6 +34,8 @@ CALL_END_POLL_INTERVAL_S = 15
 CALL_END_WAIT_LIMIT_S = 2 * 3600
 RECORDING_STARTED_TIME_FORMAT = "%H:%M"
 TRANSCRIPT_READY_SUMMARY = "Transcript ready"
+# Imported lazily, not with this module, but at the start of ``command_transcribe``, before any wait.
+MODULES_LOADED_BEFORE_ANY_WAIT = ("duotape.transcription", "duotape.transcription_job")
 
 
 def _wait_for_call_end(settings: Settings, wait_limit_s: float, dependencies: CliDependencies) -> float:
@@ -82,6 +87,15 @@ def _print_progress(message: str) -> None:
     print(f"duotape: {message}", file=sys.stderr)
 
 
+@dataclass(frozen=True)
+class _TranscriptionRequest:
+    """The recording to transcribe and its spoken language, and whether the transcription unit asked for it."""
+
+    recording: Path
+    language: str
+    is_unit: bool
+
+
 def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
     """Transcribe a recording locally.
 
@@ -100,11 +114,68 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     the length of its audio, and at least 30 minutes, is stopped and reported as "Transcription failed", and its mark
     removed like any reported failure's, so it is not tried again. A terminal transcription has no limit.
     """
-    from duotape.transcription import TranscriptionError, transcribe_recording
+    # Loaded before any wait, where they were before the request and the making moved into functions of their own:
+    # a package upgraded during a wait cannot mix versions.
+    for module_name in MODULES_LOADED_BEFORE_ANY_WAIT:
+        importlib.import_module(module_name)
+    settings = dependencies.load_settings()
+    request = _read_the_request(arguments, settings, dependencies)
+    if isinstance(request, int):
+        return request
+    own_pid = os.getpid()
+    # The unit is stopped with SIGTERM (logout, shutdown, a stop): as SystemExit it unwinds, so the phase file is
+    # removed, a running ffmpeg is ended by subprocess.run and a running whisper.cpp by run_with_time_limit (both
+    # reaped first), and the work folder is removed by hold_work_folder.
+    stop_signal_scope = stop_signal_exits() if request.is_unit else contextlib.nullcontext()
+    with stop_signal_scope:
+        try:
+            with _wait_for_the_call_and_hold_the_turn(request, settings, arguments, dependencies, own_pid):
+                transcript_or_exit_code = _make_the_transcript(request, settings, arguments, dependencies, own_pid)
+                if isinstance(transcript_or_exit_code, int):
+                    # A reported failure returns with the turn still held, so the turn is let go on the way out.
+                    return transcript_or_exit_code
+                transcript_path = transcript_or_exit_code
+        except StopSignalExit:
+            # Only a unit turns its stop signal into this exit, wherever it waits or makes the transcript. Still inside
+            # the stop signal's scope, so a second stop signal during the managers' check ends the job the same way.
+            settle_the_mark_after_a_stop(request.recording, DueKind.TRANSCRIPT, dependencies)
+            raise
+        finally:
+            if request.is_unit:
+                _remove_transcription_phase(dependencies, own_pid)
+    print(f"Transcript: {transcript_path}")
+    if arguments.notify:
+        _announce_transcript(transcript_path, arguments, dependencies)
+    return 0
+
+
+def _read_the_request(
+    arguments: argparse.Namespace, settings: Settings, dependencies: CliDependencies
+) -> _TranscriptionRequest | int:
+    """Read which recording to transcribe, and in which language: from the unit's job file, or from the terminal.
+
+    The unit (``--job``) takes its job file (``take_transcription_job``); a terminal transcription names its recording
+    and may name its language, which otherwise comes from the settings. A job file that cannot be taken is reported
+    as a failed transcription; a recording that is not a file only gets a line on stderr.
+
+    Parameters
+    ----------
+    arguments
+        The parsed ``transcribe`` command line.
+    settings
+        The language used when the terminal names none.
+    dependencies
+        Where a job file's failure is notified.
+
+    Returns
+    -------
+    _TranscriptionRequest | int
+        The request, or the exit code once the reason it cannot be met has been told.
+    """
     from duotape.transcription_job import TranscriptionJobError, take_transcription_job
 
-    settings = dependencies.load_settings()
-    if arguments.job is not None:
+    is_unit = arguments.job is not None
+    if is_unit:
         try:
             job = take_transcription_job(arguments.job)
         except TranscriptionJobError as err:
@@ -117,74 +188,128 @@ def command_transcribe(arguments: argparse.Namespace, dependencies: CliDependenc
     if not recording.is_file():
         print(f"duotape: no such recording: {recording}", file=sys.stderr)
         return 1
-    is_unit = arguments.job is not None
-    own_pid = os.getpid()
-    # The unit is stopped with SIGTERM (logout, shutdown, a stop): as SystemExit it unwinds, so the phase file is
-    # removed, a running ffmpeg is ended by subprocess.run and a running whisper.cpp by run_with_time_limit (both
-    # reaped first), and the work folder is removed by hold_work_folder.
-    stop_signal_scope = stop_signal_exits() if is_unit else contextlib.nullcontext()
-    with stop_signal_scope:
-        try:
-            # The waits for calls share one budget; once it is spent, the transcript is made.
-            first_call_wait_s = 0.0
-            if arguments.wait_for_call_end:
-                if is_unit:
-                    _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.WAITING, recording)
-                first_call_wait_s = _wait_for_call_end(settings, CALL_END_WAIT_LIMIT_S, dependencies)
-            # One transcript at a time: a unit waits here, still saying it waits, while another makes its transcript.
-            # A transcription typed in a terminal takes no turn, because waiting there would need words of its own.
-            transcription_turn = (
-                dependencies.hold_transcription_turn(dependencies.paths) if is_unit else contextlib.nullcontext()
+    return _TranscriptionRequest(recording, language, is_unit)
+
+
+@contextlib.contextmanager
+def _wait_for_the_call_and_hold_the_turn(
+    request: _TranscriptionRequest,
+    settings: Settings,
+    arguments: argparse.Namespace,
+    dependencies: CliDependencies,
+    own_pid: int,
+) -> Iterator[None]:
+    """Wait for the call to end, then, in the unit, hold the transcription turn while the transcript is made.
+
+    With ``--wait-for-call-end``, it first waits for a call to end, the unit saying it waits. A unit then waits for the
+    turn and, holding it, waits again with ``--wait-for-call-end`` for a call that began meanwhile, with what the first
+    wait left of the shared ``CALL_END_WAIT_LIMIT_S`` budget. The turn is let go when the ``with`` block ends, however
+    it ends. A terminal run takes no turn, so it waits at most once, for the call.
+
+    Parameters
+    ----------
+    request
+        The recording to transcribe, and whether the unit asked for it.
+    settings
+        The apps whose microphone use is not a call.
+    arguments
+        The parsed ``transcribe`` command line: whether to wait for the call to end.
+    dependencies
+        The call check, the clock, the sleep, the turn and the phase file's folder.
+    own_pid
+        This process's id, which names the unit's phase file.
+
+    Yields
+    ------
+    None
+        Once both waits are over and, for the unit, with the turn held.
+    """
+    # The waits for calls share one budget; once it is spent, the transcript is made.
+    first_call_wait_s = 0.0
+    if arguments.wait_for_call_end:
+        if request.is_unit:
+            _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.WAITING, request.recording)
+        first_call_wait_s = _wait_for_call_end(settings, CALL_END_WAIT_LIMIT_S, dependencies)
+    # One transcript at a time: a unit waits here, still saying it waits, while another makes its transcript.
+    # A transcription typed in a terminal takes no turn, because waiting there would need words of its own.
+    transcription_turn = (
+        dependencies.hold_transcription_turn(dependencies.paths) if request.is_unit else contextlib.nullcontext()
+    )
+    with transcription_turn:
+        if request.is_unit and arguments.wait_for_call_end:
+            # A call may have begun while another transcription held the turn; this one still says it waits.
+            # Only time spent waiting for calls is charged: the wait for the turn may be longer than 2 hours.
+            call_wait_left_s = max(0.0, CALL_END_WAIT_LIMIT_S - first_call_wait_s)
+            _wait_for_call_end(settings, call_wait_left_s, dependencies)
+        yield
+
+
+def _make_the_transcript(
+    request: _TranscriptionRequest,
+    settings: Settings,
+    arguments: argparse.Namespace,
+    dependencies: CliDependencies,
+    own_pid: int,
+) -> Path | int:
+    """Make the transcript and, in the unit, keep its mark: count the attempt, then clear the mark once it is settled.
+
+    The unit counts an attempt and says it makes the transcript before it begins. It removes the mark once the
+    transcript is written or, on a failure, just before the failure is reported. A failure is reported here, with the
+    unit's turn still held; a terminal run holds no turn.
+
+    Parameters
+    ----------
+    request
+        The recording, its language, and whether the unit asked for it.
+    settings
+        How to transcribe.
+    arguments
+        The parsed ``transcribe`` command line: where to write the transcript, and whether to notify a failure.
+    dependencies
+        Where the phase file goes and a failure is notified.
+    own_pid
+        This process's id, which names the unit's phase file.
+
+    Returns
+    -------
+    Path | int
+        The transcript written, or the exit code once its failure has been reported.
+    """
+    from duotape.transcription import TranscriptionError, transcribe_recording
+
+    recording = request.recording
+    if request.is_unit:
+        # The run begins its work now, so it costs an attempt; a run stopped while it waited cost none.
+        count_an_attempt(recording, DueKind.TRANSCRIPT)
+        _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
+    # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only its
+    # whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a transcription
+    # typed in a terminal can be stopped with Ctrl+C.
+    try:
+        if request.is_unit:
+            transcript_path = transcribe_recording(
+                recording, request.language, settings, arguments.output, limit_whisper_time=True
             )
-            with transcription_turn:
-                if is_unit and arguments.wait_for_call_end:
-                    # A call may have begun while another transcription held the turn; this one still says it waits.
-                    # Only time spent waiting for calls is charged: the wait for the turn may be longer than 2 hours.
-                    call_wait_left_s = max(0.0, CALL_END_WAIT_LIMIT_S - first_call_wait_s)
-                    _wait_for_call_end(settings, call_wait_left_s, dependencies)
-                if is_unit:
-                    # The run begins its work now, so it costs an attempt; a run stopped while it waited cost none.
-                    count_an_attempt(recording, DueKind.TRANSCRIPT)
-                    _say_transcription_phase(dependencies, own_pid, TranscriptionPhase.MAKING, recording)
-                # The job runs in a unit whose output is the journal, where progress lines would only add noise. Only
-                # its whisper.cpp runs have a time limit: one that hung would hold up every later transcript, while a
-                # transcription typed in a terminal can be stopped with Ctrl+C.
-                try:
-                    if is_unit:
-                        transcript_path = transcribe_recording(
-                            recording, language, settings, arguments.output, limit_whisper_time=True
-                        )
-                    else:
-                        transcript_path = transcribe_recording(
-                            recording, language, settings, arguments.output, report_progress=_print_progress
-                        )
-                except TranscriptionError as err:
-                    if is_unit:
-                        # A reported failure is final, as after a stop: a retry could say "Transcription failed"
-                        # again at every start. A whisper.cpp run stopped at its time limit is one too.
-                        clear_the_due_mark(recording, DueKind.TRANSCRIPT)
-                    return _report_transcription_failure(str(err), arguments, dependencies)
-                except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
-                    # Its notification is the only way the job can say it failed; a journal traceback is not enough.
-                    LOGGER.exception("the transcription failed unexpectedly")
-                    unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
-                    if is_unit:
-                        clear_the_due_mark(recording, DueKind.TRANSCRIPT)
-                    return _report_transcription_failure(unexpected_failure, arguments, dependencies)
-                if is_unit:
-                    clear_the_due_mark(recording, DueKind.TRANSCRIPT)
-        except StopSignalExit:
-            # Only a unit turns its stop signal into this exit, wherever it waits or makes the transcript. Still inside
-            # the stop signal's scope, so a second stop signal during the managers' check ends the job the same way.
-            settle_the_mark_after_a_stop(recording, DueKind.TRANSCRIPT, dependencies)
-            raise
-        finally:
-            if is_unit:
-                _remove_transcription_phase(dependencies, own_pid)
-    print(f"Transcript: {transcript_path}")
-    if arguments.notify:
-        _announce_transcript(transcript_path, arguments, dependencies)
-    return 0
+        else:
+            transcript_path = transcribe_recording(
+                recording, request.language, settings, arguments.output, report_progress=_print_progress
+            )
+    except TranscriptionError as err:
+        if request.is_unit:
+            # A reported failure is final, as after a stop: a retry could say "Transcription failed" again at every
+            # start. A whisper.cpp run stopped at its time limit is one too.
+            clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+        return _report_transcription_failure(str(err), arguments, dependencies)
+    except Exception as err:  # noqa: BLE001  (process boundary: the job runs unattended, in a unit of its own)
+        # Its notification is the only way the job can say it failed; a journal traceback is not enough.
+        LOGGER.exception("the transcription failed unexpectedly")
+        unexpected_failure = f"unexpected error: {type(err).__name__}: {err}"
+        if request.is_unit:
+            clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+        return _report_transcription_failure(unexpected_failure, arguments, dependencies)
+    if request.is_unit:
+        clear_the_due_mark(recording, DueKind.TRANSCRIPT)
+    return transcript_path
 
 
 def _say_transcription_phase(

@@ -446,6 +446,39 @@ def test_a_failed_unit_transcription_lets_the_turn_go(
     assert system.notifications == ["Transcription failed"]
 
 
+@pytest.mark.parametrize("failure", [TranscriptionError("no model"), RuntimeError("boom")])
+def test_a_failed_unit_transcription_clears_its_mark_and_reports_while_it_holds_the_turn(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    # The mark is cleared before the failure is reported, and both happen with the turn held and the phase file said.
+    recording = make_dated_recording(tmp_path)
+    job_file = write_transcription_job(paths, TranscriptionJob(recording, "en"))
+    system = FakeSystem(paths)
+
+    def fail() -> Path:
+        raise failure
+
+    def clear_and_note(_recording: Path, _kind: DueKind) -> None:
+        system.job_events.append(f"mark cleared ({live_phase_names(paths)})")
+
+    def notify_and_note(summary: str, *_arguments: object, **_options: object) -> None:
+        system.job_events.append(f"{summary} ({live_phase_names(paths)})")
+
+    note_the_wait_and_the_transcription(system, monkeypatch, fail)
+    monkeypatch.setattr("duotape.transcribe_command.clear_the_due_mark", clear_and_note)
+    dependencies = system.dependencies()
+    dependencies.notify = notify_and_note
+    assert main(["transcribe", "--job", str(job_file), "--notify"], dependencies) == 1
+    assert system.job_events == [
+        "turn taken (none)",
+        "transcribe (making)",
+        "mark cleared (making)",
+        "Transcription failed (making)",
+        "turn let go",
+    ]
+    assert list(paths.root.glob("transcription-phase-*")) == []
+
+
 def test_a_unit_transcription_stopped_while_making_lets_the_turn_go(
     paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
