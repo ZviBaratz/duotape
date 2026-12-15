@@ -340,6 +340,7 @@ def test_a_mark_that_fails_unexpectedly_logs_the_traceback(caplog: pytest.LogCap
     assert [(record.name, record.levelno, record.getMessage()) for record in caplog.records] == [
         (MARK_FAILURE_LOGGER_NAME, logging.ERROR, "cannot touch the transcript mark")
     ]
+    assert caplog.records[0].msg == MARK_FAILURE_TEMPLATE
     assert caplog.records[0].args == (DueKind.TRANSCRIPT,)
     exc_info = caplog.records[0].exc_info
     assert exc_info is not None
@@ -351,4 +352,11 @@ def test_a_mark_touched_without_a_failure_logs_nothing(caplog: pytest.LogCapture
     with caplog.at_level(logging.DEBUG, logger=MARK_FAILURE_LOGGER_NAME):
         touch_a_mark(lambda: mark_operation_calls.append("touched"))
     assert mark_operation_calls == ["touched"]
+    assert caplog.records == []
+
+
+def test_a_stop_signals_exit_passes_through_a_mark_and_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    # A job's stop signal becomes SystemExit, which must still end the job while it touches its mark.
+    with caplog.at_level(logging.DEBUG, logger=MARK_FAILURE_LOGGER_NAME), pytest.raises(SystemExit):
+        touch_a_mark(failing_mark_operation(SystemExit(143)))
     assert caplog.records == []

@@ -262,8 +262,8 @@ def touch_a_mark_without_costing_the_job(
 ) -> None:
     """Write, count or remove a job's mark; a failure is only logged, since a mark must never cost the job it marks.
 
-    No failure here reaches the caller. A failure to reach the meeting folder is a warning that gives the reason only;
-    anything else is logged with its traceback.
+    No ``Exception`` reaches the caller; a stop signal's ``SystemExit`` still does. An OS error is a warning that gives
+    its reason only; any other ``Exception`` is logged with its traceback.
 
     Parameters
     ----------
