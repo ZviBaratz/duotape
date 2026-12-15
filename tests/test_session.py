@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import duotape.crash_recovery as crash_recovery_module
+import duotape.obs_stop as obs_stop_module
 import duotape.session as session_module
 import duotape.session_discard as session_discard_module
 from conftest import act_like_a_fat_drive
@@ -2556,7 +2557,7 @@ def test_a_discard_never_moves_the_video(paths, settings, laptop_graph, tmp_path
     def move_noting_the_video(video_file: Path, _meeting_folder: Path) -> None:
         moved_videos.append(video_file)
 
-    monkeypatch.setattr(session_module, "move_video_into_meeting_folder", move_noting_the_video)
+    monkeypatch.setattr(obs_stop_module, "move_video_into_meeting_folder", move_noting_the_video)
     delete_recording_files = session_discard_module.delete_recording_files
     videos_at_the_deletion: list[tuple[Path | None, bytes]] = []
 
@@ -2874,7 +2875,7 @@ def test_a_confirmed_obs_stop_deletes_the_video_where_obs_wrote_it(
     supervisor, _events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
     moved_videos: list[Path] = []
     monkeypatch.setattr(
-        session_module, "move_video_into_meeting_folder", lambda video_file, _folder: moved_videos.append(video_file)
+        obs_stop_module, "move_video_into_meeting_folder", lambda video_file, _folder: moved_videos.append(video_file)
     )
     items_left = discard_with_obs_reporting(supervisor, dependencies, report_this_recordings_video, confirm_the_stop)
     obs = dependencies.backends[0]
@@ -3582,7 +3583,7 @@ def test_a_late_video_is_never_taken_for_the_recording(paths, settings, laptop_g
 
 
 def test_the_save_names_a_late_video_it_cannot_move(paths, settings, laptop_graph, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(session_module, "move_video_into_meeting_folder", lambda _video_file, _folder: None)
+    monkeypatch.setattr(obs_stop_module, "move_video_into_meeting_folder", lambda _video_file, _folder: None)
     status, dependencies = save_after_a_late_obs_start(
         paths, settings, laptop_graph, tmp_path, exits=True, confirms_the_stop=False
     )
