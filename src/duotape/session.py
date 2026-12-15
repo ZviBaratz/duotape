@@ -12,7 +12,6 @@ import os
 import signal
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
 from typing import TypeVar, cast
 
@@ -31,10 +30,6 @@ from duotape.discard import (
     DISCARDING_BODY,
     DISCARDING_STATUS,
     DISCARDING_TOOLTIP,
-    DiscardOutcome,
-    delete_recording_files,
-    discard_end_notice,
-    items_moved_during_the_recording,
 )
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
 from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
@@ -55,12 +50,10 @@ from duotape.obs_stop import (
     GivenUpObs,
     VideoToDiscard,
     close_a_given_up_obs,
-    find_the_video_of_a_given_up_obs,
     has_obs_confirmed_the_stop,
     has_the_given_up_obs_stopped_writing_this_recording,
     is_a_recording_started_by_hand,
     no_video_file_problem,
-    stop_obs_for_a_discard,
     video_not_moved_problem,
 )
 from duotape.package_data import (
@@ -94,11 +87,12 @@ from duotape.session_dependencies import (
     SessionStartError,
     SessionTray,
 )
-from duotape.session_discard import SessionDiscard, SessionForTheDiscard
+from duotape.session_discard import SessionDiscard, SessionDiscardEnd, SessionForTheDiscard
 from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
 from duotape.session_state import (
     CANCELLED_BODY,
     CANCELLED_SUMMARY,
+    RECORDING_NOTIFICATION_KEY,
     START_FAILED_SUMMARY,
     SessionPhase,
     SessionStatus,
@@ -149,7 +143,6 @@ TRANSCRIBER_NOT_SET_UP_NOTE = "No transcript: whisper.cpp is not set up (see duo
 NOTHING_RECORDED_CHECKS_AUDIO_ONLY = 1
 NOTHING_RECORDED_CHECKS_WITH_VIDEO = 2
 EXPECTED_AUDIO_STREAMS = 2
-RECORDING_NOTIFICATION_KEY = "recording"
 GUARD_NOTIFICATION_KEY = "guard"
 # The recordings folder is on a filesystem without Unix permissions, such as a FAT or exFAT drive.
 FOLDER_NOT_PRIVATE_NOTE = (
@@ -234,6 +227,21 @@ class SessionSupervisor:
             adopt_status=self._adopt_the_discarded_status,
             request_stop=self._request_stop,
             on_question_action=self.on_discard_question_action,
+        )
+        # The discard's end: it stops the recorders, deletes the recording's files and says how it ended.
+        self._discard_end = SessionDiscardEnd(
+            dependencies,
+            paths,
+            settings.recordings_dir,
+            read_session=self._read_the_session_for_the_discard,
+            run_stop_step=self._run_stop_step,
+            close_health_warnings=self._close_health_warnings,
+            show_the_stopping_state=self._show_the_stopping_state,
+            close_unused_obs=self._close_unused_obs,
+            end_the_recorder=self._end_the_recorder,
+            write_the_status=self._write_status,
+            hide_tray=self._hide_tray,
+            stop_serving_the_session_control=self._stop_serving_the_session_control,
         )
         # What answers `duotape discard`: served once the status exists, until the session ends.
         self._session_control: ServedSessionControl | None = None
@@ -595,9 +603,10 @@ class SessionSupervisor:
 
         An OBS that was asked to record may have begun after the start stopped waiting for it: it is kept as the
         given-up OBS, with whether it exited and the video its report named just after it was closed, so that the end
-        can still find that video: a discard deletes or names it (``_stop_the_discards_video``), and a save collects it
-        (``_collect_the_late_video``). That video is also written to the status (``late_video_file``), so that after a
-        crash the after-session step can still rename it into the meeting folder (``CrashedVideo.collect``).
+        can still find that video: a discard deletes or names it (``SessionDiscardEnd._stop_the_discards_video``), and
+        a save collects it (``_collect_the_late_video``). That video is also written to the status
+        (``late_video_file``), so that after a crash the after-session step can still rename it into the meeting folder
+        (``CrashedVideo.collect``).
 
         An OBS never asked to record (a stop came while it loaded, it failed to load, or the control script refused the
         start) recorded nothing of this meeting. One that does not exit still keeps the microphone in use, so the end
@@ -1080,6 +1089,10 @@ class SessionSupervisor:
             is_video_active=self._is_video_active,
             is_video_starting=self._is_video_starting,
             given_up_obs=self._given_up_obs,
+            obs=self._obs,
+            folder=self._folder,
+            has_the_recorder_started=self._recorder is not None,
+            stop_problems=tuple(self._stop_problems),
         )
 
     def _adopt_the_discarded_status(self, discarded_status: SessionStatus) -> None:
@@ -1107,8 +1120,8 @@ class SessionSupervisor:
         work due for the next start.
 
         A confirmed discard was known before the stop began: it stops the same recorders, then deletes the recording's
-        files instead (see ``_finish_the_discard``). A start that fails after a confirmed discard ends here too
-        (``_end_a_failed_start``).
+        files instead (see ``SessionDiscardEnd.finish_the_discard``). A start that fails after a confirmed discard ends
+        here too (``_end_a_failed_start``).
         """
         if self._has_stopped or self._status is None:
             return
@@ -1120,7 +1133,7 @@ class SessionSupervisor:
         if self._is_guard_prompt_shown:
             notifier.close(GUARD_NOTIFICATION_KEY)
         if self._is_discarding:
-            self._finish_the_discard(self._status.started_at)
+            self._discard_end.finish_the_discard(self._status.started_at)
             return
         self._carry_active_warnings_into_the_end_state()
         self._show_the_stopping_state()
@@ -1144,116 +1157,6 @@ class SessionSupervisor:
         self._hide_tray()
         self._stop_serving_the_session_control()
         self._jobs.start_the_catch_up(is_shutting_down=is_shutting_down)
-
-    def _finish_the_discard(self, started_at: str) -> None:
-        """Stop the recorders like any stop, delete the recording's files by their known names, and say how it ended.
-
-        No step moves or copies the video, makes a listening copy or starts a transcription. The health warnings close
-        without being reported: they describe a recording that no longer exists. A meeting folder or audio file that
-        was moved or renamed while the recorder wrote it is named as left, never called discarded.
-
-        Parameters
-        ----------
-        started_at
-            The recording's start, as its status gives it: OBS's report names this recording's video only if it was
-            written since.
-        """
-        self._close_health_warnings()
-        self._show_the_stopping_state()
-        stop_the_video = partial(self._stop_the_discards_video, started_at)
-        video_to_discard = self._run_stop_step("the video", stop_the_video) or VideoToDiscard()
-        moved_items: list[str] = []
-        if self._recorder is not None:
-            self._run_stop_step("the audio recorder", self._end_the_recorder)
-            if self._folder is not None:
-                # Looked for before the deletion, which leaves nothing at the old paths either; and only once the
-                # recorder ran, since a start that ends before it removes its empty folder itself.
-                moved_items = items_moved_during_the_recording(self._folder)
-        outcome = self._delete_the_recordings_files(video_to_discard)
-        consume_stop_request(self._paths)
-        # Most urgent first: that OBS may still be recording is in the video's problems, or first in the outcome.
-        items_left = [*video_to_discard.problems, *outcome.left_behind, *moved_items, *self._stop_problems]
-        self._announce_the_discard_end(items_left)
-        self._hide_tray()
-        self._stop_serving_the_session_control()
-
-    def _stop_the_discards_video(self, started_at: str) -> VideoToDiscard:
-        """Stop and close OBS for a discard, and find its video, which stays where OBS wrote it.
-
-        Parameters
-        ----------
-        started_at
-            The recording's start, as its status gives it.
-
-        Returns
-        -------
-        VideoToDiscard
-            For the session's OBS, what ``obs_stop.stop_obs_for_a_discard`` decides. For an OBS the start asked to
-            record and then gave up on, what ``obs_stop.find_the_video_of_a_given_up_obs`` decides. Nothing when OBS
-            was never asked to record.
-        """
-        if self._obs is not None and not self._is_video_active:
-            # A start that failed during the discard while it started OBS (``_end_a_failed_start``): that OBS is
-            # closed as the start closes one it gives up, and a video it may have begun is found as a given-up OBS's.
-            self._close_unused_obs()
-        recordings_dir = self._settings.recordings_dir
-        if self._obs is not None:
-            return stop_obs_for_a_discard(
-                self._obs, started_at=started_at, recordings_dir=recordings_dir, now=self._dependencies.now
-            )
-        if self._given_up_obs is not None:
-            return find_the_video_of_a_given_up_obs(
-                self._given_up_obs, recordings_dir=recordings_dir, now=self._dependencies.now()
-            )
-        return VideoToDiscard()
-
-    def _delete_the_recordings_files(self, video_to_discard: VideoToDiscard) -> DiscardOutcome:
-        """Delete this recording's files by their known names (see ``discard.delete_recording_files``).
-
-        Parameters
-        ----------
-        video_to_discard
-            Where the video is: deleted there when OBS confirmed its stop, only named when it did not.
-
-        Returns
-        -------
-        DiscardOutcome
-            What was left behind.
-        """
-        level_files: list[Path] = []
-        if self._recorder is not None:
-            # This recording's level files, once its recorder has started: the start deleted the earlier ones.
-            level_files = [self._paths.levels_file(THEM_TRACK), self._paths.levels_file(ME_TRACK)]
-        return delete_recording_files(
-            self._folder,
-            video_to_discard.file_to_delete,
-            video_left_unconfirmed=video_to_discard.file_left_unconfirmed,
-            level_files=level_files,
-        )
-
-    def _announce_the_discard_end(self, items_left: list[str]) -> None:
-        """Write the discard's end to the status as a cancel, and say how it ended.
-
-        Parameters
-        ----------
-        items_left
-            One sentence per item left behind, most urgent first; empty when everything was deleted.
-        """
-        if self._status is None:
-            return
-        self._status.phase = SessionPhase.CANCELLED
-        if self._folder is not None and not self._folder.exists():
-            self._status.folder = ""  # `duotape status` must not point at a folder that is gone
-        self._status.warnings = list(items_left)
-        self._write_status()
-        end_notice = discard_end_notice(items_left)
-        self._dependencies.notifier.show(
-            RECORDING_NOTIFICATION_KEY,
-            end_notice.summary,
-            end_notice.body,
-            urgency=end_notice.urgency,
-            icon=end_notice.icon,
-        )
 
     def _close_health_warnings(self) -> None:
         """Close the health warnings on screen; their stop buttons would act on a recording that is ending."""
@@ -1642,8 +1545,8 @@ class SessionSupervisor:
         if self._is_discarding:
             # The cancel deleted the audio and its log when it could; the discard deletes by the same names, with the
             # level files, and names whatever is left.
-            outcome = self._delete_the_recordings_files(VideoToDiscard())
-            self._announce_the_discard_end(list(outcome.left_behind))
+            outcome = self._discard_end.delete_the_recordings_files(VideoToDiscard())
+            self._discard_end.announce_the_discard_end(list(outcome.left_behind))
             return
         if self._status is None:
             # Replace the command line's "starting" mark, which the after-session step would report as a crash.
