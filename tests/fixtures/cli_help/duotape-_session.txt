@@ -1,0 +1,8 @@
+usage: duotape _session [-h] --mode {video,audio} --language LANGUAGE
+                        [--no-transcribe]
+
+options:
+  -h, --help            show this help message and exit
+  --mode {video,audio}
+  --language LANGUAGE
+  --no-transcribe

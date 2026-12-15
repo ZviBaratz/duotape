@@ -1,0 +1,10 @@
+usage: duotape uninstall-desktop [-h] [--purge-config] [--remove-obs-profile]
+
+remove the launcher entry, the icons, the OBS control script and the GNOME
+shortcut (the config and OBS's profile only when asked; recordings never)
+
+options:
+  -h, --help            show this help message and exit
+  --purge-config        also remove the config
+  --remove-obs-profile  also remove OBS's profile and collection from setup-
+                        obs

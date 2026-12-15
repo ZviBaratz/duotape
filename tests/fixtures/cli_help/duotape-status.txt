@@ -1,0 +1,5 @@
+usage: duotape status [-h] [--json]
+
+options:
+  -h, --help  show this help message and exit
+  --json      print the status as JSON (for status bars)

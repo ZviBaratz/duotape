@@ -1,0 +1,8 @@
+usage: duotape stop [-h] [--wait] [--no-transcribe]
+
+options:
+  -h, --help       show this help message and exit
+  --wait           return only once the files are saved; exit 1 if the
+                   recording failed, was discarded with something left behind,
+                   or is still saving after 180 s
+  --no-transcribe  skip the transcript this time

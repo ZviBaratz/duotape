@@ -1,0 +1,11 @@
+usage: duotape start [-h] [--audio-only | --video] [--language LANGUAGE]
+                     [--title TITLE] [--no-transcribe]
+
+options:
+  -h, --help           show this help message and exit
+  --audio-only         no screen video
+  --video              screen video too
+  --language LANGUAGE  spoken language for the transcript, e.g. en or de
+                       (default: from the config)
+  --title TITLE        short title used in the folder name
+  --no-transcribe      skip the transcript this time

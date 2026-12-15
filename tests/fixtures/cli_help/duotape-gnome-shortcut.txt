@@ -1,0 +1,9 @@
+usage: duotape gnome-shortcut [-h] [--binding BINDING]
+                              {install,check,uninstall}
+
+positional arguments:
+  {install,check,uninstall}
+
+options:
+  -h, --help            show this help message and exit
+  --binding BINDING     the key, e.g. '<Super><Alt>r' (the default)
