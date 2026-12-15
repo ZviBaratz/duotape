@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import logging
 import os
 import signal
 import sys
 from collections.abc import Callable, Iterator
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
@@ -27,7 +25,6 @@ from duotape.config import (
     Settings,
     is_language_code,
 )
-from duotape.discard import DISCARDED_CLEANLY_MESSAGE, DISCARDED_WITH_PROBLEMS_MESSAGE, DISCARDING_STATUS
 from duotape.due_work import DueKind, clear_due_mark, count_attempt
 from duotape.fs_utils import PRIVATE_UMASK
 from duotape.launcher_location import LauncherNotFoundError, launcher_path
@@ -45,8 +42,6 @@ from duotape.session_request import (
 from duotape.session_state import (
     SessionPhase,
     SessionStatus,
-    describe_mode,
-    describe_recording,
     is_debounced,
     read_status,
     record_toggle,
@@ -54,10 +49,24 @@ from duotape.session_state import (
     toggle_lock,
     write_status,
 )
+from duotape.session_wait import (
+    BUSY_MESSAGE,
+    DISCARD_INTERRUPTED_MESSAGE,
+    DISCARDING_VERB,
+    INTERRUPTED_EXIT_CODE,
+    SAVING_VERB,
+    STARTING_STATE,
+    STOP_WAIT_LIMIT_S,
+    STOPPING_STATE,
+    TRANSITIONAL_STATES,
+    USAGE_EXIT_CODE,
+    _is_a_failed_end,
+    describe_saved_session,
+    wait_until_saved,
+)
+from duotape.status_command import command_status
 from duotape.systemd_units import (
-    ACTIVATING_STATE,
     ACTIVE_STATE,
-    DEACTIVATING_STATE,
     SESSION_UNIT,
     ManagerStopState,
     UnitError,
@@ -65,7 +74,6 @@ from duotape.systemd_units import (
 )
 from duotape.transcription_phase import TranscriptionPhase, TranscriptionProgress, remove_phase, write_phase
 from duotape.tray_command import launch_tray, start_resident_if_absent
-from duotape.watchdog import DeviceDescriptions, HealthWarning, describe_warning
 
 LOGGER = logging.getLogger("duotape")
 # The commands that run as units, whose output goes to the journal, where INFO lines help. Every other command's
@@ -84,38 +92,20 @@ COMMANDS_THAT_HANDLE_SIGINT_THEMSELVES = frozenset({"_session"})
 LOSSLESS_RECORDING_COMPLETE_MESSAGE = "The lossless recording is complete."
 UNEXPECTED_LISTENING_COPY_FAILURE_REASON = "An unexpected error stopped the listening copy"
 UNREADABLE_JOB_REASON = "The listening copy's job could not be read"
-STARTING_STATE = ACTIVATING_STATE
-TRANSITIONAL_STATES = (STARTING_STATE, DEACTIVATING_STATE)
 CALL_END_POLL_INTERVAL_S = 15
-STOP_POLL_INTERVAL_S = 0.5
-STOP_WAIT_LIMIT_S = 180
 STOP_WAIT_HELP = (
     "return only once the files are saved; exit 1 if the recording failed, was discarded with something left "
     f"behind, or is still saving after {STOP_WAIT_LIMIT_S} s"
 )
-STOPPING_STATE = DEACTIVATING_STATE
-# What a stopping session is still doing, in "already stopping; saving the recording" and "still saving after 180 s".
-SAVING_VERB = "saving"
-DISCARDING_VERB = "discarding"
-# What `duotape status` calls a discarded last session; its `--json` phase stays "cancelled".
-DISCARDED_SESSION_WORD = "discarded"
-# Phases a session writes at its end. Its unit runs a moment longer (it starts the listening copy's and the
-# transcript's units, says how a discard ended, or closes what a failed start had started), and `duotape status`
-# already says how it ended.
-ENDED_PHASES = frozenset({SessionPhase.SAVED, SessionPhase.FAILED, SessionPhase.CANCELLED})
 CALL_END_WAIT_LIMIT_S = 2 * 3600
-USAGE_EXIT_CODE = 2
-INTERRUPTED_EXIT_CODE = 130  # the shell's convention for a command ended by Ctrl-C: 128 + SIGINT
 # The same convention for a command ended by SIGTERM, which is how systemd stops a unit.
 TERMINATED_EXIT_CODE = 128 + signal.SIGTERM
 TRANSCRIPTION_INTERRUPTED_MESSAGE = "transcription interrupted; no transcript was written"
 STOP_WAIT_INTERRUPTED_MESSAGE = "stopped waiting; the recording is still being saved; see 'duotape status'"
-DISCARD_INTERRUPTED_MESSAGE = "interrupted; see 'duotape status'"
 INTERRUPTED_MESSAGE = "interrupted"
 STOPPED_BEFORE_SUPERVISOR_MESSAGE = "stopped before the supervisor started"
 ALREADY_RECORDING_MESSAGE = "already recording; stop it with your duotape key or 'duotape stop'"
 RECORDING_STARTED_TIME_FORMAT = "%H:%M"
-BUSY_MESSAGE = "still starting or saving; try again in a moment"
 
 
 TRANSCRIPT_READY_SUMMARY = "Transcript ready"
@@ -392,210 +382,6 @@ def _wait_and_report_the_save(dependencies: CliDependencies, still_working_verb:
     is_a_failed_end = _is_a_failed_end(status)
     print(describe_saved_session(status), file=sys.stderr if is_a_failed_end else sys.stdout)
     return 1 if is_a_failed_end else 0
-
-
-def _is_a_failed_end(status: SessionStatus | None) -> bool:
-    """Return whether a session that has just stopped ended badly: it failed, or its discard left something behind."""
-    if status is None:
-        return False
-    if status.phase == SessionPhase.FAILED:
-        return True
-    return _is_a_discard(status) and bool(status.warnings)
-
-
-def _is_a_discard(status: SessionStatus) -> bool:
-    """Return whether a status is the end of a confirmed discard: cancelled, with the discard's mark."""
-    return status.phase == SessionPhase.CANCELLED and status.is_discard_requested
-
-
-def describe_saved_session(status: SessionStatus | None) -> str:
-    """Return the terminal line saying how a session that has just stopped ended.
-
-    Parameters
-    ----------
-    status
-        The session's status file, or None when there is none.
-
-    Returns
-    -------
-    str
-        The saved folder, with the problems of a save that had any; a failure, with the meeting folder when it has
-        one; a discard, with the items it left; a cancellation; or a plain "stopped" for any other or missing status.
-    """
-    if status is not None and status.phase == SessionPhase.SAVED:
-        saved_line = f"duotape: saved in {status.folder}"
-        if not status.warnings:
-            return saved_line
-        # Each problem is a sentence of its own, as the "Saved …, with problems" notification lists them.
-        problems = " ".join(status.warnings)
-        return f"{saved_line}; with problems: {problems}"
-    if status is not None and status.phase == SessionPhase.FAILED:
-        failed_line = f"duotape: the recording failed; see 'journalctl --user -u {SESSION_UNIT}'"
-        if not status.folder:
-            return failed_line
-        # A crash's notification says what was recorded is in this folder; a save with no audio also names it.
-        return f"{failed_line}; the meeting folder is {status.folder}"
-    if status is not None and _is_a_discard(status):
-        if not status.warnings:
-            return f"duotape: {DISCARDED_CLEANLY_MESSAGE}"
-        # Each item left is a sentence of its own, as the discard's notification lists them.
-        items_left = " ".join(status.warnings)
-        return f"duotape: {DISCARDED_WITH_PROBLEMS_MESSAGE}: {items_left}"
-    if status is not None and status.phase == SessionPhase.CANCELLED:
-        return "duotape: cancelled; nothing was saved"
-    return "duotape: stopped"
-
-
-def wait_until_saved(dependencies: CliDependencies, still_working_verb: str = SAVING_VERB) -> bool:
-    """Wait until the session unit has finished stopping, for at most ``STOP_WAIT_LIMIT_S``.
-
-    Parameters
-    ----------
-    dependencies
-        Where the unit's state is read.
-    still_working_verb
-        What the session is still doing when the limit runs out: "saving", or "discarding" for a discard.
-
-    Returns
-    -------
-    bool
-        True when the unit stopped in time, False when the limit ran out (a message says so).
-    """
-    for _poll in range(int(STOP_WAIT_LIMIT_S / STOP_POLL_INTERVAL_S)):
-        if dependencies.unit_state(SESSION_UNIT) not in (ACTIVE_STATE, STARTING_STATE, STOPPING_STATE):
-            return True
-        dependencies.sleep(STOP_POLL_INTERVAL_S)
-    journal_command = f"journalctl --user -u {SESSION_UNIT}"
-    print(f"duotape: still {still_working_verb} after {STOP_WAIT_LIMIT_S} s; see '{journal_command}'", file=sys.stderr)
-    return False
-
-
-def _describe_last_session(status: SessionStatus | None) -> str:
-    """Return how the last session ended and where its files are, in parentheses, or nothing when none is known.
-
-    A confirmed discard is named "discarded" (its phase is still ``cancelled``); a plain cancel stays "cancelled".
-    """
-    if status is None:
-        return ""
-    ending_word = DISCARDED_SESSION_WORD if _is_a_discard(status) else str(status.phase)
-    # A cancelled start, or one that failed before it had a meeting folder, has no folder to name.
-    session_details = [ending_word, status.folder] if status.folder else [ending_word]
-    return f" (last session: {', '.join(session_details)})"
-
-
-def elapsed_seconds_since(started_at: str, now_s: float) -> int | None:
-    """Return the whole seconds from ``started_at`` to ``now_s``, never negative, or None when it cannot be parsed.
-
-    The wall clock is used, so after a suspend the elapsed time includes the suspended time. A naive ``started_at``
-    (how the supervisor writes it) is local time.
-
-    Parameters
-    ----------
-    started_at
-        The ISO timestamp from the status file.
-    now_s
-        The current wall-clock time, in seconds since the epoch.
-
-    Returns
-    -------
-    int | None
-        The elapsed whole seconds, or None when ``started_at`` is not a timestamp.
-    """
-    try:
-        started_s = datetime.fromisoformat(started_at).timestamp()
-    except (TypeError, ValueError):
-        return None
-    return max(0, int(now_s - started_s))
-
-
-def describe_activity(status: SessionStatus, elapsed_s: int | None) -> str:
-    """Return the first line of ``duotape status``: what the session is doing, and for how long when it records.
-
-    Parameters
-    ----------
-    status
-        The session's status file.
-    elapsed_s
-        The whole seconds since the session started, or None when the start time cannot be read (no time is shown).
-
-    Returns
-    -------
-    str
-        "Recording 12:34 · audio only" while recording; plain "Starting…" while starting, since the supervisor's
-        starting mode is "audio only" all through OBS's load; "Saving…" while stopping, or "Discarding…" for a
-        confirmed discard, as the tray says; else the phase and the mode.
-    """
-    if status.phase == SessionPhase.RECORDING:
-        return describe_recording(elapsed_s, status.mode)
-    if status.phase == SessionPhase.STARTING:
-        return "Starting…"
-    if status.phase == SessionPhase.STOPPING:
-        return DISCARDING_STATUS if status.is_discard_requested else "Saving…"
-    return f"{status.phase} · {describe_mode(status.mode)}"
-
-
-def describe_status_warning(warning: str, status: SessionStatus) -> str:
-    """Return a health warning in words (its summary), or the text itself when it is not a known warning.
-
-    Parameters
-    ----------
-    warning
-        The warning's key, as the status file holds it.
-    status
-        The status file, whose device descriptions the summary is built with.
-
-    Returns
-    -------
-    str
-        The warning's summary, or ``warning`` itself when it is not a known one.
-    """
-    try:
-        known_warning = HealthWarning(warning)
-    except ValueError:
-        return warning
-    devices = DeviceDescriptions(
-        microphone=status.microphone_description or status.microphone,
-        speaker=status.speaker_description or status.speaker,
-    )
-    summary, _body = describe_warning(known_warning, devices)
-    return summary
-
-
-def command_status(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
-    """Print whether a recording is running, and its details."""
-    state = dependencies.unit_state(SESSION_UNIT)
-    status = read_status(dependencies.paths.status_file)
-    is_active = state == ACTIVE_STATE
-    if arguments.json:
-        report = {**(asdict(status) if status else {}), "active": is_active, "unit_state": state}
-        elapsed_s = elapsed_seconds_since(status.started_at, dependencies.wall_clock()) if status else None
-        if is_active and elapsed_s is not None:
-            report["elapsed_seconds"] = elapsed_s
-        print(json.dumps(report))
-        return 0
-    has_session_ended = status is not None and status.phase in ENDED_PHASES
-    if not is_active or has_session_ended:
-        print(f"not recording{_describe_last_session(status)}")
-        return 0
-    if status is None:
-        print(f"session unit {state}; no status yet")
-        return 0
-    elapsed_s = elapsed_seconds_since(status.started_at, dependencies.wall_clock())
-    print(describe_activity(status, elapsed_s))
-    # A session that is still starting has not named some of these yet.
-    known_details = {
-        "microphone": status.microphone_description or status.microphone,
-        "speaker": status.speaker_description or status.speaker,
-        "folder": status.folder,
-    }
-    for label, value in known_details.items():
-        if value:
-            print(f"{label}: {value}")
-    for warning in status.warnings:
-        print(f"warning: {describe_status_warning(warning, status)}")
-    if status.video_note:
-        print(f"video: {status.video_note}")
-    return 0
 
 
 def _wait_for_call_end(settings: Settings, wait_limit_s: float, dependencies: CliDependencies) -> float:
