@@ -45,10 +45,9 @@ from duotape.discard import (
     discard_question_body,
     items_moved_during_the_recording,
 )
-from duotape.due_work import DueKind, DueMark, touch_a_mark_without_costing_the_job
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
 from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
-from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
+from duotape.listening_copy_job import ListeningCopyJob
 from duotape.notifications import Urgency
 from duotape.obs_backend import (
     LEFTOVER_OBS_STILL_OPEN,
@@ -104,6 +103,7 @@ from duotape.session_dependencies import (
     SessionStartError,
     SessionTray,
 )
+from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
 from duotape.session_state import (
     CANCELLED_BODY,
     CANCELLED_SUMMARY,
@@ -116,7 +116,6 @@ from duotape.session_state import (
     request_stop_without_transcription,
     write_status,
 )
-from duotape.systemd_units import SESSION_UNIT, UnitError
 from duotape.transcription import format_timestamp
 from duotape.tray_menu import (
     DISCARD_ITEM_ID,
@@ -161,11 +160,6 @@ EXPECTED_AUDIO_STREAMS = 2
 RECORDING_NOTIFICATION_KEY = "recording"
 GUARD_NOTIFICATION_KEY = "guard"
 DISCARD_QUESTION_NOTIFICATION_KEY = "discard-question"
-LISTENING_COPY_NOTIFICATION_KEY = "listening-copy"
-LISTENING_COPY_UNKNOWN_REASON = "the job could not be prepared"
-SESSION_LOG_HINT = f"see 'journalctl --user -u {SESSION_UNIT}'"
-# Path-free: an unexpected error's own text may name the meeting's files; the journal gets the traceback.
-LISTENING_COPY_UNEXPECTED_REASON = f"an unexpected error stopped it; {SESSION_LOG_HINT}"
 # The recordings folder is on a filesystem without Unix permissions, such as a FAT or exFAT drive.
 FOLDER_NOT_PRIVATE_NOTE = (
     "The meeting folder could not be made private: other users of this computer may read it. Its drive has no Unix "
@@ -208,6 +202,8 @@ class SessionSupervisor:
         self._settings = settings
         self._paths = paths
         self._dependencies = dependencies
+        # The save's jobs: their marks, their units and the catch-up after them.
+        self._jobs = SessionJobs(dependencies, request.language)
         self._folder: Path | None = None
         self._devices: ResolvedDevices | None = None
         self._recorder: SessionRecorder | None = None
@@ -1196,12 +1192,12 @@ class SessionSupervisor:
             recording = audio_file if self._has_both_audio_tracks else None
             listening_copy_job = ListeningCopyJob(recording, self._folder, saved_notice)
         recording_to_transcribe = transcript_source if should_transcribe else None
-        self._mark_the_jobs_work_due(listening_copy_job, recording_to_transcribe)
-        is_shutting_down = self._is_shutting_down()
-        self._launch_the_jobs(listening_copy_job, recording_to_transcribe, is_shutting_down=is_shutting_down)
+        self._jobs.mark_the_jobs_work_due(listening_copy_job, recording_to_transcribe)
+        is_shutting_down = self._jobs.is_shutting_down()
+        self._jobs.launch_the_jobs(listening_copy_job, recording_to_transcribe, is_shutting_down=is_shutting_down)
         self._hide_tray()
         self._stop_serving_the_session_control()
-        self._start_the_catch_up(is_shutting_down=is_shutting_down)
+        self._jobs.start_the_catch_up(is_shutting_down=is_shutting_down)
 
     def _finish_the_discard(self, started_at: str) -> None:
         """Stop the recorders like any stop, delete the recording's files by their known names, and say how it ended.
@@ -1648,169 +1644,6 @@ class SessionSupervisor:
                     saved_file.chmod(PRIVATE_FILE_MODE)
         except OSError as err:
             LOGGER.warning("could not tighten permissions in %s: %s", self._folder, err)
-
-    def _mark_the_jobs_work_due(
-        self, listening_copy_job: ListeningCopyJob | None, recording_to_transcribe: Path | None
-    ) -> None:
-        """Mark in the meeting folder the listening copy and the transcript that the jobs about to start will make.
-
-        Only work is marked: a listening-copy job without a recording only shows "Saved" again with its buttons.
-
-        Parameters
-        ----------
-        listening_copy_job
-            The listening-copy job to start, or None when nothing was saved.
-        recording_to_transcribe
-            The recording the transcription job is to transcribe, or None when no transcript is made.
-        """
-        if listening_copy_job is not None and listening_copy_job.recording is not None:
-            self._mark_work_due(DueKind.LISTENING_COPY, listening_copy_job.recording)
-        if recording_to_transcribe is not None:
-            self._mark_work_due(DueKind.TRANSCRIPT, recording_to_transcribe, self._request.language)
-
-    def _mark_work_due(self, kind: DueKind, recording: Path, language: str | None = None) -> None:
-        """Mark a job's work due in the recording's folder, where it stays until the job has made it or said it failed.
-
-        Every mark goes through here. A mark that cannot be written is logged, never shown: it must not cost the job
-        (``touch_a_mark_without_costing_the_job``).
-
-        Parameters
-        ----------
-        kind
-            Which job's work.
-        recording
-            The recording the job works on, in the meeting folder.
-        language
-            The spoken language, for a transcript; None for a kind that needs none.
-        """
-        mark = DueMark(recording.name, language=language, attempts=0)
-        touch_a_mark_without_costing_the_job(
-            lambda: self._dependencies.mark_work_due(recording.parent, kind, mark),
-            kind=kind,
-            failure_template="the %s mark could not be written; the job starts all the same",
-            logger=LOGGER,
-        )
-
-    def _launch_the_jobs(
-        self,
-        listening_copy_job: ListeningCopyJob | None,
-        recording_to_transcribe: Path | None,
-        *,
-        is_shutting_down: bool,
-    ) -> None:
-        """Start the listening-copy unit, then the transcription unit, unless the system or the user manager stops.
-
-        While either stops, a job started now would be killed within seconds, and its refusal could not be shown.
-        Its mark, already written, keeps the work due for the next start; "Saved" still says a transcript follows.
-
-        Parameters
-        ----------
-        listening_copy_job
-            The listening-copy job, or None when nothing was saved.
-        recording_to_transcribe
-            The recording to transcribe, or None when no transcript is made.
-        is_shutting_down
-            Whether the system or the user manager stops.
-        """
-        if listening_copy_job is None and recording_to_transcribe is None:
-            return
-        if is_shutting_down:
-            LOGGER.info("the system or the user manager is stopping: no job starts now, and the work stays marked due")
-            return
-        if listening_copy_job is not None:
-            self._launch_listening_copy(listening_copy_job)
-        if recording_to_transcribe is not None:
-            self._launch_transcription(recording_to_transcribe)
-
-    def _is_shutting_down(self) -> bool:
-        """Return whether the system or the user manager stops; a check that fails says no, so the jobs start.
-
-        It is asked once per stop, after the marks are written: the jobs and the catch-up go by the same answer.
-        """
-        try:
-            return self._dependencies.is_shutting_down()
-        except Exception:  # noqa: BLE001  (fault isolation: the check must never cost the jobs it guards)
-            LOGGER.exception("cannot tell whether the system is shutting down; the jobs start")
-            return False
-
-    def _start_the_catch_up(self, *, is_shutting_down: bool) -> None:
-        """Start the catch-up of missed work, unless the system or the user manager stops; a failure is only logged.
-
-        The catch-up starts again the jobs that an earlier logout, power-off or crash cut short. It runs in a unit of
-        its own and waits for this session's unit to end before it reads any mark, so it never starts this save's
-        jobs in place of the ones just started. Whatever goes wrong here, the save is done and stays as it ended.
-
-        Parameters
-        ----------
-        is_shutting_down
-            Whether the system or the user manager stops: the catch-up then waits for the next start.
-        """
-        if is_shutting_down:
-            LOGGER.info(
-                "the system or the user manager is stopping: the catch-up of missed work waits for the next start"
-            )
-            return
-        try:
-            self._dependencies.start_catch_up()
-        except (UnitError, OSError) as err:  # systemd refused it, or systemd-run could not run; neither names a meeting
-            LOGGER.warning("the catch-up of missed work did not start: %s", err)
-        except Exception:  # noqa: BLE001  (fault isolation: the catch-up must never cost the save that started it)
-            LOGGER.exception("the catch-up of missed work did not start")
-
-    def _launch_listening_copy(self, job: ListeningCopyJob) -> None:
-        """Start the listening-copy unit; say so, without alarm, when it cannot start.
-
-        Whatever goes wrong here, the stop sequence goes on to the transcription.
-
-        Parameters
-        ----------
-        job
-            The recording to copy (None when there is no copy to make) and the "Saved" notice to show with buttons.
-            Their paths are never put in the "No listening copy" notification.
-        """
-        try:
-            self._dependencies.launch_listening_copy(job)
-        except UnitError as err:  # the unit refused to start; its text names the unit, not the meeting
-            LOGGER.warning("the listening copy did not start: %s", err)
-            self._show_no_listening_copy(str(err), job)
-        except OSError as err:  # the job file could not be written; `str(err)` would name its path
-            self._show_no_listening_copy(err.strerror or LISTENING_COPY_UNKNOWN_REASON, job)
-        except Exception:  # noqa: BLE001  (fault isolation: the copy is optional, the transcription after it is not)
-            LOGGER.exception("the listening copy did not start")
-            self._show_no_listening_copy(LISTENING_COPY_UNEXPECTED_REASON, job)
-
-    def _show_no_listening_copy(self, reason: str, job: ListeningCopyJob) -> None:
-        """Say, at normal urgency, that no listening copy is coming and why; only when a copy was due.
-
-        A save without a copy to make (one track, or video only) started the unit only to show "Saved" with its
-        buttons; its failure to start is logged, since no copy was ever promised.
-
-        Parameters
-        ----------
-        reason
-            Why the copy's unit did not start; it never names the meeting's files.
-        job
-            The job whose unit did not start; ``job.recording`` is None when no copy was due.
-        """
-        if job.recording is None:
-            LOGGER.warning("the buttons unit did not start, and no listening copy was due: %s", reason)
-            return
-        self._dependencies.notifier.show(
-            LISTENING_COPY_NOTIFICATION_KEY,
-            NO_LISTENING_COPY_SUMMARY,
-            reason,
-            urgency=Urgency.NORMAL,
-            icon=ICON_WARNING,
-        )
-
-    def _launch_transcription(self, recording: Path) -> None:
-        try:
-            self._dependencies.launch_transcription(recording, self._request.language)
-        except (UnitError, OSError) as err:  # the unit refused to start, or its job file could not be written
-            LOGGER.warning("the transcription did not start: %s", err)  # kept even when the notice cannot show
-            self._dependencies.notifier.show(
-                "transcript", "Transcription did not start", str(err), urgency=Urgency.CRITICAL, icon=ICON_WARNING
-            )
 
     # --- helpers and the run ----------------------------------------------------------------------------------
 

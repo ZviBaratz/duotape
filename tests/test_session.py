@@ -43,7 +43,6 @@ from duotape.pipewire_graph import PipeWireError, PipeWireGraph, parse_pw_dump
 from duotape.runtime_paths import RuntimePaths
 from duotape.session import (
     GUARD_NOTIFICATION_KEY,
-    LISTENING_COPY_UNEXPECTED_REASON,
     RECORDER_EXIT_TIMEOUT_S,
     RECORDER_SETTLE_S,
     STOP_ACTION,
@@ -51,6 +50,7 @@ from duotape.session import (
     SessionSupervisor,
 )
 from duotape.session_dependencies import SessionRequest, SessionStartError
+from duotape.session_jobs import LISTENING_COPY_UNEXPECTED_REASON
 from duotape.session_state import (
     SessionPhase,
     SessionStatus,
