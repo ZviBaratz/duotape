@@ -2493,6 +2493,21 @@ def test_a_mark_that_cannot_be_counted_or_cleared_does_not_change_the_transcript
     assert "board-call" not in caplog.text
 
 
+def test_a_mark_warning_is_logged_as_duotape(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # caplog's `logger="duotape"` also captures its children, so the logger's exact name is checked on the record.
+    recording = make_dated_recording(tmp_path)
+    transcript = recording.with_name("meeting_transcript.md")
+    transcript.write_text("# Transcript", encoding="utf-8")
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    monkeypatch.setattr("duotape.cli.count_attempt", fail_with_a_read_only_folder)
+    with caplog.at_level(logging.WARNING, logger="duotape"):
+        assert main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies()) == 0
+    mark_warnings = [record for record in caplog.records if "cannot count an attempt" in record.getMessage()]
+    assert [record.name for record in mark_warnings] == ["duotape"]
+
+
 def listening_copy_recording(tmp_path: Path) -> Path:
     """Return the recording of a meeting folder made on the spot, its listening copy marked due."""
     folder = tmp_path / "2026-12-02_0936_board-call"
