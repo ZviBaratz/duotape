@@ -23,6 +23,8 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.catch_up",
     "duotape.discard",
     "duotape.discard_command",
+    "duotape.session_wait",
+    "duotape.status_command",
     "duotape.crash_recovery",
     "duotape.doctor",
     "duotape.doctor_report",

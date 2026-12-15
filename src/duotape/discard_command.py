@@ -11,7 +11,17 @@ import argparse
 import sys
 from pathlib import Path
 
-from duotape.cli import (
+from duotape.cli_dependencies import CliDependencies
+from duotape.discard import (
+    DISCARDED_CLEANLY_MESSAGE,
+    DISCARDED_WITH_PROBLEMS_MESSAGE,
+    DISCARDING_ANSWER,
+    NOT_THAT_RECORDING_ANSWER,
+    TOO_LATE_ANSWER,
+)
+from duotape.session_control import SessionControlError
+from duotape.session_state import SessionPhase, SessionStatus, clock_time_of, read_status
+from duotape.session_wait import (
     BUSY_MESSAGE,
     DISCARD_INTERRUPTED_MESSAGE,
     DISCARDING_VERB,
@@ -23,16 +33,6 @@ from duotape.cli import (
     elapsed_seconds_since,
     wait_until_saved,
 )
-from duotape.cli_dependencies import CliDependencies
-from duotape.discard import (
-    DISCARDED_CLEANLY_MESSAGE,
-    DISCARDED_WITH_PROBLEMS_MESSAGE,
-    DISCARDING_ANSWER,
-    NOT_THAT_RECORDING_ANSWER,
-    TOO_LATE_ANSWER,
-)
-from duotape.session_control import SessionControlError
-from duotape.session_state import SessionPhase, SessionStatus, clock_time_of, read_status
 from duotape.systemd_units import ACTIVE_STATE, SESSION_UNIT
 from duotape.transcription import format_timestamp
 
