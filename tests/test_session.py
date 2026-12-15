@@ -51,7 +51,7 @@ from duotape.session import (
     SessionSupervisor,
 )
 from duotape.session_dependencies import SessionRequest, SessionStartError
-from duotape.session_jobs import LISTENING_COPY_UNEXPECTED_REASON
+from duotape.session_jobs import LISTENING_COPY_UNEXPECTED_REASON, SESSION_LOG_HINT
 from duotape.session_state import (
     SessionPhase,
     SessionStatus,
@@ -1254,6 +1254,67 @@ def test_a_missing_video_file_says_where_to_look(paths, settings, laptop_graph, 
     assert notification["summary"] == "Saved 00:01, with problems"
     assert str(settings.recordings_dir) in notification["body"]
     assert "may still be recording" not in notification["body"]
+
+
+# What the end carries of a recorder that had stopped, and was still stopped when the recording ended.
+CARRIED_RECORDER_STOPPED_SENTENCE = "Not resolved when the recording ended: Audio recorder stopped."
+
+
+def test_an_obs_that_may_still_be_recording_is_said_before_the_problems_carried_from_the_recording(
+    paths, settings, laptop_graph, tmp_path
+) -> None:
+    # "OBS may still be recording" goes ahead of every other problem, those found before the video step included; the
+    # rest keep the order they were found in.
+    supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    recorder = dependencies.recorders[0]
+    recorder.alive = False
+    recorder.exit_code = 1
+    supervisor.check_health(elapsed_s=60)
+    obs = dependencies.backends[0]
+    obs.stop_recording = lambda: None
+    obs.shutdown = lambda: False
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None
+    no_video_sentence = f"No video file was found; look in {settings.recordings_dir}."
+    assert status.warnings[:3] == [OBS_MAY_BE_RECORDING_SENTENCE, CARRIED_RECORDER_STOPPED_SENTENCE, no_video_sentence]
+
+
+def test_a_video_step_that_raises_keeps_the_video_it_collected(paths, settings, laptop_graph, tmp_path) -> None:
+    # OBS's close raises after the video was moved into the meeting folder: the video is still the recording, so an end
+    # without the audio file is a save, transcribed from the video.
+    supervisor, events, dependencies, folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    (folder / f"{folder.name}.mka").unlink()
+
+    def failing_shutdown() -> bool:
+        raise RuntimeError("the OBS unit vanished")
+
+    dependencies.backends[0].shutdown = failing_shutdown
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.SAVED
+    assert meeting_video_of(folder).read_bytes() == b"mp4"
+    assert "transcribe:.mp4:en" in events
+
+
+def test_a_video_step_that_raises_keeps_the_problems_it_found_first(paths, settings, laptop_graph, tmp_path) -> None:
+    # OBS confirmed the stop but named no file, then its close raises: the missing video is still said, before the
+    # failed step.
+    supervisor, _events, dependencies, _folder = started_session(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs = dependencies.backends[0]
+    obs.stop_recording = lambda: None
+    assert obs.state is not None
+    obs.state = dataclasses.replace(obs.state, recording=False)
+
+    def failing_shutdown() -> bool:
+        raise RuntimeError("the OBS unit vanished")
+
+    obs.shutdown = failing_shutdown
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None and status.phase is SessionPhase.SAVED
+    no_video_sentence = f"No video file was found; look in {settings.recordings_dir}."
+    assert status.warnings == [no_video_sentence, f"Stopping the video failed; {SESSION_LOG_HINT}."]
 
 
 def test_a_wrong_track_count_is_reported_with_the_saved_notification(paths, settings, laptop_graph, tmp_path) -> None:
@@ -3567,6 +3628,38 @@ def test_the_late_video_of_an_obs_left_open_is_never_copied(
     assert status.warnings == [OBS_STILL_OPEN_SENTENCE, f"The video could not be moved; it is still at {late_video}."]
     assert late_video.read_bytes() == b"mp4"
     assert not meeting_video_of(Path(status.folder)).exists()
+
+
+def test_a_given_up_obs_that_may_still_be_recording_is_said_before_the_problems_carried_from_the_recording(
+    paths, settings, laptop_graph, tmp_path, monkeypatch
+) -> None:
+    # As for the session's OBS: "OBS may still be recording" goes ahead of the problems found before the video step,
+    # and the late video that could not be moved is named after them.
+    def rename_across_filesystems(_source, _target) -> None:
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
+    obs_that_starts_recording_after_the_start_gave_up(dependencies, reports_its_video=True, exits=False)
+    supervisor.start()
+    recorder = dependencies.recorders[0]
+    recorder.alive = False
+    recorder.exit_code = 1
+    supervisor.check_health(elapsed_s=60)
+    monkeypatch.setattr(os, "rename", rename_across_filesystems)
+    supervisor.stop()
+    status = read_status(paths.status_file)
+    assert status is not None
+    late_video = dependencies.backends[0].recording_file
+    late_video_not_moved_sentence = f"The video could not be moved; it is still at {late_video}."
+    # With the video given up and the recorder stopped, nothing records any more, so duotape ends the session itself.
+    expected_problems = [
+        OBS_MAY_BE_RECORDING_SENTENCE,
+        "duotape stopped the session by itself: nothing was being recorded any more.",
+        CARRIED_RECORDER_STOPPED_SENTENCE,
+        late_video_not_moved_sentence,
+        "The audio recorder exited with an error (code 1); the audio may have stopped early.",
+    ]
+    assert status.warnings == expected_problems
 
 
 def obs_that_never_starts_recording(dependencies, *, exits: bool) -> None:
