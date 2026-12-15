@@ -10,11 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import signal
-import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TypeVar, cast
@@ -24,14 +22,11 @@ from duotape.audio_recorder import (
     CLEAN_EXIT_CODES,
     ME_TRACK,
     THEM_TRACK,
-    AudioRecorder,
     AudioRecorderError,
     AudioRecordingPlan,
-    count_audio_streams,
 )
 from duotape.button_notice import ButtonNotice
 from duotape.call_guard import CallEndGuard, GuardAction, describe_unanswered_soft_cap
-from duotape.catch_up import start_catch_up_unit
 from duotape.config import AUDIO_MODE, SECONDS_PER_MINUTE, VIDEO_MODE, Settings
 from duotape.discard import (
     DISCARD_ACTION,
@@ -50,12 +45,10 @@ from duotape.discard import (
     discard_question_body,
     items_moved_during_the_recording,
 )
-from duotape.due_work import DueKind, DueMark, touch_a_mark_without_costing_the_job, write_due_mark
-from duotape.file_manager import open_folder
+from duotape.due_work import DueKind, DueMark, touch_a_mark_without_costing_the_job
 from duotape.fs_utils import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PRIVATE_UMASK, is_private
-from duotape.glib_signals import add_unix_signal_source
 from duotape.level_meter import SilenceTracker, TwoTrackStallTracker, latest_level_dbfs, levels_file_size
-from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob, launch_listening_copy_unit
+from duotape.listening_copy_job import NO_LISTENING_COPY_SUMMARY, ListeningCopyJob
 from duotape.notifications import Urgency
 from duotape.obs_backend import (
     LEFTOVER_OBS_STILL_OPEN,
@@ -63,7 +56,6 @@ from duotape.obs_backend import (
     OBS_READY_TIMEOUT_S,
     OBS_STATE_STALE_AFTER_S,
     OBS_WINDOW_SETTLE_S,
-    ObsBackend,
     ObsRefusedError,
     ObsUnavailableError,
 )
@@ -88,10 +80,9 @@ from duotape.package_data import (
     ICON_RECORDING_WARNING,
     ICON_WARNING,
     ICON_WORKING,
-    ICONS_DIR,
 )
-from duotape.pipewire_graph import PipeWireError, PipeWireGraph, foreign_streams, read_graph
-from duotape.preflight import MIN_FREE_SPACE_AUDIO_GB, MIN_FREE_SPACE_VIDEO_GB, free_space_gb, missing_tools
+from duotape.pipewire_graph import PipeWireError, PipeWireGraph, foreign_streams
+from duotape.preflight import MIN_FREE_SPACE_AUDIO_GB, MIN_FREE_SPACE_VIDEO_GB
 from duotape.recording_folder import (
     AUDIO_SUFFIX,
     RECORDER_LOG_NAME,
@@ -103,7 +94,6 @@ from duotape.recording_folder import (
     rename_video_into_meeting_folder,
 )
 from duotape.runtime_paths import RuntimePaths
-from duotape.session_control import serve_session_control
 from duotape.session_dependencies import (
     ServedSessionControl,
     SessionCancelledError,
@@ -126,9 +116,8 @@ from duotape.session_state import (
     request_stop_without_transcription,
     write_status,
 )
-from duotape.systemd_units import SESSION_UNIT, UnitError, is_shutting_down, stop_unit
-from duotape.transcription import format_timestamp, missing_transcriber_files
-from duotape.transcription_job import launch_transcription_unit
+from duotape.systemd_units import SESSION_UNIT, UnitError
+from duotape.transcription import format_timestamp
 from duotape.tray_menu import (
     DISCARD_ITEM_ID,
     OPEN_FOLDER_ITEM_ID,
@@ -138,7 +127,6 @@ from duotape.tray_menu import (
     recording_menu,
     stopping_menu,
 )
-from duotape.tray_protocol import SESSION_ITEM_ID
 from duotape.watchdog import (
     WARNINGS_OF_LOST_MATERIAL,
     DeviceDescriptions,
@@ -150,13 +138,10 @@ from duotape.watchdog import (
 from duotape.wireplumber import (
     far_side_risk_message,
     keeps_the_far_side_across_the_switch,
-    read_wireplumber_version,
 )
 
 LOGGER = logging.getLogger(__name__)
 StopStepResult = TypeVar("StopStepResult")
-HEARTBEAT_INTERVAL_S = 2
-WATCHDOG_INTERVAL_S = 5
 RECORDER_EXIT_TIMEOUT_S = 15
 RECORDER_POLL_INTERVAL_S = 0.1
 # An ffmpeg that cannot open a device exits within a moment; the start waits this long to see that it has not.
@@ -172,8 +157,6 @@ TRANSCRIBER_NOT_SET_UP_NOTE = "No transcript: whisper.cpp is not set up (see duo
 # check after a resume from suspend, say) must not end a live video.
 NOTHING_RECORDED_CHECKS_AUDIO_ONLY = 1
 NOTHING_RECORDED_CHECKS_WITH_VIDEO = 2
-# How often a long wait stops to answer pending events (tray and notification calls).
-EVENT_PUMP_INTERVAL_S = 0.05
 EXPECTED_AUDIO_STREAMS = 2
 RECORDING_NOTIFICATION_KEY = "recording"
 GUARD_NOTIFICATION_KEY = "guard"
@@ -201,8 +184,6 @@ VIDEO_STARTING_SUMMARY = "Starting the video…"
 OBS_START_NOTICE_SECONDS = round(OBS_WINDOW_SETTLE_S + OBS_EXIT_TIMEOUT_S + OBS_READY_TIMEOUT_S)
 # During a video session OBS is duotape's own and captures the microphone too; it is not "a call".
 OBS_APPLICATION_NAME = "OBS"
-# systemd sets this in every unit it runs; its presence means the unit's stop signal reaches all our processes.
-SYSTEMD_INVOCATION_VARIABLE = "INVOCATION_ID"
 
 
 class SessionSupervisor:
@@ -1896,19 +1877,32 @@ class SessionSupervisor:
         self._write_status()
         self._dependencies.notifier.show(RECORDING_NOTIFICATION_KEY, CANCELLED_SUMMARY, CANCELLED_BODY, icon=ICON_IDLE)
 
-    def _remember_stop_signal(self, _signal_number: int, _frame: object) -> None:
+    @property
+    def is_stop_requested(self) -> bool:
+        """Whether a stop was asked for, by a stop signal or any other route."""
+        return self._is_stop_requested
+
+    def note_a_stop_signal(self) -> None:
+        """Remember that a stop signal arrived: the stop is asked for, and the recorded time ends here."""
         self._is_stop_requested = True
         self._note_the_stop_time()
 
+    def _remember_stop_signal(self, _signal_number: int, _frame: object) -> None:
+        self.note_a_stop_signal()
+
     def run(self) -> int:
         """Record until a stop signal arrives, then save; return the process exit code."""
+        # Imported here, so this module does not load the production wiring (which names the supervisor in its
+        # annotations), and before the start, so a broken install fails before anything is recorded.
+        from duotape.session_runtime import run_main_loop
+
         os.umask(PRIVATE_UMASK)
         # Until the main loop runs, a stop signal only sets a flag, so it never interrupts the start halfway.
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
             signal.signal(stop_signal, self._remember_stop_signal)
         if not self.start_or_fail():
             return 1
-        self._run_main_loop()
+        run_main_loop(self)
         self.stop()
         return 0
 
@@ -1954,102 +1948,3 @@ class SessionSupervisor:
             return
         LOGGER.error("the start failed during a confirmed discard, which goes on: %s", reason)
         self.stop()
-
-    def _run_main_loop(self) -> None:
-        """Serve timers, the tray and notification buttons until a stop signal arrives."""
-        from gi.repository import GLib
-
-        main_loop = GLib.MainLoop()
-
-        def quit_main_loop() -> bool:
-            self._is_stop_requested = True
-            self._note_the_stop_time()
-            main_loop.quit()
-            # The source stays installed. Once GLib removes its last source for a signal it restores the signal's
-            # default action, and a second stop signal during the save would then kill the supervisor.
-            return GLib.SOURCE_CONTINUE
-
-        def on_heartbeat_timer() -> bool:
-            return self.run_timer_tick(self.heartbeat)
-
-        def on_watchdog_timer() -> bool:
-            return self.run_timer_tick(self.check_health)
-
-        for stop_signal in (signal.SIGINT, signal.SIGTERM):
-            add_unix_signal_source(GLib, stop_signal, quit_main_loop)
-        # A stop signal that arrived before the sources above were installed (during the start, or just after it)
-        # only set the flag. Without this check the loop would run until systemd gave up on the unit.
-        if self._is_stop_requested:
-            return
-        GLib.timeout_add_seconds(HEARTBEAT_INTERVAL_S, on_heartbeat_timer)
-        GLib.timeout_add_seconds(WATCHDOG_INTERVAL_S, on_watchdog_timer)
-        main_loop.run()
-
-
-def sleep_serving_events(seconds: float) -> None:
-    """Sleep while still dispatching GLib events, so the tray and notification buttons answer during long waits."""
-    from gi.repository import GLib
-
-    main_context = GLib.MainContext.default()
-    deadline_s = time.monotonic() + seconds
-    while time.monotonic() < deadline_s:
-        while main_context.pending():
-            main_context.iteration(False)
-        time.sleep(min(EVENT_PUMP_INTERVAL_S, max(0.0, deadline_s - time.monotonic())))
-
-
-def _request_unit_stop() -> None:
-    """Stop the session unit; when running outside systemd (development), signal this process instead."""
-    try:
-        stop_unit(SESSION_UNIT, wait=False)
-    except UnitError:
-        os.kill(os.getpid(), signal.SIGINT)
-
-
-def production_dependencies(settings: Settings, paths: RuntimePaths, launcher: Path) -> SessionDependencies:
-    """Build the real dependencies: PipeWire, ffmpeg, OBS, libnotify, the tray and systemd."""
-    from duotape.notifications import Notifier
-    from duotape.tray import TrayIcon
-
-    environment = dict(os.environ)
-
-    def launch_transcription(recording: Path, language: str) -> None:
-        launch_transcription_unit(recording, language, paths=paths, launcher=launcher, environment=environment)
-
-    def launch_listening_copy(job: ListeningCopyJob) -> None:
-        launch_listening_copy_unit(job, paths=paths, launcher=launcher, environment=environment)
-
-    def start_catch_up() -> None:
-        start_catch_up_unit(launcher, environment)
-
-    return SessionDependencies(
-        read_graph=read_graph,
-        make_recorder=AudioRecorder,
-        make_obs_backend=lambda sleep: ObsBackend(paths, settings, environment=environment, sleep=sleep),
-        notifier=Notifier(),
-        make_tray=lambda on_menu_item, on_host_lost, on_host_returned: TrayIcon(
-            ICONS_DIR,
-            item_id=SESSION_ITEM_ID,
-            on_menu_item=on_menu_item,
-            on_host_lost=on_host_lost,
-            on_host_returned=on_host_returned,
-        ),
-        launch_transcription=launch_transcription,
-        launch_listening_copy=launch_listening_copy,
-        mark_work_due=write_due_mark,
-        is_shutting_down=is_shutting_down,
-        start_catch_up=start_catch_up,
-        request_stop=_request_unit_stop,
-        open_folder=open_folder,
-        probe_audio_stream_count=count_audio_streams,
-        check_missing_tools=missing_tools,
-        free_space_gb=free_space_gb,
-        now=datetime.now,
-        monotonic=time.monotonic,
-        sleep=sleep_serving_events,
-        read_wireplumber_version=read_wireplumber_version,
-        is_transcriber_ready=lambda language: not missing_transcriber_files(settings.transcriber, language),
-        serve_control=serve_session_control,
-        recorder_gets_stop_signal=SYSTEMD_INVOCATION_VARIABLE in os.environ,
-        invocation_id=os.environ.get(SYSTEMD_INVOCATION_VARIABLE, ""),
-    )

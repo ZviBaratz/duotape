@@ -312,7 +312,7 @@ def test_transcribe_needs_a_recording_or_a_job(paths: RuntimePaths) -> None:
 def test_the_session_reads_its_title_from_the_private_file(
     paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from duotape import session
+    from duotape import session, session_runtime
 
     requests: list[SessionRequest] = []
 
@@ -324,7 +324,7 @@ def test_the_session_reads_its_title_from_the_private_file(
             return 0
 
     monkeypatch.setattr(session, "SessionSupervisor", SupervisorThatRecordsItsRequest)
-    monkeypatch.setattr(session, "production_dependencies", lambda *_arguments: None)
+    monkeypatch.setattr(session_runtime, "production_dependencies", lambda *_arguments: None)
     system = FakeSystem(paths)
     main(["start", "--title", "Board call", "--audio-only"], system.dependencies())
     _unit, command = system.started[0]

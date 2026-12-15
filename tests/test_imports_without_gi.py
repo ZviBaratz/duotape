@@ -16,6 +16,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.cli_dependencies",
     "duotape.cli_parser",
     "duotape.session",
+    "duotape.session_runtime",
     "duotape.session_dependencies",
     "duotape.obs_backend",
     "duotape.obs_stop",

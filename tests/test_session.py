@@ -1064,6 +1064,20 @@ def test_saved_counts_the_recording_up_to_the_stop_not_the_save(paths, settings,
     assert final_notification(dependencies)["summary"] == f"Saved {format_timestamp(recorded_s)}"
 
 
+def test_a_stop_signal_asks_for_the_stop_and_ends_the_recorded_time(paths, settings, laptop_graph, tmp_path) -> None:
+    # The main loop's signal sources and the handler before them both report a stop signal through this.
+    supervisor, _events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path)
+    supervisor.start()
+    dependencies.clock.sleep(RECORDED_BEFORE_THE_STOP_S)
+    assert not supervisor.is_stop_requested
+    supervisor.note_a_stop_signal()
+    assert supervisor.is_stop_requested
+    dependencies.clock.sleep(SLOW_SAVE_S)
+    supervisor.stop()
+    recorded_s = RECORDER_SETTLE_S + RECORDED_BEFORE_THE_STOP_S
+    assert final_notification(dependencies)["summary"] == f"Saved {format_timestamp(recorded_s)}"
+
+
 def test_saved_after_a_key_stop_while_obs_loads_leaves_out_the_time_obs_takes_to_close(
     paths, settings, laptop_graph, tmp_path
 ) -> None:
