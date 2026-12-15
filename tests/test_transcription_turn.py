@@ -69,7 +69,7 @@ def test_a_second_holder_waits_until_the_first_lets_go(paths: RuntimePaths) -> N
 
 
 def raise_terminated(_signal_number: int, _frame: object) -> NoReturn:
-    """Turn SIGTERM into SystemExit, as the transcription unit does (``cli._stop_signal_exits``)."""
+    """Turn SIGTERM into SystemExit, as the transcription unit does (``job_marks.stop_signal_exits``)."""
     raise SystemExit(TERMINATED_EXIT_CODE)
 
 

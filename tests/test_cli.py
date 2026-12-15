@@ -2482,8 +2482,8 @@ def test_a_mark_that_cannot_be_counted_or_cleared_does_not_change_the_transcript
     transcript = recording.with_name("meeting_transcript.md")
     transcript.write_text("# Transcript", encoding="utf-8")
     note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
-    monkeypatch.setattr("duotape.cli.count_attempt", mark_failure)
-    monkeypatch.setattr("duotape.cli.clear_due_mark", mark_failure)
+    monkeypatch.setattr("duotape.job_marks.count_attempt", mark_failure)
+    monkeypatch.setattr("duotape.job_marks.clear_due_mark", mark_failure)
     system = FakeSystem(paths)
     with caplog.at_level(logging.WARNING, logger="duotape"):
         assert main(unit_transcription_command_line(paths, recording), system.dependencies()) == 0
@@ -2491,6 +2491,21 @@ def test_a_mark_that_cannot_be_counted_or_cleared_does_not_change_the_transcript
     assert "cannot count an attempt on the transcript mark" in caplog.text
     assert "cannot remove the transcript mark" in caplog.text
     assert "board-call" not in caplog.text
+
+
+def test_a_mark_warning_is_logged_as_duotape(
+    paths: RuntimePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # caplog's `logger="duotape"` also captures its children, so the logger's exact name is checked on the record.
+    recording = make_dated_recording(tmp_path)
+    transcript = recording.with_name("meeting_transcript.md")
+    transcript.write_text("# Transcript", encoding="utf-8")
+    note_attempts_while_transcribing(recording, monkeypatch, lambda: transcript)
+    monkeypatch.setattr("duotape.job_marks.count_attempt", fail_with_a_read_only_folder)
+    with caplog.at_level(logging.WARNING, logger="duotape"):
+        assert main(unit_transcription_command_line(paths, recording), FakeSystem(paths).dependencies()) == 0
+    mark_warnings = [record for record in caplog.records if "cannot count an attempt" in record.getMessage()]
+    assert [record.name for record in mark_warnings] == ["duotape"]
 
 
 def listening_copy_recording(tmp_path: Path) -> Path:
@@ -2651,8 +2666,8 @@ def test_a_listening_copy_mark_that_cannot_be_counted_or_cleared_does_not_change
     copy = recording.with_name("2026-12-02_0936_board-call_mixed.opus")
     copy.write_bytes(b"opus")
     monkeypatch.setattr("duotape.listening_copy.write_listening_copy", lambda _recording, **_options: copy)
-    monkeypatch.setattr("duotape.cli.count_attempt", mark_failure)
-    monkeypatch.setattr("duotape.cli.clear_due_mark", mark_failure)
+    monkeypatch.setattr("duotape.job_marks.count_attempt", mark_failure)
+    monkeypatch.setattr("duotape.job_marks.clear_due_mark", mark_failure)
     system = FakeSystem(paths)
     with caplog.at_level(logging.WARNING, logger="duotape"):
         exit_code, shown = run_listening_copy_command(paths, recording, system=system)
