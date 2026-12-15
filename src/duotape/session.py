@@ -759,7 +759,7 @@ class SessionSupervisor:
         )
         new_warnings, cleared_warnings = health.update_the_warnings(reading)
         self._report_warnings(new_warnings, cleared_warnings)
-        if health.has_recorded_nothing_long_enough(reading):
+        if health.count_the_check_and_say_whether_to_stop(reading):
             self._stop_a_session_that_records_nothing()
             return
         self._handle_guard(health.observe_the_call(elapsed, reading))
@@ -815,6 +815,8 @@ class SessionSupervisor:
         cleared_warnings
             The warnings that cleared at this check.
         """
+        # Never true here: `check_health` has returned already on the same conditions. The guard only narrows the
+        # types; were it ever to return, the latch would already hold this check's warnings.
         if self._devices is None or self._status is None:
             return
         device_descriptions = self._device_descriptions()

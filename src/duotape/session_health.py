@@ -110,9 +110,11 @@ class SessionHealth:
         is_video_active: bool,
         obs: SessionObsBackend | None,
     ) -> HealthReading:
-        """Read the level files and, in a video session, OBS's report, and update the trackers with them.
+        """Read the graph's devices, call and speaker streams, the level files and OBS's report; update the trackers.
 
-        The level files are read before OBS's report, and the silence tracker is updated last.
+        From the graph it works out whether the recorded devices are present, whether a call is running and whether an
+        application plays to the recorded speaker. The level files are read before OBS's report (read only in a video
+        session), and the silence tracker is updated last.
 
         Parameters
         ----------
@@ -193,8 +195,10 @@ class SessionHealth:
         """
         return self._warning_latch.update(assess_health(reading.inputs))
 
-    def has_recorded_nothing_long_enough(self, reading: HealthReading) -> bool:
-        """Count a check that found nothing recording, or start the count again; return whether the session must stop.
+    def count_the_check_and_say_whether_to_stop(self, reading: HealthReading) -> bool:
+        """Count this check if it found nothing recording, or start the count again; return whether the session stops.
+
+        Not a pure question: each call moves the count, so a check calls it once, after its warnings are shown.
 
         Parameters
         ----------
