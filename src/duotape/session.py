@@ -1812,7 +1812,7 @@ class SessionSupervisor:
                 "transcript", "Transcription did not start", str(err), urgency=Urgency.CRITICAL, icon=ICON_WARNING
             )
 
-    # --- helpers and the main loop ----------------------------------------------------------------------------
+    # --- helpers and the run ----------------------------------------------------------------------------------
 
     def _write_status(self) -> None:
         if self._status is not None:
@@ -1892,8 +1892,7 @@ class SessionSupervisor:
 
     def run(self) -> int:
         """Record until a stop signal arrives, then save; return the process exit code."""
-        # Imported here, so this module does not load the production wiring (which names the supervisor in its
-        # annotations), and before the start, so a broken install fails before anything is recorded.
+        # Imported here, so importing this module does not load the production wiring.
         from duotape.session_runtime import run_main_loop
 
         os.umask(PRIVATE_UMASK)
