@@ -194,7 +194,7 @@ def describe_end_state(
     transcript_note: str,
     folder: Path | None,
 ) -> NoticeText:
-    """Return the last notice of a session that kept its recording: saved, saved with problems, or failed.
+    """Return the last notice of a session that was not discarded: saved, saved with problems, or failed.
 
     The body lists the problems, then the transcript note when there is one, then the meeting folder. The note is not
     a problem, so it does not change the summary.
