@@ -360,6 +360,15 @@ LAUNCH_WALL_CLOCK_S = 1000.0
 LISTENING_COPY_ENVIRONMENT = {"WAYLAND_DISPLAY": "wayland-0"}
 
 
+# Naming the unit may report the folder's filesystem (some tell no inode generation), depending on where tests run.
+UNIT_NAMING_LOGGER = "duotape.folder_identity"
+
+
+def records_of_the_launch(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int, str]]:
+    """Return every captured ``(logger, level, message)`` but the unit naming's report on the folder's filesystem."""
+    return [record for record in caplog.record_tuples if record[0] != UNIT_NAMING_LOGGER]
+
+
 def launch_pinned_job(
     job: ListeningCopyJob,
     paths: RuntimePaths,
@@ -426,7 +435,7 @@ def test_a_refusal_while_the_listening_copy_runs_is_journaled_exactly_after_its_
         is_started = launch_pinned_job(job, paths, start_unit, is_unit_loaded)
     assert is_started is False
     assert job_files_when_asked == [[]]
-    assert caplog.record_tuples == [
+    assert records_of_the_launch(caplog) == [
         (
             "duotape.listening_copy_job",
             logging.INFO,
@@ -450,7 +459,7 @@ def test_a_refusal_while_no_listening_copy_runs_raises_the_refusal_itself_after_
     assert raised.value is refusal
     assert job_files_when_asked == [[]]
     assert list(paths.root.iterdir()) == []
-    assert caplog.record_tuples == []
+    assert records_of_the_launch(caplog) == []
 
 
 @pytest.mark.parametrize(
