@@ -30,6 +30,7 @@ from duotape.media_descriptors import descriptor_input_arguments, descriptor_url
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, is_listening_copy
 from duotape.time_limited_process import run_with_time_limit
 from duotape.transcript_text import (
+    TRANSCRIPT_SUFFIX,
     Segment,
     TranscriptionError,
     join_turns,
@@ -76,8 +77,6 @@ OBS_MIN_AUDIO_STREAMS = 3
 OBS_MICROPHONE_STREAM = "0:a:1"
 OBS_FAR_SIDE_STREAM = "0:a:2"
 STEREO_CHANNELS = 2
-
-TRANSCRIPT_SUFFIX = "_transcript.md"
 
 
 @dataclass(frozen=True)

@@ -27,6 +27,7 @@ BLEED_SIMILARITY_MIN = 0.6
 BLEED_MARKER = "*(echo?)* "
 WORD_PATTERN = re.compile(r"\w+")
 SECONDS_PER_HOUR = 3600
+TRANSCRIPT_SUFFIX = "_transcript.md"
 
 
 class TranscriptionError(RuntimeError):

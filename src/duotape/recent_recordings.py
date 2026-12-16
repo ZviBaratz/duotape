@@ -23,7 +23,7 @@ from duotape.recording_folder import (
     folder_started_at,
     recording_file,
 )
-from duotape.transcription import TRANSCRIPT_SUFFIX
+from duotape.transcript_text import TRANSCRIPT_SUFFIX
 
 RECENT_MEETINGS_LIMIT = 10
 # The character between a meeting folder's timestamp and its title slug.
