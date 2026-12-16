@@ -31,6 +31,8 @@ INTROSPECTION_XML = (
 # Long enough for a supervisor that is busy in a step of its own; the supervisor serves its events during its waits.
 DISCARD_CALL_TIMEOUT_MS = 15_000
 HANDLER_FAILED_ERROR = "io.github.zvibaratz.duotape.Error.Failed"
+HANDLER_FAILED_MESSAGE = "the supervisor could not handle the request"
+PYGOBJECT_MISSING_PROBLEM = "PyGObject is missing"
 
 
 class SessionControlError(RuntimeError):
@@ -103,7 +105,7 @@ def serve_session_control(on_discard: Callable[[str], str], *, bus_address: str 
             answer = on_discard(invocation_id)
         except Exception:  # noqa: BLE001 - the boundary of a callback that GLib would otherwise swallow silently
             LOGGER.exception("the discard request failed")
-            invocation.return_dbus_error(HANDLER_FAILED_ERROR, "the supervisor could not handle the request")
+            invocation.return_dbus_error(HANDLER_FAILED_ERROR, HANDLER_FAILED_MESSAGE)
             return
         invocation.return_value(glib.Variant("(s)", (answer,)))
 
@@ -152,7 +154,7 @@ def request_discard(invocation_id: str, *, bus_address: str | None = None) -> st
     """
     modules = load_gio()
     if modules is None:
-        raise SessionControlError("PyGObject is missing")
+        raise SessionControlError(PYGOBJECT_MISSING_PROBLEM)
     gio, glib = modules
     try:
         connection = connect(gio, bus_address)
