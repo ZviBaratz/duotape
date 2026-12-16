@@ -25,6 +25,9 @@ LISTENING_COPY_UNKNOWN_REASON = "the job could not be prepared"
 SESSION_LOG_HINT = f"see 'journalctl --user -u {SESSION_UNIT}'"
 # Path-free: an unexpected error's own text may name the meeting's files; the journal gets the traceback.
 LISTENING_COPY_UNEXPECTED_REASON = f"an unexpected error stopped it; {SESSION_LOG_HINT}"
+# The log line's template when a job's mark cannot be written; the mark's kind fills "%s".
+MARK_NOT_WRITTEN_TEMPLATE = "the %s mark could not be written; the job starts all the same"
+TRANSCRIPTION_NOT_STARTED_SUMMARY = "Transcription did not start"
 
 
 class SessionJobs:
@@ -80,7 +83,7 @@ class SessionJobs:
         touch_a_mark_without_costing_the_job(
             lambda: self._dependencies.mark_work_due(recording.parent, kind, mark),
             kind=kind,
-            failure_template="the %s mark could not be written; the job starts all the same",
+            failure_template=MARK_NOT_WRITTEN_TEMPLATE,
             logger=LOGGER,
         )
 
@@ -202,5 +205,5 @@ class SessionJobs:
         except (UnitError, OSError) as err:  # the unit refused to start, or its job file could not be written
             LOGGER.warning("the transcription did not start: %s", err)  # kept even when the notice cannot show
             self._dependencies.notifier.show(
-                "transcript", "Transcription did not start", str(err), urgency=Urgency.CRITICAL, icon=ICON_WARNING
+                "transcript", TRANSCRIPTION_NOT_STARTED_SUMMARY, str(err), urgency=Urgency.CRITICAL, icon=ICON_WARNING
             )

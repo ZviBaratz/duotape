@@ -25,6 +25,11 @@ STABLE_RENDER_LINK_GLOB = "*-render"
 RENDER_NODE_NUMBER_PATTERN = re.compile(r"(\d+)$")
 TEST_ENCODE_TIMEOUT_S = 10
 TEST_ENCODE_SOURCE = "testsrc=duration=0.1:size=640x360:rate=30"
+# How `setup-obs` and `doctor` describe the encoder a profile records with.
+SOFTWARE_ENCODER_DESCRIPTION = "software x264, as no GPU passed a test H.264 encode"
+DEFAULT_DEVICE_VAAPI_DESCRIPTION = (
+    "GPU H.264 (VAAPI on OBS's default device); run 'duotape setup-obs' again to test the GPUs"
+)
 
 RunCommand = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -117,9 +122,9 @@ def choose_video_encoder(
 def describe_encoder(choice: EncoderChoice) -> str:
     """Return which encoder a profile records with, and why, in words for ``setup-obs`` and ``doctor``."""
     if choice.encoder == SOFTWARE_ENCODER:
-        return "software x264, as no GPU passed a test H.264 encode"
+        return SOFTWARE_ENCODER_DESCRIPTION
     if choice.encoder != VAAPI_ENCODER:
         return f"{choice.encoder}, set in OBS"
     if choice.vaapi_device is None:
-        return "GPU H.264 (VAAPI on OBS's default device); run 'duotape setup-obs' again to test the GPUs"
+        return DEFAULT_DEVICE_VAAPI_DESCRIPTION
     return f"GPU H.264 (VAAPI on {choice.vaapi_device}), which passed a test encode"

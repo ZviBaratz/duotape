@@ -12,6 +12,7 @@ from pathlib import Path
 
 from duotape.audio_devices import ResolvedDevices
 from duotape.call_guard import SoftCapAutoStop, describe_unanswered_soft_cap
+from duotape.discard import KEEP_RECORDING_LABEL
 from duotape.session_state import describe_recording
 
 # "Recording" body lines.
@@ -25,11 +26,10 @@ FOLDER_NOT_PRIVATE_NOTE = (
 # Without a tray icon, the notification is the session's visible sign, and says how to stop.
 HOW_TO_STOP_NOTE = "Stop with the button here, your duotape key, or 'duotape stop'."
 
-# The call-end guard's prompts, which share their buttons.
+# The call-end guard's prompts, which share their buttons; the keep button's label is the discard question's.
 CALL_ENDED_PROMPT_SUMMARY = "The call seems over — still recording"
 SOFT_CAP_PROMPT_SUMMARY = "Still recording after a long time"
 STOP_NOW_LABEL = "Stop now"
-KEEP_RECORDING_LABEL = "Keep recording"
 # Shown under the prompt's key when nobody answered it in time, as the session stops.
 AUTO_STOP_SUMMARY = "Stopping the recording"
 AUTO_STOP_BODY = "Nobody answered."

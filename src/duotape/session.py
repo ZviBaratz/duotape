@@ -80,7 +80,13 @@ from duotape.session_dependencies import (
     SessionStartError,
     SessionTray,
 )
-from duotape.session_discard import SessionDiscard, SessionDiscardEnd, SessionForTheDiscard
+from duotape.session_discard import (
+    AUDIO_RECORDER_STOP_STEP,
+    VIDEO_STOP_STEP,
+    SessionDiscard,
+    SessionDiscardEnd,
+    SessionForTheDiscard,
+)
 from duotape.session_health import SessionHealth
 from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
 from duotape.session_notices import (
@@ -150,6 +156,16 @@ SAVING_BODY = "Finishing the recording files."
 VIDEO_STARTING_SUMMARY = "Starting the video…"
 # The longest a video start waits: closing the OBS an earlier session left open, then OBS getting ready.
 OBS_START_NOTICE_SECONDS = round(OBS_WINDOW_SETTLE_S + OBS_EXIT_TIMEOUT_S + OBS_READY_TIMEOUT_S)
+# Why a start ended without a recording, when a stop request came first.
+CANCELLED_BEFORE_RECORDING_REASON = "stopped before the recording began"
+CANCELLED_IN_RECORDER_FIRST_SECOND_REASON = "stopped in the audio recorder's first second"
+# Why a start failed when the audio recorder was gone at once and no stop had been requested.
+RECORDER_EXITED_AT_ONCE_FAILURE = "the audio recorder exited at once"
+# The stop steps only a stop that keeps the recording runs, as the log and the last notification name them.
+AUDIO_FILE_STOP_STEP = "the audio file"
+FILE_PERMISSIONS_STOP_STEP = "the files' permissions"
+# A line of the stop's problem list, when the audio recorder did not exit in time and had to be killed.
+RECORDER_KILLED_PROBLEM = "The audio recorder had to be killed; the end of the audio may be missing."
 
 
 class SessionSupervisor:
@@ -370,7 +386,7 @@ class SessionSupervisor:
         """
         if self._is_stop_requested:
             self._remove_folder_if_empty()
-            raise SessionCancelledError("stopped before the recording began")
+            raise SessionCancelledError(CANCELLED_BEFORE_RECORDING_REASON)
 
     def _raise_if_stopped_while_the_recorder_settled(self, folder: Path) -> None:
         """End the start when a stop request arrived in ffmpeg's first second: that is not yet a recording.
@@ -397,7 +413,7 @@ class SessionSupervisor:
         except OSError as err:
             LOGGER.warning("could not delete the cancelled recording in %s: %s", folder, err)
         self._remove_folder_if_empty()
-        raise SessionCancelledError("stopped in the audio recorder's first second")
+        raise SessionCancelledError(CANCELLED_IN_RECORDER_FIRST_SECOND_REASON)
 
     def _create_folder(self) -> Path:
         try:
@@ -489,9 +505,10 @@ class SessionSupervisor:
         # Under systemd a stop signal reaches ffmpeg as well, so after a stop request its exit is the stop working.
         if recorder.is_alive() or self._is_stop_requested:
             return
-        failure = "the audio recorder exited at once"
         log_tail = recorder.log_tail()
-        raise SessionStartError(f"{failure}: {log_tail}" if log_tail else failure)
+        if log_tail:
+            raise SessionStartError(f"{RECORDER_EXITED_AT_ONCE_FAILURE}: {log_tail}")
+        raise SessionStartError(RECORDER_EXITED_AT_ONCE_FAILURE)
 
     def _show_tray(self) -> None:
         """Make and show the tray icon, the recording's visible sign, with its first status line.
@@ -1107,10 +1124,10 @@ class SessionSupervisor:
             return
         self._carry_active_warnings_into_the_end_state()
         self._show_the_stopping_state()
-        self._run_stop_step("the video", self._stop_video)
-        self._run_stop_step("the audio recorder", self._stop_audio)
-        audio_file = self._run_stop_step("the audio file", self._check_audio_file)
-        self._run_stop_step("the files' permissions", self._make_files_private)
+        self._run_stop_step(VIDEO_STOP_STEP, self._stop_video)
+        self._run_stop_step(AUDIO_RECORDER_STOP_STEP, self._stop_audio)
+        audio_file = self._run_stop_step(AUDIO_FILE_STOP_STEP, self._check_audio_file)
+        self._run_stop_step(FILE_PERMISSIONS_STOP_STEP, self._make_files_private)
         transcript_source = audio_file or self._video_file
         should_transcribe, transcript_note = self._decide_transcription(transcript_source)
         saved_notice = self._announce_end_state(audio_file, transcript_note)
@@ -1318,7 +1335,7 @@ class SessionSupervisor:
             return
         exit_code = self._end_the_recorder()
         if exit_code is None:
-            self._stop_problems.append("The audio recorder had to be killed; the end of the audio may be missing.")
+            self._stop_problems.append(RECORDER_KILLED_PROBLEM)
         elif exit_code not in CLEAN_EXIT_CODES:
             LOGGER.warning("the audio recorder exited with %s", exit_code)
             self._stop_problems.append(

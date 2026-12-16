@@ -33,6 +33,10 @@ DESKTOP_ENTRY_FILE_NAME = "duotape.desktop"
 DESKTOP_DATABASE_TOOL = "update-desktop-database"
 # The GNOME helper is run through its interpreter: an installed package need not keep a data file's executable bit.
 SHELL_PROGRAM = "bash"
+# What the install report's config line says of the config file, after its path.
+NEW_CONFIG_NOTE = "new; it works as it is with the README's whisper.cpp steps"
+KEPT_CONFIG_NOTE = "kept as it is"
+LANGUAGES_CHANGED_HINT = "After changing [launcher] languages, run duotape install-desktop again."
 NEXT_STEPS = """
 Next:
   duotape doctor                  check devices, OBS, the transcriber and the tray
@@ -128,11 +132,11 @@ def install_desktop(launcher: Path) -> None:
     _copy_icons(folders)
     _write_entry(folders, entry_text)
     refresh_desktop_database(folders.applications_dir)
-    config_note = "new; it works as it is with the README's whisper.cpp steps" if is_config_new else "kept as it is"
+    config_note = NEW_CONFIG_NOTE if is_config_new else KEPT_CONFIG_NOTE
     print(f"launcher entry: {folders.desktop_entry} (runs {launcher})")
     print(f"icons:          {folders.icons_dir}")
     print(f"config:         {config_path} ({config_note})")
-    print("After changing [launcher] languages, run duotape install-desktop again.")
+    print(LANGUAGES_CHANGED_HINT)
     print(NEXT_STEPS)
 
 

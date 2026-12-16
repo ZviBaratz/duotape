@@ -10,6 +10,7 @@ from duotape.fs_utils import ensure_private_dir
 
 RUNTIME_SUBDIR_NAME = "duotape"
 OBS_SUBDIR_NAME = "obs"
+NO_RUNTIME_DIR_PROBLEM = "XDG_RUNTIME_DIR is not set; duotape needs a desktop login session"
 
 
 class RuntimeDirError(RuntimeError):
@@ -107,7 +108,7 @@ def runtime_paths() -> RuntimePaths:
     """
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime_dir:
-        raise RuntimeDirError("XDG_RUNTIME_DIR is not set; duotape needs a desktop login session")
+        raise RuntimeDirError(NO_RUNTIME_DIR_PROBLEM)
     paths = RuntimePaths(Path(runtime_dir) / RUNTIME_SUBDIR_NAME)
     ensure_private_dir(paths.root)
     ensure_private_dir(paths.obs_dir)

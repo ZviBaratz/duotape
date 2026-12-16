@@ -40,6 +40,11 @@ NEVER_STARTED_MESSAGE = (
     "it); after setup, that wizard would open during a meeting and could change the Meeting profile"
 )
 OBS_RUNNING_MESSAGE = "error: close OBS first, then run this again"
+# What is wrong with the folder the Meeting profile saves to, after its path.
+NOT_A_FOLDER_STATE = "is not a folder"
+MISSING_FOLDER_STATE = "does not exist"
+# The video hint's second sentence, after how to make video the default.
+ONE_VIDEO_RECORDING_HINT = "For one recording: duotape start --video"
 FILENAME_PATTERN = "%CCYY-%MM-%DD_%hh-%mm-%ss_duotape-obs"
 RECORDING_FORMAT = "hybrid_mp4"
 FRAMES_PER_SECOND = 30
@@ -208,7 +213,7 @@ def obs_recordings_dir_problem(config_dir: Path, settings: Settings) -> str | No
     # os.path rather than Path: a folder that cannot be looked at (a permission error) reads as absent, not a crash.
     if os.path.isdir(obs_recordings_dir):
         return None
-    what_is_wrong = "is not a folder" if os.path.exists(obs_recordings_dir) else "does not exist"
+    what_is_wrong = NOT_A_FOLDER_STATE if os.path.exists(obs_recordings_dir) else MISSING_FOLDER_STATE
     return f"OBS saves its recordings to {obs_recordings_dir}, which {what_is_wrong} — run 'duotape setup-obs' again"
 
 
@@ -272,8 +277,7 @@ def video_default_hint(settings: Settings, config_path: Path) -> str | None:
     if settings.default_mode != AUDIO_MODE:
         return None
     make_default = f'To record video every time, set mode = "video" under [recording] in {config_path}.'
-    for_one_recording = "For one recording: duotape start --video"
-    return f"{make_default} {for_one_recording}"
+    return f"{make_default} {ONE_VIDEO_RECORDING_HINT}"
 
 
 def run_setup(

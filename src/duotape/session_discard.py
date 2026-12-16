@@ -45,6 +45,9 @@ from duotape.session_state import (
 )
 
 DISCARD_QUESTION_NOTIFICATION_KEY = "discard-question"
+# The stop steps a discard shares with a stop that keeps the recording, as the log and the last notification name them.
+VIDEO_STOP_STEP = "the video"
+AUDIO_RECORDER_STOP_STEP = "the audio recorder"
 StopStepResult = TypeVar("StopStepResult")
 
 
@@ -338,10 +341,10 @@ class SessionDiscardEnd:
         self._close_health_warnings()
         self._show_the_stopping_state()
         stop_the_video = partial(self._stop_the_discards_video, started_at)
-        video_to_discard = self._run_stop_step("the video", stop_the_video) or VideoToDiscard()
+        video_to_discard = self._run_stop_step(VIDEO_STOP_STEP, stop_the_video) or VideoToDiscard()
         moved_items: list[str] = []
         if self._read_session().has_the_recorder_started:
-            self._run_stop_step("the audio recorder", self._end_the_recorder)
+            self._run_stop_step(AUDIO_RECORDER_STOP_STEP, self._end_the_recorder)
             folder = self._read_session().folder
             if folder is not None:
                 # Looked for before the deletion, which leaves nothing at the old paths either; and only once the

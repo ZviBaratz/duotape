@@ -34,6 +34,8 @@ LOGGER = logging.getLogger("duotape.catch_up")
 # The hidden command the catch-up's unit runs.
 CATCH_UP_COMMAND = "_catch-up"
 CATCH_UP_DESCRIPTION = "duotape catch-up"
+# Ends the log line when the catch-up's unit already runs.
+CATCH_UP_ALREADY_RUNNING_NOTE = "it does the work"
 
 
 def catch_up_command(launcher: Path) -> list[str]:
@@ -102,5 +104,5 @@ def start_catch_up_unit(
         start_unit=start_unit,
         is_unit_loaded=is_unit_loaded,
         logger=LOGGER,
-        already_running_note="it does the work",
+        already_running_note=CATCH_UP_ALREADY_RUNNING_NOTE,
     )

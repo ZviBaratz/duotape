@@ -49,6 +49,7 @@ GENERAL_SECTION = "General"
 FIRST_RUN_KEY = "FirstRun"
 LAST_VERSION_KEY = "LastVersion"
 OBS_TRUE = "true"
+OBS_NOT_INSTALLED_PROBLEM = "OBS Studio is not installed"
 
 ObsVersion = tuple[int, int, int]
 RunCommand = Callable[..., subprocess.CompletedProcess[str]]
@@ -186,7 +187,7 @@ def installation_problem(
         sandbox = find_sandboxed()
         if sandbox is not None:
             return f"OBS Studio from {sandbox} is not supported: install your distribution's OBS package"
-        return "OBS Studio is not installed"
+        return OBS_NOT_INSTALLED_PROBLEM
     version = read_version()
     if version is not None and version[:2] < MINIMUM_OBS_VERSION:
         installed_version = format_obs_version(version)

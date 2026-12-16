@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from duotape.session_bus import DBUS_PROPERTIES_INTERFACE, connect, load_gio
-from duotape.systemd_units import SESSION_UNIT, TRANSCRIBE_UNIT_PREFIX
+from duotape.systemd_units import ACTIVATING_STATE, SESSION_UNIT, TRANSCRIBE_UNIT_PREFIX
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ SESSION_STATE_RECHECK_S = 30
 # What ``start`` returns when systemd did not answer: a state that keeps the resident hidden until the first good read
 # or signal, or until ``UNKNOWN_READS_BEFORE_INACTIVE`` rechecks in a row got no answer (then ``inactive``). A resident
 # that showed on a read that merely timed out could sit beside the recording's own icon.
-STATE_WHEN_UNKNOWN_AT_START = "activating"
+STATE_WHEN_UNKNOWN_AT_START = ACTIVATING_STATE
 # What an unanswered state does to the resident, which hides while the session runs: after this many rechecks in a row
 # that got no answer (a manager away while it re-executes counts as none), the watch gives up waiting and reports
 # ``inactive`` (with a warning). An answer between them, from a read or a signal that carries the state, ends the row.

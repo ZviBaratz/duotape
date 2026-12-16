@@ -32,6 +32,7 @@ STREAM_MEDIA_CLASSES = (CAPTURE_STREAM_CLASS, PLAYBACK_STREAM_CLASS)
 AUDIO_DEVICE_CLASS = "Audio/Device"
 BLUETOOTH_API = "bluez5"
 PW_DUMP_TIMEOUT_S = 10
+PW_DUMP_NOT_INSTALLED_PROBLEM = "pw-dump is not installed"
 
 
 class PipeWireError(RuntimeError):
@@ -354,7 +355,7 @@ def read_graph() -> PipeWireGraph:
     try:
         dump = subprocess.run(["pw-dump"], capture_output=True, text=True, check=True, timeout=PW_DUMP_TIMEOUT_S)
     except FileNotFoundError as err:
-        raise PipeWireError("pw-dump is not installed") from err
+        raise PipeWireError(PW_DUMP_NOT_INSTALLED_PROBLEM) from err
     except subprocess.CalledProcessError as err:
         raise PipeWireError(f"pw-dump failed: {err.stderr.strip()}") from err
     except subprocess.TimeoutExpired as err:

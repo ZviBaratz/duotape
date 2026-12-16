@@ -35,6 +35,14 @@ from duotape.systemd_units import ACTIVE_STATE, SESSION_UNIT, UnitError, session
 from duotape.tray_command import start_resident_if_absent
 
 ALREADY_RECORDING_MESSAGE = "already recording; stop it with your duotape key or 'duotape stop'"
+# The notification `duotape start` shows when a recording runs already.
+ALREADY_RECORDING_SUMMARY = "Already recording"
+ALREADY_RECORDING_BODY = "Stop it with your duotape key or 'duotape stop'."
+# The notification shown while the session unit is starting or saving, so the command does nothing.
+BUSY_SUMMARY = "duotape is still starting or saving"
+BUSY_BODY = "Try again in a moment."
+# What `duotape stop` prints when nothing is being recorded.
+STOP_NOT_RECORDING_MESSAGE = "duotape: not recording"
 
 
 def _requested_mode(arguments: argparse.Namespace, settings: Settings) -> str:
@@ -84,7 +92,7 @@ def _start_session(arguments: argparse.Namespace, dependencies: CliDependencies,
 
 
 def _notify_busy(dependencies: CliDependencies) -> None:
-    dependencies.notify("duotape is still starting or saving", "Try again in a moment.")
+    dependencies.notify(BUSY_SUMMARY, BUSY_BODY)
 
 
 def _say_why_nothing_was_done(message: str) -> None:
@@ -120,7 +128,7 @@ def command_start(arguments: argparse.Namespace, dependencies: CliDependencies) 
     with toggle_lock(dependencies.paths.toggle_lock_file):
         state = dependencies.unit_state(SESSION_UNIT)
         if state == ACTIVE_STATE:
-            dependencies.notify("Already recording", "Stop it with your duotape key or 'duotape stop'.")
+            dependencies.notify(ALREADY_RECORDING_SUMMARY, ALREADY_RECORDING_BODY)
             _say_why_nothing_was_done(ALREADY_RECORDING_MESSAGE)
             return 1
         if state in TRANSITIONAL_STATES:
@@ -150,7 +158,7 @@ def command_stop(arguments: argparse.Namespace, dependencies: CliDependencies) -
         print(f"duotape: already stopping; {still_working_verb} the recording")
         return _wait_and_report_the_save(dependencies, still_working_verb) if arguments.wait else 0
     if state not in (ACTIVE_STATE, STARTING_STATE):
-        print("duotape: not recording")
+        print(STOP_NOT_RECORDING_MESSAGE)
         return 0
     if arguments.no_transcribe:
         request_stop_without_transcription(dependencies.paths)

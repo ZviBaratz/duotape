@@ -35,6 +35,7 @@ LOG_TAIL_LINES = 5
 # Characters with a meaning in a filter option value (level 1) and in a filtergraph description (level 2).
 OPTION_VALUE_SPECIAL_CHARACTERS = "\\':"
 FILTERGRAPH_SPECIAL_CHARACTERS = "\\'[],;"
+FFMPEG_NOT_INSTALLED_PROBLEM = "ffmpeg is not installed"
 
 
 class AudioRecorderError(RuntimeError):
@@ -154,7 +155,7 @@ class AudioRecorder:
                     pass_fds=(output_descriptor,),
                 )
         except FileNotFoundError as err:
-            raise AudioRecorderError("ffmpeg is not installed") from err
+            raise AudioRecorderError(FFMPEG_NOT_INSTALLED_PROBLEM) from err
         except OSError as err:
             raise AudioRecorderError(f"could not start ffmpeg: {err}") from err
 

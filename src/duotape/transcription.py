@@ -68,6 +68,8 @@ WHISPER_STOPPED_MESSAGE_FORMAT = (
 WHISPER_EXITED_LOG_FORMAT = "whisper.cpp exited with status %d after %.0f s on %.0f s of audio (time limit: %s)"
 WHISPER_STOPPED_LOG_FORMAT = "whisper.cpp was stopped after %.0f s on %.0f s of audio, at its time limit of %.0f s"
 NO_TIME_LIMIT_LOG_TEXT = "none"
+# The progress line shown once every track is transcribed.
+WRITING_TRANSCRIPT_PROGRESS = "writing the transcript…"
 # Fill timestamp gaps with silence and start at 0, so both tracks share one timeline even after a dropout.
 GAP_PRESERVING_RESAMPLE = "aresample=async=1:first_pts=0"
 STEREO_FAR_SIDE_FILTER = "pan=mono|c0=c0"
@@ -451,7 +453,7 @@ def transcribe_recording(
                 audio_duration_s=audio_duration_s, time_limit_s=time_limit_s,
             )  # fmt: skip
             all_segments.extend(read_whisper_segments(json_path, track.label))
-    report_progress("writing the transcript…")
+    report_progress(WRITING_TRANSCRIPT_PROGRESS)
     marked_segments = mark_speaker_bleed(all_segments, settings.my_label, settings.their_label)
     turns = join_turns(marked_segments)
     transcript_path = output_path or default_transcript_path(recording)

@@ -40,6 +40,9 @@ LOGGER = logging.getLogger(__name__)
 JOB_FILE_PREFIX = "transcription-job-"
 RECORDING_KEY = "recording"
 LANGUAGE_KEY = "language"
+TRANSCRIPTION_DESCRIPTION = "duotape local transcription"
+# Ends the log line when the recording's transcription unit already runs.
+TRANSCRIPTION_ALREADY_RUNNING_NOTE = "the recording is not transcribed twice"
 
 
 # The transcription unit's job file raises the shared error, under the name its callers know.
@@ -138,10 +141,10 @@ def launch_transcription_unit(
         transcribe_command,
         properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
         environment=environment,
-        description="duotape local transcription",
+        description=TRANSCRIPTION_DESCRIPTION,
         start_unit=start_unit,
         is_unit_loaded=is_unit_loaded,
         logger=LOGGER,
-        already_running_note="the recording is not transcribed twice",
+        already_running_note=TRANSCRIPTION_ALREADY_RUNNING_NOTE,
         job_file=job_file,
     )

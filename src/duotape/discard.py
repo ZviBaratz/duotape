@@ -22,7 +22,8 @@ LOGGER = logging.getLogger(__name__)
 DISCARD_QUESTION_SUMMARY = "Discard this recording?"
 KEEP_RECORDING_ACTION = "keep"
 DISCARD_ACTION = "discard"
-# The question's buttons. The tray menu's "Discard recording…" (``tray_menu.DISCARD_LABEL``) is another string.
+# The question's buttons. The tray menu's "Discard recording…" (``tray_menu.DISCARD_LABEL``) is another string. The
+# call-end guard's prompts (``session_notices``) share the keep button's label.
 KEEP_RECORDING_LABEL = "Keep recording"
 DISCARD_BUTTON_LABEL = "Discard"
 # Keep first, and no "default" action: a click on the question's body keeps recording.
@@ -41,6 +42,9 @@ CRASHED_DISCARD_NOTE = "duotape stopped in the middle of the discard."
 LINKED_FOLDER_REASON = "its folder is a link to another place"
 MOVED_DURING_RECORDING_REASON = "it was moved or renamed during the recording"
 QUESTION_TAIL = "This cannot be undone."
+# What the question says will be deleted.
+AUDIO_AND_VIDEO_CONTENTS = "the audio and the screen video"
+AUDIO_ONLY_CONTENTS = "the audio"
 
 # The supervisor's answers to a discard asked for over D-Bus (``duotape discard``).
 DISCARDING_ANSWER = "discarding"
@@ -125,7 +129,7 @@ def discard_question_body(started_at: str, has_video: bool) -> str:
     """
     clock_time = clock_time_of(started_at)
     since = f" since {clock_time}" if clock_time else ""
-    contents = "the audio and the screen video" if has_video else "the audio"
+    contents = AUDIO_AND_VIDEO_CONTENTS if has_video else AUDIO_ONLY_CONTENTS
     return f"Everything recorded{since} will be deleted: {contents}. {QUESTION_TAIL}"
 
 

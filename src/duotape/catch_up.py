@@ -62,6 +62,7 @@ from duotape.systemd_units import (
     ACTIVE_STATE,
     DEACTIVATING_STATE,
     LISTENING_COPY_UNIT_PREFIX,
+    RELOADING_STATE,
     SESSION_STOP_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
     UnitError,
@@ -91,7 +92,7 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 # The session unit's states while a recording starts or runs: the catch-up then does nothing.
-RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, "reloading"})
+RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, RELOADING_STATE})
 # The session unit's state while a save (or a discard) ends: the catch-up waits for the unit to end.
 SAVING_STATE = DEACTIVATING_STATE
 # A save's unit ends after its stop sequence, which systemd gives SESSION_STOP_TIMEOUT_S, and after its after-session
@@ -106,6 +107,12 @@ JOB_UNIT_PREFIXES: Mapping[DueKind, str] = {
     DueKind.TRANSCRIPT: TRANSCRIBE_UNIT_PREFIX,
     DueKind.LISTENING_COPY: LISTENING_COPY_UNIT_PREFIX,
 }
+# Why a mark is left or dropped, for the catch-up's log line.
+JOB_RUNS_REASON = "its job runs"
+RECORDING_GONE_REASON = "its recording is gone, or is not a regular file"
+OUTPUT_PRESENT_REASON = "its output is there already"
+TRANSCRIPTION_OFF_REASON = "transcription is turned off"
+TRANSCRIBER_NOT_SET_UP_REASON = "whisper.cpp is not set up for its language"
 
 
 @dataclass
@@ -422,14 +429,14 @@ def decide_due_work(
     if isinstance(reading, UnknownVersion):
         return LeaveMark(f"a newer duotape wrote it (version {reading.version})")
     if is_job_running(kind, folder):
-        return LeaveMark("its job runs")
+        return LeaveMark(JOB_RUNS_REASON)
     if isinstance(reading, InvalidMark):
         return DropMark(f"the mark cannot be used: {reading.reason}")
     recording = due_recording(folder, reading)
     if recording is None:
-        return DropMark("its recording is gone, or is not a regular file")
+        return DropMark(RECORDING_GONE_REASON)
     if os.path.lexists(_output_of(kind, recording)):
-        return DropMark("its output is there already")
+        return DropMark(OUTPUT_PRESENT_REASON)
     if reading.attempts >= MAX_JOB_ATTEMPTS:
         return DropMark(f"its job began {reading.attempts} times without finishing")
     if kind is DueKind.LISTENING_COPY:
@@ -457,9 +464,9 @@ def _decide_transcript(
         Whether whisper.cpp and the model for a language are in place.
     """
     if not settings.transcribe_after_stop:
-        return DropMark("transcription is turned off")
+        return DropMark(TRANSCRIPTION_OFF_REASON)
     if language is None or not is_transcriber_ready(settings, language):
-        return DropMark("whisper.cpp is not set up for its language")
+        return DropMark(TRANSCRIBER_NOT_SET_UP_REASON)
     return LaunchTranscript(recording, language)
 
 

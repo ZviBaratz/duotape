@@ -17,6 +17,18 @@ TRACK_STALLED_AFTER_S = 15
 OTHER_TRACK_GROWTHS_TO_NAME_A_STALL = 3
 ROUTING_CHECK_AFTER_S = 120
 MISSING_DEVICE_SUMMARY = "Recording device disconnected"
+# The other warnings' fixed words; a body that names a device is built where the devices are known.
+AUDIO_RECORDER_STOPPED_SUMMARY = "Audio recorder stopped"
+AUDIO_RECORDER_STOPPED_BODY = (
+    "The separate-track audio is no longer being recorded. Stop and start again if the call goes on."
+)
+MIC_SILENT_SUMMARY = "Your microphone seems dead"
+MIC_TRACK_STALLED_SUMMARY = "Your microphone track has stopped"
+FAR_SIDE_TRACK_STALLED_SUMMARY = "The other side's track has stopped"
+BOTH_TRACKS_STALLED_SUMMARY = "No audio is arriving"
+CALL_NOT_ROUTED_SUMMARY = "Is the call using this speaker?"
+VIDEO_STOPPED_SUMMARY = "Video recording stopped"
+VIDEO_STOPPED_BODY = "OBS is no longer recording; the audio recording continues."
 
 
 class HealthWarning(StrEnum):
@@ -177,8 +189,8 @@ def describe_warning(warning: HealthWarning, devices: DeviceDescriptions) -> tup
     disappeared_devices = microphone if microphone == speaker else f"{microphone} and {speaker}"
     descriptions = {
         HealthWarning.AUDIO_RECORDER_STOPPED: (
-            "Audio recorder stopped",
-            "The separate-track audio is no longer being recorded. Stop and start again if the call goes on.",
+            AUDIO_RECORDER_STOPPED_SUMMARY,
+            AUDIO_RECORDER_STOPPED_BODY,
         ),
         HealthWarning.MICROPHONE_MISSING: (
             MISSING_DEVICE_SUMMARY,
@@ -193,33 +205,33 @@ def describe_warning(warning: HealthWarning, devices: DeviceDescriptions) -> tup
             f"{disappeared_devices} disappeared; both tracks may now come from other devices.",
         ),
         HealthWarning.MIC_SILENT: (
-            "Your microphone seems dead",
+            MIC_SILENT_SUMMARY,
             f"The track from {microphone} has carried no sound at all for {MIC_SILENT_AFTER_S} seconds. "
             "It may be muted, or a Bluetooth headset may have dropped its link.",
         ),
         HealthWarning.MIC_TRACK_STALLED: (
-            "Your microphone track has stopped",
+            MIC_TRACK_STALLED_SUMMARY,
             f"No audio has arrived from {microphone} for {TRACK_STALLED_AFTER_S} seconds, so you are not being "
             "recorded. Stop and start again if the call goes on.",
         ),
         HealthWarning.FAR_SIDE_TRACK_STALLED: (
-            "The other side's track has stopped",
+            FAR_SIDE_TRACK_STALLED_SUMMARY,
             f"No audio has arrived from {speaker} for {TRACK_STALLED_AFTER_S} seconds, so the other "
             "side is not being recorded. Stop and start again if the call goes on.",
         ),
         HealthWarning.BOTH_TRACKS_STALLED: (
-            "No audio is arriving",
+            BOTH_TRACKS_STALLED_SUMMARY,
             f"Neither {microphone} nor {speaker} has delivered audio for {TRACK_STALLED_AFTER_S} "
             "seconds. One of them has stopped, which holds up both tracks. Stop and start again if the call goes on.",
         ),
         HealthWarning.CALL_NOT_ROUTED: (
-            "Is the call using this speaker?",
+            CALL_NOT_ROUTED_SUMMARY,
             f"Nothing is playing into {speaker}, so the other side is not being recorded. "
             "Set the call's speaker to it.",
         ),
         HealthWarning.VIDEO_STOPPED: (
-            "Video recording stopped",
-            "OBS is no longer recording; the audio recording continues.",
+            VIDEO_STOPPED_SUMMARY,
+            VIDEO_STOPPED_BODY,
         ),
     }
     return descriptions[warning]

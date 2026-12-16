@@ -16,11 +16,16 @@ from duotape.tool_versions import read_systemd_version, too_old_systemd_message
 
 LOGGER = logging.getLogger(__name__)
 SESSION_UNIT = "duotape-session"
+# The ActiveState values systemd reports for a unit that is not inactive or failed.
+ACTIVE_STATE = "active"
+ACTIVATING_STATE = "activating"
+DEACTIVATING_STATE = "deactivating"
+RELOADING_STATE = "reloading"
 # The ActiveState values of the session unit that mean a session owns the tray: the resident stays hidden meanwhile.
-SESSION_PRESENT_STATES = ("activating", "active", "deactivating")
+SESSION_PRESENT_STATES = (ACTIVATING_STATE, ACTIVE_STATE, DEACTIVATING_STATE)
 # The resident's unit, and the ActiveState values that mean the resident is running (or on its way up).
 TRAY_UNIT = "duotape-tray"
-RESIDENT_RUNNING_STATES = ("activating", "active", "reloading")
+RESIDENT_RUNNING_STATES = (ACTIVATING_STATE, ACTIVE_STATE, RELOADING_STATE)
 # The systemd target that is active for as long as the desktop session is; units that end with the login are part of it.
 GRAPHICAL_SESSION_TARGET = "graphical-session.target"
 # Crash restarts; a Quit and "no tray" exit cleanly and are not restarted.
@@ -67,9 +72,6 @@ MANAGER_STATE_TIMEOUT_S = 3
 # Every unit creates its files owner-only. A unit's first process is started by the systemd user manager, so it does
 # not inherit the umask duotape sets for itself; OBS, which is not duotape's code, relies on this property alone.
 PRIVATE_UMASK_PROPERTY = "UMask=0077"
-ACTIVE_STATE = "active"
-ACTIVATING_STATE = "activating"
-DEACTIVATING_STATE = "deactivating"
 LOADED_STATE = "loaded"
 # The LoadState systemd reports for a unit it does not hold: never started, or unloaded once nothing ran in it.
 NOT_FOUND_STATE = "not-found"

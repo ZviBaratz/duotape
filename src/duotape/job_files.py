@@ -20,6 +20,9 @@ __all__ = ["JobFileError", "discard_private_job", "take_private_job", "write_pri
 
 LOGGER = logging.getLogger(__name__)
 JOB_FILE_SUFFIX = ".json"
+# Why a job file cannot be used.
+NOT_A_JOB_PROBLEM = "the job file does not hold a job"
+INCOMPLETE_JOB_PROBLEM = "the job file is incomplete"
 
 
 class JobFileError(RuntimeError):
@@ -113,11 +116,11 @@ def take_private_job(job_file: Path, required_keys: Sequence[str]) -> dict[str, 
     except ValueError as err:
         raise JobFileError(f"the job file is incomplete: {err}") from err
     if not isinstance(job_fields, dict):
-        raise JobFileError("the job file does not hold a job")
+        raise JobFileError(NOT_A_JOB_PROBLEM)
     missing_keys = [key for key in required_keys if key not in job_fields]
     if missing_keys:
         raise JobFileError(f'the job file has no "{missing_keys[0]}"')
     taken_fields = {key: job_fields[key] for key in required_keys}
     if not all(isinstance(value, str) for value in taken_fields.values()):
-        raise JobFileError("the job file is incomplete")
+        raise JobFileError(INCOMPLETE_JOB_PROBLEM)
     return taken_fields

@@ -40,6 +40,7 @@ OPEN_TRANSCRIPT_ITEM_OFFSET = 3
 OPEN_MEETING_FOLDER_ITEM_OFFSET = 4
 # The label of the stop that keeps the recording, on the menu item and on every notification button that stops.
 STOP_AND_SAVE_LABEL = "Stop and save"
+STOP_WITHOUT_TRANSCRIPT_LABEL = "Stop without transcript"
 OPEN_FOLDER_LABEL = "Open this meeting's folder"
 DISCARD_LABEL = "Discard recording…"
 OPEN_LAST_RECORDING_LABEL = "Open the last recording"
@@ -180,7 +181,7 @@ def recording_menu(status_line: str, warning_lines: Sequence[str] = (), *, can_d
         *warning_items,
         MenuItem(STATUS_SEPARATOR_ITEM_ID, "", item_type=SEPARATOR_ITEM_TYPE),
         MenuItem(STOP_AND_SAVE_ITEM_ID, STOP_AND_SAVE_LABEL),
-        MenuItem(STOP_WITHOUT_TRANSCRIPT_ITEM_ID, "Stop without transcript"),
+        MenuItem(STOP_WITHOUT_TRANSCRIPT_ITEM_ID, STOP_WITHOUT_TRANSCRIPT_LABEL),
         MenuItem(FOLDER_SEPARATOR_ITEM_ID, "", item_type=SEPARATOR_ITEM_TYPE),
         MenuItem(OPEN_FOLDER_ITEM_ID, OPEN_FOLDER_LABEL),
         *discard_items,

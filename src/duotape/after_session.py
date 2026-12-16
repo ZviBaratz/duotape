@@ -49,6 +49,8 @@ from duotape.systemd_units import SESSION_UNIT
 UNCLEAN_PHASES = (SessionPhase.STARTING, SessionPhase.RECORDING, SessionPhase.STOPPING)
 SERVICE_RESULT_ENV_VAR = "SERVICE_RESULT"
 STOPPED_ON_REQUEST_SERVICE_RESULT = "success"
+# The summary of the notice shown when the session's unit ended before it saved cleanly.
+UNCLEAN_END_SUMMARY = "Recording stopped unexpectedly"
 
 
 def run_after_session(
@@ -260,7 +262,7 @@ def _report_unclean_end(
         body = f"duotape exited before saving cleanly. What was recorded is in {folder}."
         if collected_video.left_file is not None:
             body += f" The screen video is still at {collected_video.left_file}."
-        notify("Recording stopped unexpectedly", body, Urgency.CRITICAL, icon=ICON_WARNING)
+        notify(UNCLEAN_END_SUMMARY, body, Urgency.CRITICAL, icon=ICON_WARNING)
     elif phase is SessionPhase.CANCELLED:
         notify(CANCELLED_SUMMARY, CANCELLED_BODY, icon=ICON_IDLE)
     else:
