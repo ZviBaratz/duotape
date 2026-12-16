@@ -56,6 +56,7 @@ HOST_REGISTERED_SIGNAL = "StatusNotifierHostRegistered"
 REGISTER_RETRY_INTERVAL_S = 5.0
 REGISTER_RETRY_LIMIT = 6
 INVALID_ARGS_ERROR = "org.freedesktop.DBus.Error.InvalidArgs"
+UNKNOWN_METHOD_ERROR = "org.freedesktop.DBus.Error.UnknownMethod"
 
 INTROSPECTION_XML = f"""
 <node>
@@ -562,41 +563,20 @@ class TrayIcon:
             # Activate, SecondaryActivate and Scroll are deliberate no-ops: ItemIsMenu makes the host open the menu.
             invocation.return_value(None)
             return
-        if method_name == "GetLayout":
-            self._return_layout(parameters, invocation)
-        elif method_name == "GetGroupProperties":
-            # The ids may be at any depth; none asked means every item (the root aside).
-            requested_ids = set(parameters.unpack()[0])
-            group = [
-                (node_id, _properties_variant_dict(properties))
-                for node_id, properties, _children in menu_nodes(self._menu)
-                if not requested_ids or node_id in requested_ids
-            ]
-            invocation.return_value(GLib.Variant("(a(ia{sv}))", (group,)))
-        elif method_name == "GetProperty":
-            item_id, property_name = parameters.unpack()
-            properties = next((props for node_id, props, _ in menu_nodes(self._menu) if node_id == item_id), {})
-            invocation.return_value(GLib.Variant("(v)", (_to_variant(properties.get(property_name, "")),)))
-        elif method_name == "Event":
-            item_id, event_id, _data, _timestamp = parameters.unpack()
-            invocation.return_value(None)
-            if event_id == CLICKED_EVENT:
-                GLib.idle_add(self._dispatch_click, item_id)
-        elif method_name == "EventGroup":
-            for item_id, event_id, _data, _timestamp in parameters.unpack()[0]:
-                if event_id == CLICKED_EVENT:
-                    GLib.idle_add(self._dispatch_click, item_id)
-            invocation.return_value(GLib.Variant("(ai)", ([],)))
-        elif method_name == "AboutToShow":
-            (item_id,) = parameters.unpack()
-            is_update_needed = item_id == ROOT_MENU_ID and self._refresh_root_menu()
-            invocation.return_value(GLib.Variant("(b)", (is_update_needed,)))
-        elif method_name == "AboutToShowGroup":
-            (item_ids,) = parameters.unpack()
-            updates_needed = [ROOT_MENU_ID] if ROOT_MENU_ID in item_ids and self._refresh_root_menu() else []
-            invocation.return_value(GLib.Variant("(aiai)", (updates_needed, [])))
-        else:
-            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method_name)
+        menu_method_handlers: dict[str, Callable[[GLib.Variant, Gio.DBusMethodInvocation], None]] = {
+            "GetLayout": self._return_layout,
+            "GetGroupProperties": self._return_group_properties,
+            "GetProperty": self._return_property,
+            "Event": self._handle_event,
+            "EventGroup": self._handle_event_group,
+            "AboutToShow": self._return_about_to_show,
+            "AboutToShowGroup": self._return_about_to_show_group,
+        }
+        handler = menu_method_handlers.get(method_name)
+        if handler is None:
+            invocation.return_dbus_error(UNKNOWN_METHOD_ERROR, method_name)
+            return
+        handler(parameters, invocation)
 
     def _return_layout(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
         """Answer ``GetLayout``: the subtree under ``parentId``, cut to ``recursionDepth`` levels below it.
@@ -613,6 +593,97 @@ class TrayIcon:
             return
         layout = _layout_variant_tuple(trim_layout_depth(parent, recursion_depth))
         invocation.return_value(GLib.Variant("(u(ia{sv}av))", (revision, layout)))
+
+    def _return_group_properties(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``GetGroupProperties``: the properties of each item asked for.
+
+        Parameters
+        ----------
+        parameters
+            ``(ids, propertyNames)``; ``propertyNames`` is ignored: every property is sent.
+        invocation
+            Takes the reply.
+        """
+        # The ids may be at any depth; none asked means every item (the root aside).
+        requested_ids = set(parameters.unpack()[0])
+        group = [
+            (node_id, _properties_variant_dict(properties))
+            for node_id, properties, _children in menu_nodes(self._menu)
+            if not requested_ids or node_id in requested_ids
+        ]
+        invocation.return_value(GLib.Variant("(a(ia{sv}))", (group,)))
+
+    def _return_property(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``GetProperty``: one property of one item, "" for an item or a property the menu does not have.
+
+        Parameters
+        ----------
+        parameters
+            ``(id, name)``: the item and the property asked for.
+        invocation
+            Takes the reply.
+        """
+        item_id, property_name = parameters.unpack()
+        properties = next((props for node_id, props, _ in menu_nodes(self._menu) if node_id == item_id), {})
+        invocation.return_value(GLib.Variant("(v)", (_to_variant(properties.get(property_name, "")),)))
+
+    def _handle_event(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``Event`` at once, then schedule the click it reports, if it is one.
+
+        Parameters
+        ----------
+        parameters
+            ``(id, eventId, data, timestamp)``: only a ``CLICKED_EVENT`` does anything.
+        invocation
+            Takes the empty reply.
+        """
+        item_id, event_id, _data, _timestamp = parameters.unpack()
+        invocation.return_value(None)
+        if event_id == CLICKED_EVENT:
+            GLib.idle_add(self._dispatch_click, item_id)
+
+    def _handle_event_group(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``EventGroup``: schedule each click it reports, then reply that no id was in error.
+
+        Parameters
+        ----------
+        parameters
+            ``(events)``: each ``(id, eventId, data, timestamp)``; only a ``CLICKED_EVENT`` does anything.
+        invocation
+            Takes the reply, an empty list of ids in error.
+        """
+        for item_id, event_id, _data, _timestamp in parameters.unpack()[0]:
+            if event_id == CLICKED_EVENT:
+                GLib.idle_add(self._dispatch_click, item_id)
+        invocation.return_value(GLib.Variant("(ai)", ([],)))
+
+    def _return_about_to_show(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``AboutToShow``: whether the host must fetch the menu again; only the root's rebuild can say so.
+
+        Parameters
+        ----------
+        parameters
+            ``(id)``: the item whose menu is about to be shown.
+        invocation
+            Takes the reply.
+        """
+        (item_id,) = parameters.unpack()
+        is_update_needed = item_id == ROOT_MENU_ID and self._refresh_root_menu()
+        invocation.return_value(GLib.Variant("(b)", (is_update_needed,)))
+
+    def _return_about_to_show_group(self, parameters: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """Answer ``AboutToShowGroup``: the root, when it is among the ids and its rebuild changed it; no id errors.
+
+        Parameters
+        ----------
+        parameters
+            ``(ids)``: the items whose menus are about to be shown.
+        invocation
+            Takes the reply.
+        """
+        (item_ids,) = parameters.unpack()
+        updates_needed = [ROOT_MENU_ID] if ROOT_MENU_ID in item_ids and self._refresh_root_menu() else []
+        invocation.return_value(GLib.Variant("(aiai)", (updates_needed, [])))
 
     def _dispatch_click(self, item_id: int) -> bool:
         self._on_menu_item(item_id)

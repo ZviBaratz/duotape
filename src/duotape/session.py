@@ -306,6 +306,31 @@ class SessionSupervisor:
         if not self._is_video_active:
             # A video start can take half a minute before it gives up; the recorder must still be there after it.
             self._require_live_recorder()
+        self._mark_recording(devices, video_note)
+        # The audio has recorded all through OBS's start, so the clock goes on from there rather than from 00:00.
+        self._update_tray(elapsed_s=dependencies.monotonic() - self._started_at_s)
+        if self._is_stop_requested:
+            # The stop's "Saving…" comes next; a "Recording" now would contradict the stop the user just asked for.
+            return
+        self._notify_recording(devices, video_note)
+        if not is_video_attempted:
+            self._close_leftover_obs()
+
+    def _mark_recording(self, devices: ResolvedDevices, video_note: str) -> None:
+        """Write the status of a session that now records: its phase, mode, devices and video note, in one write.
+
+        The far side's warning is decided here, once, before the write. Nothing is written without a status, which
+        the start always has by now.
+
+        Parameters
+        ----------
+        devices
+            The microphone and the speaker being recorded.
+        video_note
+            Why video is not being recorded, or an empty string.
+        """
+        if self._status is None:
+            return
         self._status.phase = SessionPhase.RECORDING
         self._status.mode = VIDEO_MODE if self._is_video_active else AUDIO_MODE
         self._status.microphone = devices.microphone.name
@@ -318,14 +343,6 @@ class SessionSupervisor:
         # Decided once: a notification shown again later (the tray went away) must not run WirePlumber again.
         self._far_side_warning = self._far_side_switch_warning(devices)
         self._write_status()
-        # The audio has recorded all through OBS's start, so the clock goes on from there rather than from 00:00.
-        self._update_tray(elapsed_s=dependencies.monotonic() - self._started_at_s)
-        if self._is_stop_requested:
-            # The stop's "Saving…" comes next; a "Recording" now would contradict the stop the user just asked for.
-            return
-        self._notify_recording(devices, video_note)
-        if not is_video_attempted:
-            self._close_leftover_obs()
 
     def _close_leftover_obs(self) -> None:
         """Close the OBS an earlier video session left open, as a video start does before it launches OBS.
