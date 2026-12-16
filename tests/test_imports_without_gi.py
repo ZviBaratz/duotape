@@ -54,6 +54,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.listening_copy_job",
     "duotape.systemd_units",
     "duotape.tool_versions",
+    "duotape.transcript_text",
     "duotape.transcription",
     "duotape.transcription_phase",
     "duotape.transcription_turn",

@@ -34,7 +34,7 @@ from duotape.session_wait import (
     wait_until_saved,
 )
 from duotape.systemd_units import ACTIVE_STATE, SESSION_UNIT
-from duotape.transcription import format_timestamp
+from duotape.transcript_text import format_timestamp
 
 YES_ANSWERS = frozenset({"y", "yes"})
 NOT_RECORDING_MESSAGE = "not recording"

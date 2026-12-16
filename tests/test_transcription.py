@@ -11,20 +11,22 @@ import pytest
 
 from duotape import transcription
 from duotape.config import Settings, TranscriberSettings
+from duotape.transcript_text import (
+    Segment,
+    collapse_repetition_loops,
+    join_turns,
+    mark_speaker_bleed,
+    read_whisper_segments,
+    render_transcript,
+)
 from duotape.transcription import (
     GAP_PRESERVING_RESAMPLE,
-    Segment,
     StreamInfo,
     TranscriptionError,
     check_prerequisites,
     choose_speaker_tracks,
-    collapse_repetition_loops,
     default_transcript_path,
-    join_turns,
-    mark_speaker_bleed,
     missing_transcriber_files,
-    read_whisper_segments,
-    render_transcript,
     run_whisper,
     transcribe_recording,
     whisper_supports_vad,

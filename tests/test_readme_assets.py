@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from duotape.transcription import Segment, render_transcript
+from duotape.transcript_text import Segment, render_transcript
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 README = REPO_DIR / "README.md"
