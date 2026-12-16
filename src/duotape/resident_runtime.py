@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import duotape
-from duotape.catch_up import build_catch_up_run_command
+from duotape.catch_up_unit import build_catch_up_run_command
 from duotape.config import AUDIO_MODE, VIDEO_MODE
 from duotape.glib_signals import add_unix_signal_source
 from duotape.package_data import ICONS_DIR

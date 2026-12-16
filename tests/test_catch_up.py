@@ -13,8 +13,6 @@ from pathlib import Path
 import pytest
 
 from duotape.catch_up import (
-    CATCH_UP_COMMAND,
-    CATCH_UP_DESCRIPTION,
     SAVE_END_POLL_INTERVAL_S,
     SAVE_END_WAIT_LIMIT_S,
     CatchUpDependencies,
@@ -22,11 +20,15 @@ from duotape.catch_up import (
     LaunchListeningCopy,
     LaunchTranscript,
     LeaveMark,
-    build_catch_up_run_command,
-    catch_up_command,
     decide_due_work,
     production_catch_up_dependencies,
     run_catch_up,
+)
+from duotape.catch_up_unit import (
+    CATCH_UP_COMMAND,
+    CATCH_UP_DESCRIPTION,
+    build_catch_up_run_command,
+    catch_up_command,
     start_catch_up_unit,
 )
 from duotape.config import ConfigError, Settings

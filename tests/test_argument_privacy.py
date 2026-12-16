@@ -217,7 +217,7 @@ def test_no_job_units_name_holds_the_meeting(meeting_folder: Path, tmp_path: Pat
 
 
 def test_the_catch_up_units_arguments_hold_no_path_of_a_meeting(tmp_path: Path) -> None:
-    from duotape.catch_up import build_catch_up_run_command, start_catch_up_unit
+    from duotape.catch_up_unit import build_catch_up_run_command, start_catch_up_unit
 
     started_commands: list[Sequence[str]] = []
 

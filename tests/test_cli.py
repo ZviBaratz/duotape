@@ -724,7 +724,7 @@ def test_the_catch_up_command_is_hidden_logs_at_info_and_never_notifies(
 
 
 def test_the_catch_up_units_command_is_one_the_command_line_takes() -> None:
-    from duotape.catch_up import catch_up_command
+    from duotape.catch_up_unit import catch_up_command
 
     launcher, *command_line = catch_up_command(LAUNCHER)
     assert launcher == str(LAUNCHER)

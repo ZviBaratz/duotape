@@ -60,16 +60,12 @@ from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import (
     ACTIVATING_STATE,
     ACTIVE_STATE,
-    CATCH_UP_UNIT,
     DEACTIVATING_STATE,
     LISTENING_COPY_UNIT_PREFIX,
     SESSION_STOP_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
     UnitError,
     UnitStarter,
-    build_systemd_run_command,
-    catch_up_unit_properties,
-    is_refused_unit_running,
     is_shutting_down,
     is_unit_loaded,
     job_unit_name,
@@ -80,8 +76,6 @@ from duotape.transcription_job import launch_transcription_unit
 from duotape.transcription_work_folder import remove_leftover_work_folders
 
 __all__ = [
-    "CATCH_UP_COMMAND",
-    "CATCH_UP_DESCRIPTION",
     "SAVE_END_POLL_INTERVAL_S",
     "SAVE_END_WAIT_LIMIT_S",
     "CatchUpDependencies",
@@ -90,12 +84,9 @@ __all__ = [
     "LaunchListeningCopy",
     "LaunchTranscript",
     "LeaveMark",
-    "build_catch_up_run_command",
-    "catch_up_command",
     "decide_due_work",
     "production_catch_up_dependencies",
     "run_catch_up",
-    "start_catch_up_unit",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -545,78 +536,6 @@ def _start_the_job_again(
 def _folder_label(folder: Path) -> str:
     """Return what the journal calls a meeting folder: its start timestamp, never its title."""
     return folder.name[:FOLDER_TIMESTAMP_LENGTH]
-
-
-def catch_up_command(launcher: Path) -> list[str]:
-    """Return the command the catch-up's unit runs: the launcher's hidden command, with no path of a meeting.
-
-    Parameters
-    ----------
-    launcher
-        The ``duotape`` launcher.
-    """
-    return [str(launcher), CATCH_UP_COMMAND]
-
-
-def build_catch_up_run_command(launcher: Path, environment: Mapping[str, str]) -> list[str]:
-    """Return the ``systemd-run`` argv that starts the catch-up in its unit, for a caller that spawns it itself.
-
-    Parameters
-    ----------
-    launcher
-        The ``duotape`` launcher the unit runs.
-    environment
-        The caller's environment; the variables a unit is given are passed on.
-    """
-    return build_systemd_run_command(
-        CATCH_UP_UNIT,
-        catch_up_command(launcher),
-        properties=catch_up_unit_properties(),
-        environment=environment,
-        description=CATCH_UP_DESCRIPTION,
-    )
-
-
-def start_catch_up_unit(
-    launcher: Path,
-    environment: Mapping[str, str],
-    *,
-    start_unit: UnitStarter = start_transient_unit,
-    is_unit_loaded: Callable[[str], bool] = is_unit_loaded,
-) -> None:
-    """Start the catch-up in its unit and return once systemd has started it; one that runs already does the work.
-
-    Parameters
-    ----------
-    launcher
-        The ``duotape`` launcher the unit runs.
-    environment
-        The variables the unit is given.
-    start_unit
-        Starts a transient unit; replaced in tests.
-    is_unit_loaded
-        Whether systemd holds a unit, asked after a refusal; replaced in tests.
-
-    Raises
-    ------
-    UnitError
-        If systemd refuses the unit and no catch-up runs.
-    OSError
-        If ``systemd-run`` cannot run.
-    """
-    try:
-        start_unit(
-            CATCH_UP_UNIT,
-            catch_up_command(launcher),
-            properties=catch_up_unit_properties(),
-            environment=environment,
-            description=CATCH_UP_DESCRIPTION,
-        )
-    except UnitError:
-        if is_refused_unit_running(CATCH_UP_UNIT, is_unit_loaded):
-            LOGGER.info("%s already runs; it does the work", CATCH_UP_UNIT)
-            return
-        raise
 
 
 def is_transcriber_ready(settings: Settings, language: str) -> bool:
