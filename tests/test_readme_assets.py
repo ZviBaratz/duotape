@@ -25,7 +25,7 @@ TOP_BLOCK_URL_COUNT = 11
 ASSET_URL = re.compile(re.escape(ASSET_URL_PREFIX) + r"(?P<file_name>[^\"'\s)]+)")
 ASSETS_THE_TOP_NAMES = {"logo-light.svg", "logo-dark.svg", "how-it-works.svg"}
 
-# A turn as duotape writes it (transcription.render_transcript), quoted: "> [mm:ss] **Speaker:** text".
+# A turn as duotape writes it (transcript_text.render_transcript), quoted: "> [mm:ss] **Speaker:** text".
 TRANSCRIPT_SAMPLE_LINE = re.compile(
     r"^> \[(?P<minutes>\d\d):(?P<seconds>\d\d)\] \*\*(?P<speaker>Me|Them):\*\* (?P<text>.+)$"
 )
