@@ -31,6 +31,7 @@ __all__ = [
 # The `duotape.catch_up` logger, not this module's own: its line logged as `duotape.catch_up` before it moved here.
 LOGGER = logging.getLogger("duotape.catch_up")
 
+# The hidden command the catch-up's unit runs.
 CATCH_UP_COMMAND = "_catch-up"
 CATCH_UP_DESCRIPTION = "duotape catch-up"
 

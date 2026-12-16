@@ -90,9 +90,6 @@ __all__ = [
 ]
 
 LOGGER = logging.getLogger(__name__)
-# The hidden command the catch-up's unit runs.
-CATCH_UP_COMMAND = "_catch-up"
-CATCH_UP_DESCRIPTION = "duotape catch-up"
 # The session unit's states while a recording starts or runs: the catch-up then does nothing.
 RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, "reloading"})
 # The session unit's state while a save (or a discard) ends: the catch-up waits for the unit to end.

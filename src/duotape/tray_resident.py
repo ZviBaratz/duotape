@@ -115,8 +115,8 @@ class ResidentDependencies:
     ``is_obs_set_up`` may raise one of ``OBS_CHECK_ERRORS``; OBS then counts as not set up.
     ``open_file`` opens a meeting's file with its default application (``file_opener.open_file``), and logs one it
     cannot open.
-    ``start_catch_up`` starts the catch-up of missed work in its own unit (``catch_up.py``) without waiting for it;
-    the resident starts it once, as it starts.
+    ``start_catch_up`` starts the catch-up of missed work in its own unit
+    (``catch_up_unit.build_catch_up_run_command``) without waiting for it; the resident starts it once, as it starts.
     """
 
     load_settings: Callable[[], Settings]
