@@ -65,6 +65,18 @@ DUE_MARK_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 # Names that are not a file inside the folder, whatever else they hold.
 NAMES_THAT_ARE_NO_FILE = frozenset({"", ".", ".."})
 NAME_SEPARATORS = ("/", "\0")
+# Why a mark cannot be used (``InvalidMark.reason``), naming no path.
+LINK_MARK_PROBLEM = "it is a link"
+IRREGULAR_MARK_PROBLEM = "it is not a regular file"
+NOT_JSON_MARK_PROBLEM = "it is not JSON"
+NOT_AN_OBJECT_MARK_PROBLEM = "it is not a JSON object"
+NO_VERSION_MARK_PROBLEM = "it has no version"
+RECORDING_NOT_TEXT_PROBLEM = "its recording is not text"
+ATTEMPTS_NOT_WHOLE_PROBLEM = "its attempts are not a whole number"
+LANGUAGE_NOT_TEXT_PROBLEM = "its language is not text"
+RECORDING_OUTSIDE_FOLDER_PROBLEM = "its recording is not a file name inside the meeting folder"
+NEGATIVE_ATTEMPTS_PROBLEM = "its attempts are negative"
+NOT_A_LANGUAGE_CODE_PROBLEM = "its language is not a language code"
 
 
 class DueKind(StrEnum):
@@ -332,11 +344,11 @@ def _read_mark_content(mark_file: Path) -> bytes | InvalidMark:
     except OSError as err:
         # O_NOFOLLOW refuses a link with ELOOP.
         if err.errno == errno.ELOOP:
-            return InvalidMark("it is a link")
+            return InvalidMark(LINK_MARK_PROBLEM)
         raise
     try:
         if not stat.S_ISREG(os.fstat(mark_descriptor).st_mode):
-            return InvalidMark("it is not a regular file")
+            return InvalidMark(IRREGULAR_MARK_PROBLEM)
         with open(mark_descriptor, "rb", closefd=False) as opened_mark:
             # One byte more than a mark may hold tells a mark of the largest size from a larger file.
             mark_content = opened_mark.read(MAX_DUE_MARK_BYTES + 1)
@@ -353,12 +365,12 @@ def _parse_mark(kind: DueKind, mark_content: bytes) -> DueMark | InvalidMark | U
         mark_fields = json.loads(mark_content.decode("utf-8"))
     except (ValueError, RecursionError):
         # UnicodeDecodeError and JSONDecodeError are ValueErrors; RecursionError is JSON nested too deeply.
-        return InvalidMark("it is not JSON")
+        return InvalidMark(NOT_JSON_MARK_PROBLEM)
     if not isinstance(mark_fields, dict):
-        return InvalidMark("it is not a JSON object")
+        return InvalidMark(NOT_AN_OBJECT_MARK_PROBLEM)
     version = mark_fields.get(VERSION_KEY)
     if not _is_a_whole_number(version):
-        return InvalidMark("it has no version")
+        return InvalidMark(NO_VERSION_MARK_PROBLEM)
     if version > DUE_MARK_VERSION:
         return UnknownVersion(version)
     if version != DUE_MARK_VERSION:
@@ -373,11 +385,11 @@ def _mark_from_fields(kind: DueKind, mark_fields: dict[str, object]) -> DueMark 
     # A kind that needs no language ignores one, so it is never a reason to throw its mark away.
     language = mark_fields.get(LANGUAGE_KEY) if kind in KINDS_WITH_A_LANGUAGE else None
     if not isinstance(recording_name, str):
-        return InvalidMark("its recording is not text")
+        return InvalidMark(RECORDING_NOT_TEXT_PROBLEM)
     if not _is_a_whole_number(attempts):
-        return InvalidMark("its attempts are not a whole number")
+        return InvalidMark(ATTEMPTS_NOT_WHOLE_PROBLEM)
     if language is not None and not isinstance(language, str):
-        return InvalidMark("its language is not text")
+        return InvalidMark(LANGUAGE_NOT_TEXT_PROBLEM)
     mark = DueMark(recording_name, language, attempts)
     problem = _mark_problem(kind, mark)
     if problem is not None:
@@ -388,13 +400,13 @@ def _mark_from_fields(kind: DueKind, mark_fields: dict[str, object]) -> DueMark 
 def _mark_problem(kind: DueKind, mark: DueMark) -> str | None:
     """Return what makes a mark unusable for its kind, naming no path; None when it is usable."""
     if not _is_a_name_inside_a_folder(mark.recording_name):
-        return "its recording is not a file name inside the meeting folder"
+        return RECORDING_OUTSIDE_FOLDER_PROBLEM
     if mark.attempts < 0:
-        return "its attempts are negative"
+        return NEGATIVE_ATTEMPTS_PROBLEM
     if kind not in KINDS_WITH_A_LANGUAGE:
         return None if mark.language is None else f"a {kind} mark holds no language"
     if mark.language is None or not is_language_code(mark.language):
-        return "its language is not a language code"
+        return NOT_A_LANGUAGE_CODE_PROBLEM
     return None
 
 

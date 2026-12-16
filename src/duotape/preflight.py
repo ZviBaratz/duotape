@@ -14,6 +14,9 @@ REQUIRED_TOOLS = ("ffmpeg", "ffprobe", "pw-dump", "systemd-run", "systemctl")
 MIN_FREE_SPACE_VIDEO_GB = 20
 MIN_FREE_SPACE_AUDIO_GB = 2
 BYTES_PER_GB = 1024**3
+# Why video cannot be recorded now; the OBS backend refuses to start with the same words.
+OBS_NOT_SET_UP_PROBLEM = "OBS is not set up for duotape — run 'duotape setup-obs'"
+OBS_ALREADY_OPEN_PROBLEM = "OBS is already open — close it to record video"
 
 
 def missing_tools(
@@ -64,7 +67,7 @@ def video_unavailable_reason(
         return obs_problem
     is_set_up = setup_complete() if setup_complete else is_meeting_setup_complete(default_obs_config_dir(), settings)
     if not is_set_up:
-        return "OBS is not set up for duotape — run 'duotape setup-obs'"
+        return OBS_NOT_SET_UP_PROBLEM
     if recordings_dir_problem is None:
         folder_problem = obs_recordings_dir_problem(default_obs_config_dir(), settings)
     else:
@@ -72,5 +75,5 @@ def video_unavailable_reason(
     if folder_problem is not None:
         return folder_problem
     if obs_running():
-        return "OBS is already open — close it to record video"
+        return OBS_ALREADY_OPEN_PROBLEM
     return None

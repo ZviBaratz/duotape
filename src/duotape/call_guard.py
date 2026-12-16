@@ -24,6 +24,8 @@ class GuardAction(StrEnum):
 
 
 MINUTES_PER_HOUR = 60
+# The soft-cap question's promise when an unanswered one never stops the recording.
+KEEPS_RECORDING_PROMISE = "It keeps recording until you stop it."
 
 
 class SoftCapAutoStop(StrEnum):
@@ -46,7 +48,7 @@ def describe_unanswered_soft_cap(
             f"during a call, it waits for the call to end, at most {_format_minutes(soft_cap_minutes)} more"
         )
         return f"{stops_by_itself.removesuffix('.')}; {waits_for_the_call}."
-    return "It keeps recording until you stop it."
+    return KEEPS_RECORDING_PROMISE
 
 
 def _format_minutes(minutes: int) -> str:

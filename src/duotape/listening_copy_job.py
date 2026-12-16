@@ -77,6 +77,14 @@ NO_SAVED_NOTICE_FIELDS = {
     SAVED_URGENCY_KEY: "",
     SAVED_NOTIFICATION_ID_KEY: str(NO_SAVED_NOTIFICATION_ID),
 }
+LISTENING_COPY_DESCRIPTION = "duotape listening copy"
+# Ends the log line when the folder's listening-copy unit already runs.
+LISTENING_COPY_ALREADY_RUNNING_NOTE = "the folder's listening copy is not started twice"
+# Why a job file cannot be used.
+NO_FOLDER_PROBLEM = "the job file names no folder"
+SAVED_WITHOUT_SUMMARY_PROBLEM = "the job file names a Saved notification without its summary"
+UNKNOWN_SAVED_ICON_PROBLEM = "the job file has an icon that Saved never shows"
+NOT_A_NUMBER_PROBLEM = "the job file has an id or an urgency that is not a number"
 
 
 @dataclass(frozen=True)
@@ -163,11 +171,11 @@ def launch_listening_copy_unit(
         listening_copy_command,
         properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
         environment=environment,
-        description="duotape listening copy",
+        description=LISTENING_COPY_DESCRIPTION,
         start_unit=start_unit,
         is_unit_loaded=is_unit_loaded,
         logger=LOGGER,
-        already_running_note="the folder's listening copy is not started twice",
+        already_running_note=LISTENING_COPY_ALREADY_RUNNING_NOTE,
         job_file=job_file,
     )
 
@@ -216,7 +224,7 @@ def take_listening_copy_job(job_file: Path) -> ListeningCopyJob:
     folder_text = job_fields[FOLDER_KEY]
     if not folder_text:
         # Path("") would be Path("."), the working folder.
-        raise JobFileError("the job file names no folder")
+        raise JobFileError(NO_FOLDER_PROBLEM)
     recording_text = job_fields[RECORDING_KEY]
     return ListeningCopyJob(
         recording=Path(recording_text) if recording_text else None,
@@ -243,16 +251,16 @@ def _read_saved_notice(job_fields: Mapping[str, str]) -> ButtonNotice | None:
         # The other fields of a notice that is not there are not looked at, but a notification to replace must not
         # be named: no "Saved" without a summary was ever shown.
         if job_fields[SAVED_NOTIFICATION_ID_KEY] != str(NO_SAVED_NOTIFICATION_ID):
-            raise JobFileError("the job file names a Saved notification without its summary")
+            raise JobFileError(SAVED_WITHOUT_SUMMARY_PROBLEM)
         return None
     saved_icon = job_fields[SAVED_ICON_KEY]
     if saved_icon not in SAVED_ICONS:
-        raise JobFileError("the job file has an icon that Saved never shows")
+        raise JobFileError(UNKNOWN_SAVED_ICON_PROBLEM)
     try:
         saved_urgency = Urgency(int(job_fields[SAVED_URGENCY_KEY]))
         saved_notification_id = int(job_fields[SAVED_NOTIFICATION_ID_KEY])
     except ValueError as err:
-        raise JobFileError("the job file has an id or an urgency that is not a number") from err
+        raise JobFileError(NOT_A_NUMBER_PROBLEM) from err
     return ButtonNotice(
         summary=job_fields[SAVED_SUMMARY_KEY],
         body=job_fields[SAVED_BODY_KEY],

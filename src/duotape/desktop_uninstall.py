@@ -57,6 +57,15 @@ AUTOSTART_ENTRY_NAME = "duotape.desktop"
 LAUNCHER_PROGRAM_NAME = "duotape"
 # An autostart entry is a few lines; a larger file is not one duotape wrote, and is not read whole.
 MAX_AUTOSTART_ENTRY_BYTES = 64 * 1024
+# Lines of the uninstall report.
+OBS_SETUP_KEPT_NOTE = "kept OBS's profile and collection from setup-obs, if any (--remove-obs-profile removes them)"
+RECORDINGS_UNTOUCHED_NOTE = "Recordings were not touched."
+TRAY_APP_STOPPED_NOTE = "stopped the duotape tray app"
+GNOME_SHORTCUT_KEPT_ERROR = "error: the GNOME shortcut was not removed"
+# Why OBS's profile and collection were kept: they are not the ones setup-obs wrote.
+NOT_FROM_SETUP_OBS_REASON = (
+    "they are not as setup-obs left them (the collection does not load duotape's control script)"
+)
 
 
 def _stop_tray_unit_and_wait(unit: str) -> None:
@@ -126,8 +135,8 @@ def uninstall_desktop(
     elif config_path.exists():
         print(f"kept {config_path} (--purge-config removes it)")
     if not remove_obs_profile:
-        print("kept OBS's profile and collection from setup-obs, if any (--remove-obs-profile removes them)")
-    print("Recordings were not touched.")
+        print(OBS_SETUP_KEPT_NOTE)
+    print(RECORDINGS_UNTOUCHED_NOTE)
     return all(outcomes)
 
 
@@ -147,7 +156,7 @@ def _stop_tray_app(stop_unit: Callable[[str], None], unit_state: Callable[[str],
         print(f"error: could not stop the duotape tray app: {err}", file=sys.stderr)
         return False
     if is_running:
-        print("stopped the duotape tray app")
+        print(TRAY_APP_STOPPED_NOTE)
     return True
 
 
@@ -232,7 +241,7 @@ def _remove_gnome_shortcut() -> bool:
     if shutil.which(GSETTINGS_TOOL) is None:
         return True
     if run_gnome_shortcut(["uninstall"]) != 0:
-        print("error: the GNOME shortcut was not removed", file=sys.stderr)
+        print(GNOME_SHORTCUT_KEPT_ERROR, file=sys.stderr)
         return False
     return True
 
@@ -308,8 +317,7 @@ def _remove_obs_meeting_setup(config_path: Path, is_obs_running: Callable[[], bo
         print(f"error: kept {names}: close OBS first (it writes them back when it exits)", file=sys.stderr)
         return False
     if not is_meeting_setup_complete(obs_config_dir, settings):
-        not_from_setup = "they are not as setup-obs left them (the collection does not load duotape's control script)"
-        print(f"error: kept {meeting_profile} and {meeting_collection}: {not_from_setup}", file=sys.stderr)
+        print(f"error: kept {meeting_profile} and {meeting_collection}: {NOT_FROM_SETUP_OBS_REASON}", file=sys.stderr)
         return False
     collection_files = [meeting_collection, *_collection_backups(meeting_collection)]
     try:

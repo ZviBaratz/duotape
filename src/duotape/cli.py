@@ -46,6 +46,10 @@ TRANSCRIPTION_INTERRUPTED_MESSAGE = "transcription interrupted; no transcript wa
 STOP_WAIT_INTERRUPTED_MESSAGE = "stopped waiting; the recording is still being saved; see 'duotape status'"
 INTERRUPTED_MESSAGE = "interrupted"
 STOPPED_BEFORE_SUPERVISOR_MESSAGE = "stopped before the supervisor started"
+# `duotape transcribe` takes a recording or a job, never both or neither.
+TRANSCRIBE_NEEDS_A_RECORDING_MESSAGE = "transcribe needs a recording"
+# The summary of the notification a desktop command's error becomes.
+COMMAND_FAILED_SUMMARY = "duotape could not do that"
 
 
 def command_tray(arguments: argparse.Namespace, dependencies: CliDependencies) -> int:
@@ -294,7 +298,7 @@ def main(argv: list[str] | None = None, dependencies: CliDependencies | None = N
         parser.print_help()
         return USAGE_EXIT_CODE
     if arguments.command == "transcribe" and (arguments.recording is None) == (arguments.job is None):
-        parser.error("transcribe needs a recording")
+        parser.error(TRANSCRIBE_NEEDS_A_RECORDING_MESSAGE)
     if arguments.command in SETUP_COMMAND_HANDLERS:
         return SETUP_COMMAND_HANDLERS[arguments.command](arguments)
     # Until the dependencies exist (building them can fail), an error is reported straight through notify_once.
@@ -306,7 +310,7 @@ def main(argv: list[str] | None = None, dependencies: CliDependencies | None = N
     except (ConfigError, LauncherNotFoundError, RuntimeDirError, SessionRequestError, UnitError) as err:
         print(f"duotape: {err}", file=sys.stderr)
         if notifies_on_error(arguments):
-            notify("duotape could not do that", str(err), Urgency.CRITICAL, icon=ICON_WARNING)
+            notify(COMMAND_FAILED_SUMMARY, str(err), Urgency.CRITICAL, icon=ICON_WARNING)
         return 1
     except KeyboardInterrupt:
         if arguments.command in COMMANDS_THAT_HANDLE_SIGINT_THEMSELVES:

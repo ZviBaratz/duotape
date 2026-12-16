@@ -31,6 +31,7 @@ MIN_FREE_SPACE_FOR_COPY_GB = MIN_FREE_SPACE_AUDIO_GB
 MAX_STDERR_SUMMARY_CHARS = 300
 STDERR_LINE_SEPARATOR = "; "
 TRUNCATION_MARK = "…"
+NOTHING_WRITTEN_PROBLEM = "ffmpeg wrote nothing"
 # The context ffmpeg puts before a line: the component and its address, as in "[aost#0:0 @ 0x55cf6a7daa80] ".
 FFMPEG_CONTEXT_PREFIX_PATTERN = re.compile(r"^\[[^\]]* @ 0x[0-9a-f]+\]\s*")
 # Any run of non-space characters holding a slash: a path, or a URL, which the user must not be shown.
@@ -155,7 +156,7 @@ def _check_that_ffmpeg_wrote_the_copy(output_descriptor: int) -> None:
     except OSError as err:
         raise ListeningCopyError(f"the listening copy could not be checked: {_os_error_reason(err)}") from err
     if written_bytes == 0:
-        raise ListeningCopyError("ffmpeg wrote nothing")
+        raise ListeningCopyError(NOTHING_WRITTEN_PROBLEM)
 
 
 def _encode_into(part_name: str, recording_name: str, folder_descriptor: int, run: RunCommand) -> None:

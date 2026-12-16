@@ -27,6 +27,7 @@ from duotape.transcription import MINIMUM_WHISPER_CPP_VERSION, whisper_supports_
 LIBNOTIFY_TYPELIB_PACKAGE = "gir1.2-notify-0.7"
 # Full desktops have a notification server built in; a bare window manager needs one of its own.
 SERVER_HINT = "start one, such as mako or dunst"
+LIBNOTIFY_NOTIFICATIONS_CHECK = "notifications: libnotify, with buttons"
 TRANSCRIBER_LABEL = "transcriber"
 # How a transcriber line says that transcription is off; `duotape transcribe <file>` still needs what it lacks.
 TRANSCRIPTION_OFF_NOTE_TEMPLATE = "off ([transcription] enabled = false); to transcribe: {reason}"
@@ -160,7 +161,7 @@ def check_notifications(
         )
     install_hint = f"install libnotify's GObject typelib ({LIBNOTIFY_TYPELIB_PACKAGE} on Debian and Ubuntu)"
     if has_libnotify:
-        return DoctorCheck(CheckLevel.OK, "notifications: libnotify, with buttons")
+        return DoctorCheck(CheckLevel.OK, LIBNOTIFY_NOTIFICATIONS_CHECK)
     if has_notify_send:
         return DoctorCheck(
             CheckLevel.WARN,

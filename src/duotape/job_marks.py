@@ -23,6 +23,9 @@ from duotape.systemd_units import ManagerStopState
 LOGGER = logging.getLogger("duotape")
 # The same convention for a command ended by SIGTERM, which is how systemd stops a unit.
 TERMINATED_EXIT_CODE = 128 + signal.SIGTERM
+# The log line's templates when a mark cannot be touched; the mark's kind fills "%s".
+COUNT_ATTEMPT_FAILURE_TEMPLATE = "cannot count an attempt on the %s mark"
+REMOVE_MARK_FAILURE_TEMPLATE = "cannot remove the %s mark"
 
 
 def count_an_attempt(recording: Path, kind: DueKind) -> None:
@@ -40,7 +43,7 @@ def count_an_attempt(recording: Path, kind: DueKind) -> None:
     touch_a_mark_without_costing_the_job(
         lambda: count_attempt(recording.parent, kind),
         kind=kind,
-        failure_template="cannot count an attempt on the %s mark",
+        failure_template=COUNT_ATTEMPT_FAILURE_TEMPLATE,
         logger=LOGGER,
     )
 
@@ -60,7 +63,7 @@ def clear_the_due_mark(recording: Path, kind: DueKind) -> None:
     touch_a_mark_without_costing_the_job(
         lambda: clear_due_mark(recording.parent, kind),
         kind=kind,
-        failure_template="cannot remove the %s mark",
+        failure_template=REMOVE_MARK_FAILURE_TEMPLATE,
         logger=LOGGER,
     )
 

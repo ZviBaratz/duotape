@@ -76,6 +76,17 @@ NOTIFY_SEND = "notify-send"
 VIDEO_OFF_NOTE_TEMPLATE = 'off (mode = "audio"); to record video: {reason}'
 # Follows a config problem on the report's first line. A dash, not "; ": the problem may end in a hint's "?".
 CONFIG_DEFAULTS_NOTE = "the checks below use the defaults"
+NO_SCREEN_SHARE_PORTAL_REASON = (
+    "no screen-share portal answers, so OBS cannot capture the screen; "
+    "install xdg-desktop-portal and the portal backend for your desktop"
+)
+SPEAKERS_NOT_HEADPHONES_WARNING = "speakers, not headphones: your track will also hear the other side"
+NO_CAPTURING_APP_CHECK = "no other app is capturing a microphone now"
+# How the autoswitch warning says the setting stands, after its name.
+AUTOSWITCH_OFF_STATE = "is off"
+AUTOSWITCH_UNREADABLE_STATE = "could not be read"
+TRAY_HOST_PRESENT_CHECK = "tray: a tray host shows icons"
+NO_TRAY_HOST_WARNING = "tray: no tray host shows icons; a notification that stays on screen is used"
 
 
 def _is_video_off(settings: Settings) -> bool:
@@ -126,11 +137,7 @@ def _check_screen_capture(portal_version: int | None, *, is_video_off: bool) -> 
         One line about screen capture.
     """
     if portal_version is None:
-        reason = (
-            "no screen-share portal answers, so OBS cannot capture the screen; "
-            "install xdg-desktop-portal and the portal backend for your desktop"
-        )
-        return _video_shortcoming("screen capture", reason, is_video_off=is_video_off)
+        return _video_shortcoming("screen capture", NO_SCREEN_SHARE_PORTAL_REASON, is_video_off=is_video_off)
     return DoctorCheck(CheckLevel.OK, f"screen capture: the desktop's screen-share portal (version {portal_version})")
 
 
@@ -152,9 +159,7 @@ def _check_devices(settings: Settings, graph: PipeWireGraph, wireplumber: WirePl
         DoctorCheck(CheckLevel.OK, f"microphone (you): {microphone.description or microphone.name}"),
     ]
     if not is_personal_output(graph, speaker):
-        checks.append(
-            DoctorCheck(CheckLevel.WARN, "speakers, not headphones: your track will also hear the other side")
-        )
+        checks.append(DoctorCheck(CheckLevel.WARN, SPEAKERS_NOT_HEADPHONES_WARNING))
     checks.extend(_check_wireplumber(graph, speaker, microphone, wireplumber))
     return checks
 
@@ -178,7 +183,7 @@ def _check_capturing_apps(settings: Settings, graph: PipeWireGraph) -> DoctorChe
     ignored_apps = (*settings.ignored_capture_apps, PULSE_CLIENT_NAME)
     capturing_apps = apps_capturing_a_microphone(graph, ignored_apps, own_process_ids=())
     if not capturing_apps:
-        return DoctorCheck(CheckLevel.OK, "no other app is capturing a microphone now")
+        return DoctorCheck(CheckLevel.OK, NO_CAPTURING_APP_CHECK)
     app_list = ", ".join(capturing_apps)
     message = (
         f"apps capturing a microphone now, which count as a call: {app_list}; "
@@ -205,7 +210,7 @@ def _check_autoswitch(is_autoswitch_on: bool | None) -> list[DoctorCheck]:
     """Warn when WirePlumber may not switch the headset to call mode, which its microphone needs to carry sound."""
     if is_autoswitch_on:
         return []
-    state = "is off" if is_autoswitch_on is False else "could not be read"
+    state = AUTOSWITCH_OFF_STATE if is_autoswitch_on is False else AUTOSWITCH_UNREADABLE_STATE
     message = (
         f"WirePlumber's {AUTOSWITCH_SETTING} {state}: the headset's microphone is silent unless the headset is in "
         f"call mode; to turn it on, run '{TURN_AUTOSWITCH_ON_COMMAND}'"
@@ -592,8 +597,8 @@ def _check_tray_host(has_tray: bool) -> DoctorCheck:
         An OK line with a tray host, else a WARN line.
     """
     if has_tray:
-        return DoctorCheck(CheckLevel.OK, "tray: a tray host shows icons")
-    return DoctorCheck(CheckLevel.WARN, "tray: no tray host shows icons; a notification that stays on screen is used")
+        return DoctorCheck(CheckLevel.OK, TRAY_HOST_PRESENT_CHECK)
+    return DoctorCheck(CheckLevel.WARN, NO_TRAY_HOST_WARNING)
 
 
 def _desktop_checks(readers: DoctorReaders, *, pygobject_available: bool) -> list[DoctorCheck]:

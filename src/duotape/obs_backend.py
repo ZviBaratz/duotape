@@ -34,6 +34,7 @@ from duotape.obs_setup import (
     obs_recordings_dir_problem,
 )
 from duotape.obs_tray_window import show_obs_unit_window
+from duotape.preflight import OBS_ALREADY_OPEN_PROBLEM, OBS_NOT_SET_UP_PROBLEM
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import (
     OBS_UNIT,
@@ -67,6 +68,7 @@ CONTROL_FILES_ERROR = "OBS's control files cannot be written"
 # OBS's log folder, in its configuration folder: it names why OBS refused to record.
 OBS_LOG_DIR_NAME = "logs"
 LEFTOVER_OBS_STILL_OPEN = "the OBS the last recording left open could not be closed — close it to record video"
+OBS_UNIT_DESCRIPTION = "duotape OBS video recorder"
 # The control script's one error that is no refusal (duotape-control.lua, ``stop_if_supervisor_lost``): it asked OBS to
 # record, then stopped the recording once no heartbeat came, so a short video may exist.
 HEARTBEAT_LOST_ERROR = "supervisor heartbeat lost"
@@ -226,9 +228,9 @@ class ObsBackend:
         if not self._close_leftover_obs():
             raise ObsUnavailableError(LEFTOVER_OBS_STILL_OPEN)
         if self._is_obs_running():
-            raise ObsUnavailableError("OBS is already open — close it to record video")
+            raise ObsUnavailableError(OBS_ALREADY_OPEN_PROBLEM)
         if not self._setup_complete():
-            raise ObsUnavailableError("OBS is not set up for duotape — run 'duotape setup-obs'")
+            raise ObsUnavailableError(OBS_NOT_SET_UP_PROBLEM)
         recordings_dir_problem = obs_recordings_dir_problem(self._obs_config_dir, self._settings)
         if recordings_dir_problem is not None:
             raise ObsUnavailableError(recordings_dir_problem)
@@ -249,7 +251,7 @@ class ObsBackend:
                 obs_command,
                 properties=OBS_UNIT_PROPERTIES,
                 environment=self._environment,
-                description="duotape OBS video recorder",
+                description=OBS_UNIT_DESCRIPTION,
             )
         except RuntimeError as err:
             raise ObsUnavailableError(f"OBS could not be started: {err}") from err
