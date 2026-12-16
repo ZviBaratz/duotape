@@ -48,6 +48,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.file_opener",
     "duotape.folder_identity",
     "duotape.job_files",
+    "duotape.job_units",
     "duotape.job_marks",
     "duotape.listening_copy",
     "duotape.listening_copy_job",

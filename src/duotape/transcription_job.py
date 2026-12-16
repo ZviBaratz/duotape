@@ -15,14 +15,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from duotape.job_files import JobFileError, discard_private_job, take_private_job, write_private_job
+from duotape.job_files import JobFileError, take_private_job, write_private_job
+from duotape.job_units import start_job_unit
 from duotape.runtime_paths import RuntimePaths
 from duotape.systemd_units import (
     BACKGROUND_JOB_NICENESS,
     TRANSCRIBE_UNIT_PREFIX,
-    UnitError,
     UnitStarter,
-    is_refused_unit_running,
     is_unit_loaded,
     job_unit_name,
     start_transient_unit,
@@ -134,26 +133,15 @@ def launch_transcription_unit(
     unit = job_unit_name(TRANSCRIBE_UNIT_PREFIX, recording.parent, wall_clock=wall_clock)
     job_file = write_transcription_job(paths, TranscriptionJob(recording, language))
     transcribe_command = [str(launcher), "transcribe", "--job", str(job_file), "--wait-for-call-end", "--notify"]
-    try:
-        start_unit(
-            unit,
-            transcribe_command,
-            properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
-            environment=environment,
-            description="duotape local transcription",
-        )
-    except UnitError:
-        # A refusal, a missing systemd-run, or a systemd-run that did not answer in time. After a refusal or a missing
-        # systemd-run no unit reads this job file (one already running has its own); after a timeout a unit may have
-        # started, and it will find no job.
-        discard_private_job(job_file)
-        if is_refused_unit_running(unit, is_unit_loaded):
-            LOGGER.info("%s already runs; the recording is not transcribed twice", unit)
-            return False
-        raise
-    except BaseException:
-        # Whatever stopped the unit from starting (a systemd-run that cannot be executed, a failed fork, an interrupt),
-        # no unit will read the job; it is re-raised.
-        discard_private_job(job_file)
-        raise
-    return True
+    return start_job_unit(
+        unit,
+        transcribe_command,
+        properties=[f"Nice={BACKGROUND_JOB_NICENESS}"],
+        environment=environment,
+        description="duotape local transcription",
+        start_unit=start_unit,
+        is_unit_loaded=is_unit_loaded,
+        logger=LOGGER,
+        already_running_note="the recording is not transcribed twice",
+        job_file=job_file,
+    )
