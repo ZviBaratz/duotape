@@ -24,7 +24,7 @@ from duotape.audio_recorder import (
     AudioRecordingPlan,
 )
 from duotape.button_notice import ButtonNotice
-from duotape.call_guard import GuardAction, describe_unanswered_soft_cap
+from duotape.call_guard import GuardAction
 from duotape.config import AUDIO_MODE, SECONDS_PER_MINUTE, VIDEO_MODE, Settings
 from duotape.discard import (
     DISCARDING_BODY,
@@ -83,6 +83,15 @@ from duotape.session_dependencies import (
 from duotape.session_discard import SessionDiscard, SessionDiscardEnd, SessionForTheDiscard
 from duotape.session_health import SessionHealth
 from duotape.session_jobs import SESSION_LOG_HINT, SessionJobs
+from duotape.session_notices import (
+    AUTO_STOP_BODY,
+    AUTO_STOP_SUMMARY,
+    SEPARATE_TRACK_AUDIO_NOT_SAVED_PROBLEM,
+    describe_call_ended_prompt,
+    describe_end_state,
+    describe_recording_notice,
+    describe_soft_cap_prompt,
+)
 from duotape.session_state import (
     CANCELLED_BODY,
     CANCELLED_SUMMARY,
@@ -91,7 +100,6 @@ from duotape.session_state import (
     SessionPhase,
     SessionStatus,
     consume_stop_request,
-    describe_mode,
     describe_recording,
     request_stop_without_transcription,
     write_status,
@@ -131,11 +139,6 @@ TRANSCRIPT_FOLLOWS_NOTE = "The transcript follows once the call has ended."
 TRANSCRIBER_NOT_SET_UP_NOTE = "No transcript: whisper.cpp is not set up (see duotape doctor)"
 EXPECTED_AUDIO_STREAMS = 2
 GUARD_NOTIFICATION_KEY = "guard"
-# The recordings folder is on a filesystem without Unix permissions, such as a FAT or exFAT drive.
-FOLDER_NOT_PRIVATE_NOTE = (
-    "The meeting folder could not be made private: other users of this computer may read it. Its drive has no Unix "
-    "permissions (FAT, exFAT, a network share?)."
-)
 NOTHING_RECORDED_PROBLEM = "duotape stopped the session by itself: nothing was being recorded any more."
 STOP_ACTION = "stop"
 KEEP_ACTION = "keep"
@@ -665,11 +668,7 @@ class SessionSupervisor:
         return far_side_risk_message(version)
 
     def _notify_recording(self, devices: ResolvedDevices, video_note: str) -> None:
-        """Show the "Recording" notification: the mode, the devices, and what the user should know about them.
-
-        The body names the microphone and the speaker. It adds a line for speakers that are not personal, for an old
-        WirePlumber whose headset switch can lose the other side, for a meeting folder that cannot be made private,
-        for a video that is unavailable, and, without a tray icon, for how to stop.
+        """Show the "Recording" notification, as ``describe_recording_notice`` words it.
 
         Parameters
         ----------
@@ -678,26 +677,19 @@ class SessionSupervisor:
         video_note
             Why video is unavailable, or an empty string.
         """
-        mode_label = describe_mode(VIDEO_MODE if self._is_video_active else AUDIO_MODE)
-        body_lines = [
-            f"Mic: {devices.microphone.description or devices.microphone.name}",
-            f"Speaker: {devices.speaker.description or devices.speaker.name}",
-        ]
-        if not devices.speaker_is_personal:
-            body_lines.append("Speakers in use: your track will also pick up the other side.")
-        if self._far_side_warning:
-            body_lines.append(f"{self._far_side_warning}.")
-        if not self._is_folder_private:
-            body_lines.append(FOLDER_NOT_PRIVATE_NOTE)
-        if video_note:
-            body_lines.append(f"Video unavailable: {video_note}.")
-        if not self._is_tray_shown:
-            body_lines.append("Stop with the button here, your duotape key, or 'duotape stop'.")
+        notice = describe_recording_notice(
+            VIDEO_MODE if self._is_video_active else AUDIO_MODE,
+            devices,
+            far_side_warning=self._far_side_warning,
+            is_folder_private=self._is_folder_private,
+            video_note=video_note,
+            is_tray_shown=self._is_tray_shown,
+        )
         urgency, actions = self._visible_sign_urgency_and_actions()
         self._dependencies.notifier.show(
             RECORDING_NOTIFICATION_KEY,
-            f"Recording · {mode_label}",
-            "\n".join(body_lines),
+            notice.summary,
+            notice.body,
             urgency=urgency,
             icon=ICON_RECORDING,
             actions=actions,
@@ -838,17 +830,25 @@ class SessionSupervisor:
             self._write_status()
 
     def _handle_guard(self, action: GuardAction) -> None:
+        """Act on the call-end guard's verdict: show or withdraw its prompt, or stop a recording nobody kept going.
+
+        Parameters
+        ----------
+        action
+            What the guard decided at this check.
+        """
         notifier = self._dependencies.notifier
         auto_stop_minutes = self._settings.call_end_auto_stop_s // SECONDS_PER_MINUTE
-        prompt_body = f"It stops by itself in {auto_stop_minutes} min unless you keep it going."
-        prompt_actions = ((STOP_ACTION, "Stop now"), (KEEP_ACTION, "Keep recording"))
         if action is GuardAction.PROMPT_CALL_ENDED:
-            summary = "The call seems over — still recording"
+            prompt = describe_call_ended_prompt(auto_stop_minutes, stop_action=STOP_ACTION, keep_action=KEEP_ACTION)
         elif action is GuardAction.PROMPT_SOFT_CAP:
-            summary = "Still recording after a long time"
             soft_cap_minutes = self._settings.soft_cap_s // SECONDS_PER_MINUTE
-            prompt_body = describe_unanswered_soft_cap(
-                self._settings.soft_cap_auto_stop, auto_stop_minutes, soft_cap_minutes
+            prompt = describe_soft_cap_prompt(
+                self._settings.soft_cap_auto_stop,
+                auto_stop_minutes,
+                soft_cap_minutes,
+                stop_action=STOP_ACTION,
+                keep_action=KEEP_ACTION,
             )
         elif action is GuardAction.PROMPT_WITHDRAWN:
             notifier.close(GUARD_NOTIFICATION_KEY)
@@ -856,11 +856,7 @@ class SessionSupervisor:
             return
         elif action is GuardAction.AUTO_STOP:
             notifier.show(
-                GUARD_NOTIFICATION_KEY,
-                "Stopping the recording",
-                "Nobody answered.",
-                urgency=Urgency.NORMAL,
-                icon=ICON_WORKING,
+                GUARD_NOTIFICATION_KEY, AUTO_STOP_SUMMARY, AUTO_STOP_BODY, urgency=Urgency.NORMAL, icon=ICON_WORKING
             )
             self._request_stop()
             return
@@ -869,11 +865,11 @@ class SessionSupervisor:
         self._is_guard_prompt_shown = True
         notifier.show(
             GUARD_NOTIFICATION_KEY,
-            summary,
-            prompt_body,
+            prompt.summary,
+            prompt.body,
             urgency=Urgency.CRITICAL,
             icon=ICON_RECORDING_WARNING,
-            actions=prompt_actions,
+            actions=prompt.buttons,
             on_action=self.on_notification_action,
         )
 
@@ -1221,37 +1217,33 @@ class SessionSupervisor:
             return None
         has_recording = audio_file is not None or self._video_file is not None
         if audio_file is None and self._video_file is not None:
-            self._stop_problems.append("The separate-track audio was not saved; the video has its own audio tracks.")
+            self._stop_problems.append(SEPARATE_TRACK_AUDIO_NOT_SAVED_PROBLEM)
         recording_ended_at_s = self._stop_requested_at_s
         if recording_ended_at_s is None:
             recording_ended_at_s = self._dependencies.monotonic()
         # Defensive: a stop before the start set its clock ends as a cancel, never here.
         duration = format_timestamp(max(0.0, recording_ended_at_s - self._started_at_s))
-        if not has_recording:
-            summary = "Recording failed: no audio was saved"
-        elif self._stop_problems:
-            summary = f"Saved {duration}, with problems"
-        else:
-            summary = f"Saved {duration}"
+        notice = describe_end_state(
+            has_recording=has_recording,
+            duration=duration,
+            problems=self._stop_problems,
+            transcript_note=transcript_note,
+            folder=self._folder,
+        )
         is_clean_end = has_recording and not self._stop_problems
         self._status.phase = SessionPhase.SAVED if has_recording else SessionPhase.FAILED
         self._status.warnings = list(self._stop_problems)
         for problem in self._stop_problems:
             LOGGER.warning("the stop had a problem: %s", problem)
         self._write_status()
-        body_lines = list(self._stop_problems)
-        if transcript_note:
-            body_lines.append(transcript_note)
-        body_lines.append(str(self._folder))
-        body = "\n".join(body_lines)
         urgency = Urgency.NORMAL if is_clean_end else Urgency.CRITICAL
         icon = ICON_APP if is_clean_end else ICON_WARNING
         notifier = self._dependencies.notifier
-        notifier.show(RECORDING_NOTIFICATION_KEY, summary, body, urgency=urgency, icon=icon)
+        notifier.show(RECORDING_NOTIFICATION_KEY, notice.summary, notice.body, urgency=urgency, icon=icon)
         if not has_recording:
             return None
         return ButtonNotice(
-            summary, body, icon, urgency, replaces_id=notifier.notification_id(RECORDING_NOTIFICATION_KEY)
+            notice.summary, notice.body, icon, urgency, replaces_id=notifier.notification_id(RECORDING_NOTIFICATION_KEY)
         )
 
     def _run_stop_step(self, step_description: str, step: Callable[[], StopStepResult]) -> StopStepResult | None:

@@ -21,6 +21,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.session_jobs",
     "duotape.session_discard",
     "duotape.session_health",
+    "duotape.session_notices",
     "duotape.obs_backend",
     "duotape.obs_stop",
     "duotape.obs_tray_window",
