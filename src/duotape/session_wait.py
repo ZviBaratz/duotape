@@ -22,7 +22,8 @@ USAGE_EXIT_CODE = 2
 INTERRUPTED_EXIT_CODE = 130  # the shell's convention for a command ended by Ctrl-C: 128 + SIGINT
 DISCARD_INTERRUPTED_MESSAGE = "interrupted; see 'duotape status'"
 BUSY_MESSAGE = "still starting or saving; try again in a moment"
-# How `duotape stop --wait` ends when the session ended without saving, or saved.
+# How `duotape stop --wait` ends when the session ended without saving, or saved. `duotape discard` quotes the same
+# words, without "duotape: ", when the recording was not discarded.
 CANCELLED_MESSAGE = "duotape: cancelled; nothing was saved"
 STOPPED_MESSAGE = "duotape: stopped"
 

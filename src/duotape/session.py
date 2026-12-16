@@ -159,10 +159,12 @@ OBS_START_NOTICE_SECONDS = round(OBS_WINDOW_SETTLE_S + OBS_EXIT_TIMEOUT_S + OBS_
 # Why a start ended without a recording, when a stop request came first.
 CANCELLED_BEFORE_RECORDING_REASON = "stopped before the recording began"
 CANCELLED_IN_RECORDER_FIRST_SECOND_REASON = "stopped in the audio recorder's first second"
+# Why a start failed when the audio recorder was gone at once and no stop had been requested.
 RECORDER_EXITED_AT_ONCE_FAILURE = "the audio recorder exited at once"
 # The stop steps only a stop that keeps the recording runs, as the log and the last notification name them.
 AUDIO_FILE_STOP_STEP = "the audio file"
 FILE_PERMISSIONS_STOP_STEP = "the files' permissions"
+# A line of the stop's problem list, when the audio recorder did not exit in time and had to be killed.
 RECORDER_KILLED_PROBLEM = "The audio recorder had to be killed; the end of the audio may be missing."
 
 
