@@ -70,8 +70,8 @@ def write_private_job(paths: RuntimePaths, prefix: str, fields: Mapping[str, str
 def discard_private_job(job_file: Path) -> None:
     """Delete a job file no unit will read, and warn instead of raising when it cannot be deleted.
 
-    A launch calls it while it handles the error that stopped its unit from starting: a failed deletion must not take
-    that error's place.
+    ``job_units.start_job_unit`` calls it while it handles the error that stopped a unit from starting: a failed
+    deletion must not take that error's place.
 
     Parameters
     ----------

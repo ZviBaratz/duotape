@@ -27,7 +27,8 @@ __all__ = [
     "start_catch_up_unit",
 ]
 
-# The `duotape.catch_up` logger, not this module's own: its line logged as `duotape.catch_up` before it moved here.
+# The `duotape.catch_up` logger, not this module's own: it is passed to `start_job_unit`, so the "already runs" line
+# keeps the logger name it had before the catch-up's launch moved here.
 LOGGER = logging.getLogger("duotape.catch_up")
 
 # The hidden command the catch-up's unit runs.

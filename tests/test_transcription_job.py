@@ -373,7 +373,7 @@ def test_a_refusal_while_no_transcription_runs_raises_the_refusal_itself_after_i
     [PermissionError(errno.EACCES, "Permission denied", "systemd-run"), KeyboardInterrupt()],
     ids=["os-error", "interrupt"],
 )
-def test_a_transcription_unit_that_fails_to_start_otherwise_asks_nothing(
+def test_a_transcription_unit_that_fails_to_start_otherwise_raises_as_is_and_asks_nothing(
     tmp_path: Path, paths: RuntimePaths, failure_to_start: BaseException
 ) -> None:
     def fail_to_start(unit: str, command: Sequence[str], **_options: object) -> None:

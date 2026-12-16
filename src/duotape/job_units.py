@@ -75,8 +75,8 @@ def start_job_unit(
         start_unit(unit, command, properties=properties, environment=environment, description=description)
     except UnitError:
         # A refusal, a missing systemd-run, or a systemd-run that did not answer in time. After a refusal or a missing
-        # systemd-run no unit reads this job file (one already running has its own); after a timeout a unit may have
-        # started, and it will find no job.
+        # systemd-run no unit reads this job file, if the job has one (one already running has its own); after a
+        # timeout a unit may have started, and it will find no job.
         _discard_unread_job(job_file)
         if is_refused_unit_running(unit, is_unit_loaded):
             logger.info("%s already runs; %s", unit, already_running_note)
