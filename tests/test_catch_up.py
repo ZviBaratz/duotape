@@ -56,7 +56,7 @@ from duotape.systemd_units import (
     UnitError,
     job_unit_name,
 )
-from duotape.transcription import TRANSCRIPT_SUFFIX
+from duotape.transcript_text import TRANSCRIPT_SUFFIX
 from fakes import FAKE_LAUNCHER as LAUNCHER
 from fakes import FakeUnitStarter
 

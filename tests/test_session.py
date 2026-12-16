@@ -63,7 +63,7 @@ from duotape.session_state import (
     write_status,
 )
 from duotape.systemd_units import SESSION_STOP_TIMEOUT_S, UnitError
-from duotape.transcription import format_timestamp
+from duotape.transcript_text import format_timestamp
 from duotape.tray_menu import (
     DISCARD_ITEM_ID,
     OPEN_FOLDER_ITEM_ID,

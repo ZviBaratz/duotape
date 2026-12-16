@@ -14,7 +14,7 @@ from pathlib import Path
 from duotape.config import AUDIO_MODE, VIDEO_MODE
 from duotape.fs_utils import PRIVATE_FILE_MODE, atomic_write_text
 from duotape.runtime_paths import RuntimePaths
-from duotape.transcription import format_timestamp
+from duotape.transcript_text import format_timestamp
 
 TOGGLE_DEBOUNCE_S = 2.0
 

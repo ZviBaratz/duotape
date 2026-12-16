@@ -16,7 +16,7 @@ from duotape.recent_recordings import (
     meeting_label,
 )
 from duotape.recording_folder import LISTENING_COPY_SUFFIX, VIDEO_SUFFIX, recording_file
-from duotape.transcription import TRANSCRIPT_SUFFIX
+from duotape.transcript_text import TRANSCRIPT_SUFFIX
 
 TODAY = date(2026, 12, 4)
 MORE_THAN_THE_LIMIT = RECENT_MEETINGS_LIMIT + 2
