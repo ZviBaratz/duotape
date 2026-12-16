@@ -112,6 +112,7 @@ MEETING_ITEM_ID = 11
 PLAY_ITEM_ID = 12
 OPEN_MEETING_FOLDER_ITEM_ID = 13
 UNKNOWN_ITEM_ID = 999
+UNKNOWN_METHOD_ERROR = "org.freedesktop.DBus.Error.UnknownMethod"
 MEETING_ACTIONS = (MenuItem(PLAY_ITEM_ID, "Play"), MenuItem(OPEN_MEETING_FOLDER_ITEM_ID, "Open folder"))
 NESTED_MENU = [
     MenuItem(1, "Not recording"),
@@ -1023,3 +1024,167 @@ def test_a_resident_whose_obs_check_raises_shows_the_idle_icon_on_the_bus(
     finally:
         for tray in trays:
             tray.hide()
+
+
+def call_for_the_reply(
+    connection: Any, owner: str, object_path: str, interface: str, method: str, arguments: Any
+) -> Any:
+    """Call a method while serving the main loop; return its reply as the tuple variant itself, not unpacked."""
+    from gi.repository import Gio
+
+    replies: list[Any] = []
+    connection.call(
+        owner, object_path, interface, method, arguments, None, Gio.DBusCallFlags.NONE, REPLY_TIMEOUT_S * 1000,
+        None, lambda source, task: replies.append(source.call_finish(task)),
+    )  # fmt: skip
+    serve_main_loop(until=lambda: bool(replies))
+    assert replies, f"no reply to {method}"
+    return replies[0]
+
+
+def test_each_menu_method_replies_with_its_signature_and_value(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    click = GLib.Variant("(isvu)", (PLAY_ITEM_ID, CLICKED_EVENT, GLib.Variant("i", 0), 0))
+    hover = (PLAY_ITEM_ID, "hovered", GLib.Variant("i", 0), 0)
+    first_revision = 1
+    play_properties = {"label": "Play", "enabled": True, "visible": True}
+    calls_and_replies = [
+        ("GetGroupProperties", GLib.Variant("(aias)", ([PLAY_ITEM_ID], [])), "(a(ia{sv}))",
+         ([(PLAY_ITEM_ID, play_properties)],)),
+        ("GetProperty", GLib.Variant("(is)", (PLAY_ITEM_ID, "label")), "(v)", ("Play",)),
+        ("GetProperty", GLib.Variant("(is)", (PLAY_ITEM_ID, "no-such-property")), "(v)", ("",)),
+        ("GetProperty", GLib.Variant("(is)", (UNKNOWN_ITEM_ID, "label")), "(v)", ("",)),
+        ("Event", click, "()", ()),
+        ("EventGroup", GLib.Variant("(a(isvu))", ([hover],)), "(ai)", ([],)),
+        ("AboutToShow", GLib.Variant("(i)", (ROOT_ITEM_ID,)), "(b)", (False,)),
+        ("AboutToShowGroup", GLib.Variant("(ai)", ([ROOT_ITEM_ID],)), "(aiai)", ([], [])),
+    ]  # fmt: skip
+    try:
+        layout_reply = call_for_the_reply(
+            client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "GetLayout",
+            GLib.Variant("(iias)", (MEETING_ITEM_ID, ALL_LEVELS_DEPTH, [])),
+        )  # fmt: skip
+        assert layout_reply.get_type_string() == "(u(ia{sv}av))"
+        revision, (meeting_id, _meeting_properties, actions) = layout_reply.unpack()
+        assert (revision, meeting_id) == (first_revision, MEETING_ITEM_ID)
+        assert [(action_id, properties) for action_id, properties, _children in actions] == [
+            (PLAY_ITEM_ID, play_properties),
+            (OPEN_MEETING_FOLDER_ITEM_ID, {"label": "Open folder", "enabled": True, "visible": True}),
+        ]
+        for method, arguments, signature, value in calls_and_replies:
+            reply = call_for_the_reply(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, method, arguments)
+            assert (method, reply.get_type_string(), reply.unpack()) == (method, signature, value)
+    finally:
+        tray.hide()
+
+
+def test_each_item_method_replies_empty(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    from gi.repository import GLib
+
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    position = GLib.Variant("(ii)", (0, 0))
+    try:
+        assert tray.show() is True
+        owner = read_line_within(fake_watcher.stdout, REPLY_TIMEOUT_S).split()[1]
+        for method, arguments in (
+            ("Activate", position),
+            ("SecondaryActivate", position),
+            ("ContextMenu", position),
+            ("Scroll", GLib.Variant("(is)", (1, "vertical"))),
+        ):
+            reply = call_for_the_reply(client_connection, owner, SNI_OBJECT_PATH, SNI_INTERFACE, method, arguments)
+            assert (method, reply.get_type_string()) == (method, "()")
+    finally:
+        tray.hide()
+
+
+def test_an_unknown_menu_method_is_refused_on_the_bus(
+    private_bus_address: str, fake_watcher: subprocess.Popen[str], client_connection: Any
+) -> None:
+    # GDBus refuses a method the introspection does not declare before the tray's handler is called.
+    from gi.repository import Gio, GLib
+
+    tray, owner = show_nested_menu(private_bus_address, fake_watcher)
+    try:
+        reply = call(client_connection, owner, MENU_OBJECT_PATH, MENU_INTERFACE, "Frobnicate", None)
+        assert isinstance(reply, GLib.Error)
+        assert Gio.DBusError.get_remote_error(reply) == UNKNOWN_METHOD_ERROR
+    finally:
+        tray.hide()
+
+
+class RecordingInvocation:
+    """Stands in for a ``Gio.DBusMethodInvocation``: notes each reply in ``steps``, with its signature and value."""
+
+    def __init__(self, steps: list[tuple[Any, ...]]) -> None:
+        self.steps = steps
+
+    def return_value(self, value: Any) -> None:
+        self.steps.append(("reply", None if value is None else (value.get_type_string(), value.unpack())))
+
+    def return_dbus_error(self, error_name: str, message: str) -> None:
+        self.steps.append(("error", error_name, message))
+
+
+def handle_method_call(
+    tray: Any, interface: str, method: str, arguments: Any, steps: list[tuple[Any, ...]] | None = None
+) -> list[tuple[Any, ...]]:
+    """Call the tray's method handler as GDBus would; return ``steps`` (a new list if None) with its replies added."""
+    from gi.repository import GLib
+
+    steps = [] if steps is None else steps
+    object_path = SNI_OBJECT_PATH if interface == SNI_INTERFACE else MENU_OBJECT_PATH
+    parameters = arguments if arguments is not None else GLib.Variant("()", ())
+    tray._handle_method_call(None, ":1.1", object_path, interface, method, parameters, RecordingInvocation(steps))
+    return steps
+
+
+def test_a_method_no_handler_knows_is_answered_by_its_interface(private_bus_address: str) -> None:
+    # GDBus refuses an undeclared method itself (see above), so the handler's own answer is read by calling it.
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", FIRST_MENU)
+    assert handle_method_call(tray, MENU_INTERFACE, "Frobnicate", None) == [
+        ("error", UNKNOWN_METHOD_ERROR, "Frobnicate")
+    ]
+    # Every method of the item's interface is answered empty, a menu method's name included.
+    assert handle_method_call(tray, SNI_INTERFACE, "Frobnicate", None) == [("reply", None)]
+    assert handle_method_call(tray, SNI_INTERFACE, "GetLayout", None) == [("reply", None)]
+
+
+def test_event_replies_before_its_click_is_scheduled_and_event_group_after(
+    private_bus_address: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gi.repository import GLib
+
+    tray = make_tray(private_bus_address, SESSION_ITEM_ID)
+    tray.set_state("duotape-idle", "duotape", NESTED_MENU)
+    # The replies and the scheduled clicks are noted in one list, in the order they happen.
+    steps: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(GLib, "idle_add", lambda _callback, item_id: steps.append(("click", item_id)))
+
+    def steps_of(method: str, arguments: Any) -> list[tuple[Any, ...]]:
+        steps.clear()
+        return handle_method_call(tray, MENU_INTERFACE, method, arguments, steps)
+
+    no_data = GLib.Variant("i", 0)
+    click = GLib.Variant("(isvu)", (PLAY_ITEM_ID, CLICKED_EVENT, no_data, 0))
+    assert steps_of("Event", click) == [("reply", None), ("click", PLAY_ITEM_ID)]
+    hover = GLib.Variant("(isvu)", (PLAY_ITEM_ID, "hovered", no_data, 0))
+    assert steps_of("Event", hover) == [("reply", None)]
+    events = [
+        (PLAY_ITEM_ID, CLICKED_EVENT, no_data, 0),
+        (MEETING_ITEM_ID, "hovered", no_data, 0),
+        (OPEN_MEETING_FOLDER_ITEM_ID, CLICKED_EVENT, no_data, 0),
+    ]
+    assert steps_of("EventGroup", GLib.Variant("(a(isvu))", (events,))) == [
+        ("click", PLAY_ITEM_ID),
+        ("click", OPEN_MEETING_FOLDER_ITEM_ID),
+        ("reply", ("(ai)", ([],))),
+    ]
