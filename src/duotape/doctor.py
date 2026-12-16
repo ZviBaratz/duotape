@@ -6,7 +6,7 @@ import os
 import shutil
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
@@ -321,131 +321,341 @@ def _check_transcriber(settings: Settings) -> DoctorCheck:
     return DoctorCheck(CheckLevel.OK, f"transcriber: {transcriber.whisper_cli}; {model_description}")
 
 
-def collect_checks(
-    settings: Settings,
-    *,
-    which: Callable[[str], str | None] = shutil.which,
-    free_space_gb: Callable[..., int] = free_space_gb,
-    read_graph: Callable[[], PipeWireGraph] = read_graph,
-    video_reason: Callable[[], str | None] | None = None,
-    tray_host_present: Callable[[], bool] = tray_host_present,
-    notification_server_present: Callable[[], bool] = notification_server_present,
-    read_wireplumber_version: Callable[[], WirePlumberVersion | None] = read_wireplumber_version,
-    read_autoswitch_setting: Callable[[], bool | None] = read_autoswitch_setting,
-    read_obs_version: Callable[[], ObsVersion | None] = read_obs_version,
-    read_video_encoder: Callable[[], EncoderChoice | None] | None = None,
-    read_screencast_portal_version: Callable[[], int | None] = read_screencast_portal_version,
-    system: SystemReaders | None = None,
-    read_obs_recordings_dir: Callable[[], Path | None] | None = None,
-    has_pygobject: Callable[[], bool] = is_pygobject_available,
-    read_tray_state: Callable[[], str] = read_tray_unit_state,
-    read_launcher_entry: Callable[[], LauncherEntry | None] = find_launcher_entry,
-) -> list[DoctorCheck]:
+@dataclass(frozen=True)
+class DoctorReaders:
+    """Where ``collect_checks`` reads the system from; tests pass stand-ins, so nothing real is read.
+
+    Attributes
+    ----------
+    which
+        Finds a command on ``PATH``.
+    free_space_gb
+        The free space, in whole GB, of the filesystem holding a folder.
+    read_graph
+        The current audio graph.
+    video_reason
+        Why video is unavailable, or None when OBS is ready; None asks ``duotape.preflight`` for the settings.
+    read_obs_version
+        The installed OBS's version.
+    read_video_encoder, read_obs_recordings_dir
+        The encoder and the recordings folder of OBS's Meeting profile; None reads the profile in OBS's config folder.
+    read_screencast_portal_version
+        The ScreenCast portal's version, or None when no portal answers.
+    has_pygobject
+        Whether PyGObject can be imported.
+    tray_host_present, notification_server_present
+        Whether a tray host shows icons, and whether anything shows notifications.
+    read_tray_state, read_launcher_entry
+        The tray app's unit state (``active``, ``inactive`` …), and the launcher entry in effect (None when there is
+        none).
+    wireplumber
+        Reads WirePlumber's version and its headset autoswitch setting.
+    system
+        Reads the tool versions, whisper.cpp's VAD support and libnotify.
+    """
+
+    which: Callable[[str], str | None] = shutil.which
+    free_space_gb: Callable[..., int] = free_space_gb
+    read_graph: Callable[[], PipeWireGraph] = read_graph
+    video_reason: Callable[[], str | None] | None = None
+    read_obs_version: Callable[[], ObsVersion | None] = read_obs_version
+    read_video_encoder: Callable[[], EncoderChoice | None] | None = None
+    read_obs_recordings_dir: Callable[[], Path | None] | None = None
+    read_screencast_portal_version: Callable[[], int | None] = read_screencast_portal_version
+    has_pygobject: Callable[[], bool] = is_pygobject_available
+    tray_host_present: Callable[[], bool] = tray_host_present
+    notification_server_present: Callable[[], bool] = notification_server_present
+    read_tray_state: Callable[[], str] = read_tray_unit_state
+    read_launcher_entry: Callable[[], LauncherEntry | None] = find_launcher_entry
+    wireplumber: WirePlumberReaders = field(default_factory=WirePlumberReaders)
+    system: SystemReaders = field(default_factory=SystemReaders)
+
+
+# The readers ``duotape doctor`` uses: the real system.
+PRODUCTION_READERS = DoctorReaders()
+
+
+def _tool_checks(readers: DoctorReaders) -> list[DoctorCheck]:
+    """Check that the required tools are on ``PATH``, and the versions of systemd and ffmpeg.
+
+    Parameters
+    ----------
+    readers
+        Where ``which`` and the version readers come from.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        The tools line, then a version line for each of systemd and ffmpeg that is installed.
+    """
+    which = readers.which
+    absent_tools = [tool for tool in REQUIRED_TOOLS if which(tool) is None]
+    if absent_tools:
+        checks = [DoctorCheck(CheckLevel.FAIL, f"missing tools: {', '.join(absent_tools)}")]
+    else:
+        checks = [DoctorCheck(CheckLevel.OK, "tools: " + ", ".join(REQUIRED_TOOLS))]
+    # A missing tool already fails above; it gets no version line.
+    if which(SYSTEMCTL_VERSION_COMMAND[0]) is not None:
+        checks.append(check_systemd(readers.system.read_systemd_version()))
+    if which(FFMPEG_VERSION_COMMAND[0]) is not None:
+        checks.append(check_ffmpeg(readers.system.read_ffmpeg_version()))
+    return checks
+
+
+def _check_free_space(available_gb: int, recordings_dir: Path, *, is_video_off: bool) -> DoctorCheck:
+    """Fail without room for audio; warn without room for video, unless video is off.
+
+    Parameters
+    ----------
+    available_gb
+        The free space, in whole GB, where recordings are saved.
+    recordings_dir
+        The recordings folder, which the line names.
+    is_video_off
+        Whether the settings record audio only. Room for audio but not for video is then an OK line that keeps the
+        reason.
+
+    Returns
+    -------
+    DoctorCheck
+        One line about free space.
+    """
+    space_message = f"{available_gb} GB free for {recordings_dir}"
+    if available_gb < MIN_FREE_SPACE_AUDIO_GB:
+        return DoctorCheck(CheckLevel.FAIL, space_message)
+    if available_gb >= MIN_FREE_SPACE_VIDEO_GB:
+        return DoctorCheck(CheckLevel.OK, space_message)
+    if is_video_off:
+        video_off_note = VIDEO_OFF_NOTE_TEMPLATE.format(reason=f"it needs {MIN_FREE_SPACE_VIDEO_GB} GB")
+        return DoctorCheck(CheckLevel.OK, f"{space_message}; video: {video_off_note}")
+    return DoctorCheck(CheckLevel.WARN, f"{space_message} (video needs {MIN_FREE_SPACE_VIDEO_GB} GB)")
+
+
+def _recordings_folder_checks(settings: Settings, readers: DoctorReaders) -> list[DoctorCheck]:
+    """Check the free space where recordings are saved, and that the recordings folder is private.
+
+    Parameters
+    ----------
+    settings
+        The recordings folder and the recording mode.
+    readers
+        Where the free space is read from.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        The free-space line, then any line about the folder's owner and permissions.
+    """
+    recordings_dir = settings.recordings_dir
+    available_gb = readers.free_space_gb(recordings_dir)
+    space_check = _check_free_space(available_gb, recordings_dir, is_video_off=_is_video_off(settings))
+    return [space_check, *check_recordings_dir_privacy(recordings_dir)]
+
+
+def _audio_checks(settings: Settings, readers: DoctorReaders) -> list[DoctorCheck]:
+    """Check the devices a recording would use, WirePlumber, and the apps that count as a call.
+
+    Parameters
+    ----------
+    settings
+        The chosen devices and the apps the user ignores.
+    readers
+        Where the audio graph and WirePlumber's state are read from.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        One failure when the audio graph cannot be read; otherwise the device, WirePlumber and capturing-apps lines.
+    """
+    try:
+        graph = readers.read_graph()
+    except PipeWireError as err:
+        return [DoctorCheck(CheckLevel.FAIL, f"cannot read the audio setup: {err}")]
+    return [*_check_devices(settings, graph, readers.wireplumber), _check_capturing_apps(settings, graph)]
+
+
+def _video_unavailable_reason(settings: Settings, readers: DoctorReaders) -> str | None:
+    """Return why video cannot be recorded, asking ``duotape.preflight`` unless a reader is given.
+
+    Parameters
+    ----------
+    settings
+        The settings preflight checks OBS against.
+    readers
+        Its ``video_reason``, when not None, answers instead of preflight.
+
+    Returns
+    -------
+    str | None
+        Why video is unavailable, or None when OBS is ready.
+    """
+    if readers.video_reason is not None:
+        return readers.video_reason()
+    from duotape.preflight import video_unavailable_reason
+
+    return video_unavailable_reason(settings)
+
+
+def _read_obs_profile(settings: Settings, readers: DoctorReaders) -> tuple[EncoderChoice | None, Path | None]:
+    """Return the Meeting profile's encoder and recordings folder, reading OBS's config folder unless given readers.
+
+    Parameters
+    ----------
+    settings
+        The settings naming OBS's profile.
+    readers
+        The stand-ins for the encoder and the recordings folder, when they are not None.
+
+    Returns
+    -------
+    tuple[EncoderChoice | None, Path | None]
+        The encoder and the recordings folder; each None when the profile does not name one.
+    """
+    from duotape.obs_setup import default_obs_config_dir, read_profile_encoder, read_profile_recordings_dir
+
+    if readers.read_video_encoder is None:
+        video_encoder = read_profile_encoder(default_obs_config_dir(), settings)
+    else:
+        video_encoder = readers.read_video_encoder()
+    if readers.read_obs_recordings_dir is None:
+        obs_recordings_dir = read_profile_recordings_dir(default_obs_config_dir(), settings)
+    else:
+        obs_recordings_dir = readers.read_obs_recordings_dir()
+    return video_encoder, obs_recordings_dir
+
+
+def _video_checks(settings: Settings, readers: DoctorReaders, *, pygobject_available: bool) -> list[DoctorCheck]:
+    """Check what recording video needs: OBS, its Meeting profile and, with PyGObject, the screen-share portal.
+
+    Parameters
+    ----------
+    settings
+        The recording mode, the recordings folder and OBS's profile.
+    readers
+        Where OBS's state and the portal's version are read from.
+    pygobject_available
+        Whether PyGObject can be imported; without it the screen capture line is left out.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        The video line, the encoder line when the profile names one, a warning when OBS saves elsewhere, and the
+        screen capture line.
+    """
+    is_video_off = _is_video_off(settings)
+    reason = _video_unavailable_reason(settings, readers)
+    checks = [_check_video(reason, readers.read_obs_version, is_video_off=is_video_off)]
+    video_encoder, obs_recordings_dir = _read_obs_profile(settings, readers)
+    if video_encoder is not None:
+        checks.append(DoctorCheck(CheckLevel.OK, f"video encoder: {describe_encoder(video_encoder)}"))
+    checks.extend(check_obs_recordings_dir(obs_recordings_dir, settings.recordings_dir))
+    if pygobject_available:
+        portal_version = readers.read_screencast_portal_version()
+        checks.append(_check_screen_capture(portal_version, is_video_off=is_video_off))
+    return checks
+
+
+def _transcription_checks(settings: Settings, system: SystemReaders) -> list[DoctorCheck]:
+    """Check whisper.cpp and its models, and that whisper.cpp can detect voice activity.
+
+    Parameters
+    ----------
+    settings
+        The transcriber's files, the languages and whether transcription is on.
+    system
+        Where whisper.cpp's VAD support is read from.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        The transcriber line, then a line when whisper.cpp lacks ``--vad``.
+    """
+    transcriber = settings.transcriber
+    transcriber_check = _check_transcriber(settings)
+    supports_vad = system.whisper_supports_vad(transcriber)
+    is_transcription_off = _is_transcription_off(settings)
+    vad_checks = check_whisper_vad(supports_vad, transcriber.whisper_cli, is_transcription_off=is_transcription_off)
+    return [transcriber_check, *vad_checks]
+
+
+def _check_tray_host(has_tray: bool) -> DoctorCheck:
+    """Say whether a tray host shows duotape's icon; without one, a notification that stays on screen is used.
+
+    Parameters
+    ----------
+    has_tray
+        Whether a tray host shows icons.
+
+    Returns
+    -------
+    DoctorCheck
+        An OK line with a tray host, else a WARN line.
+    """
+    if has_tray:
+        return DoctorCheck(CheckLevel.OK, "tray: a tray host shows icons")
+    return DoctorCheck(CheckLevel.WARN, "tray: no tray host shows icons; a notification that stays on screen is used")
+
+
+def _desktop_checks(readers: DoctorReaders, *, pygobject_available: bool) -> list[DoctorCheck]:
+    """Check how the desktop shows a recording, whether the tray app runs, and the launcher entry.
+
+    Parameters
+    ----------
+    readers
+        Where the tray host, the notification server, the tray app's state and the launcher entry are read from.
+    pygobject_available
+        Whether PyGObject can be imported; without it only the launcher entry is checked.
+
+    Returns
+    -------
+    list[DoctorCheck]
+        The tray, notifications and tray app lines (with PyGObject), then any launcher entry line.
+    """
+    checks: list[DoctorCheck] = []
+    if pygobject_available:
+        has_tray = readers.tray_host_present()
+        checks.append(_check_tray_host(has_tray))
+        notifications_check = check_notifications(
+            has_libnotify=readers.system.is_libnotify_available(),
+            has_notify_send=readers.which(NOTIFY_SEND) is not None,
+            has_notification_server=readers.notification_server_present(),
+            has_tray=has_tray,
+        )
+        checks.append(notifications_check)
+        checks.append(check_tray_app(readers.read_tray_state()))
+    checks.extend(check_launcher_entry(readers.read_launcher_entry()))
+    return checks
+
+
+def collect_checks(settings: Settings, *, readers: DoctorReaders = PRODUCTION_READERS) -> list[DoctorCheck]:
     """Run every check and return the report lines (nothing is changed).
 
     Parameters
     ----------
     settings
         duotape's settings.
-    has_pygobject
-        Whether PyGObject can be imported. When it cannot, the report opens with that failure and leaves out the
-        screen capture, tray and notifications checks, which need it.
-    read_tray_state, read_launcher_entry
-        The tray app's unit state (``active``, ``inactive`` …), and the launcher entry in effect (None when there is
-        none); tests pass stand-ins, so they never read the real unit or entry.
-    which, free_space_gb, read_graph, video_reason, tray_host_present, notification_server_present
-        How each check reads the system; tests pass stand-ins, as they do for the other ``read_*`` parameters.
+    readers
+        How each check reads the system; tests pass stand-ins. When PyGObject cannot be imported, the report opens
+        with that failure and leaves out the screen capture, tray and notifications checks, which need it.
 
     Returns
     -------
     list[DoctorCheck]
         The report lines, in the order they are printed.
     """
-    wireplumber = WirePlumberReaders(read_wireplumber_version, read_autoswitch_setting)
-    system = system or SystemReaders()
-    pygobject_available = has_pygobject()
-    checks: list[DoctorCheck] = [check_pygobject(pygobject_available, sys.executable)]
-    absent_tools = [tool for tool in REQUIRED_TOOLS if which(tool) is None]
-    if absent_tools:
-        checks.append(DoctorCheck(CheckLevel.FAIL, f"missing tools: {', '.join(absent_tools)}"))
-    else:
-        checks.append(DoctorCheck(CheckLevel.OK, "tools: " + ", ".join(REQUIRED_TOOLS)))
-    # A missing tool already fails above; it gets no version line.
-    if which(SYSTEMCTL_VERSION_COMMAND[0]) is not None:
-        checks.append(check_systemd(system.read_systemd_version()))
-    if which(FFMPEG_VERSION_COMMAND[0]) is not None:
-        checks.append(check_ffmpeg(system.read_ffmpeg_version()))
-    is_video_off = _is_video_off(settings)
-    available_gb = free_space_gb(settings.recordings_dir)
-    space_message = f"{available_gb} GB free for {settings.recordings_dir}"
-    if available_gb < MIN_FREE_SPACE_AUDIO_GB:
-        checks.append(DoctorCheck(CheckLevel.FAIL, space_message))
-    elif available_gb < MIN_FREE_SPACE_VIDEO_GB:
-        if is_video_off:
-            video_off_note = VIDEO_OFF_NOTE_TEMPLATE.format(reason=f"it needs {MIN_FREE_SPACE_VIDEO_GB} GB")
-            checks.append(DoctorCheck(CheckLevel.OK, f"{space_message}; video: {video_off_note}"))
-        else:
-            checks.append(DoctorCheck(CheckLevel.WARN, f"{space_message} (video needs {MIN_FREE_SPACE_VIDEO_GB} GB)"))
-    else:
-        checks.append(DoctorCheck(CheckLevel.OK, space_message))
-    checks.extend(check_recordings_dir_privacy(settings.recordings_dir))
-    try:
-        graph = read_graph()
-    except PipeWireError as err:
-        checks.append(DoctorCheck(CheckLevel.FAIL, f"cannot read the audio setup: {err}"))
-    else:
-        checks.extend(_check_devices(settings, graph, wireplumber))
-        checks.append(_check_capturing_apps(settings, graph))
-    if video_reason is None:
-        from duotape.preflight import video_unavailable_reason
-
-        reason = video_unavailable_reason(settings)
-    else:
-        reason = video_reason()
-    checks.append(_check_video(reason, read_obs_version, is_video_off=is_video_off))
-    from duotape.obs_setup import default_obs_config_dir, read_profile_encoder, read_profile_recordings_dir
-
-    if read_video_encoder is None:
-        video_encoder = read_profile_encoder(default_obs_config_dir(), settings)
-    else:
-        video_encoder = read_video_encoder()
-    if read_obs_recordings_dir is None:
-        obs_recordings_dir = read_profile_recordings_dir(default_obs_config_dir(), settings)
-    else:
-        obs_recordings_dir = read_obs_recordings_dir()
-    if video_encoder is not None:
-        checks.append(DoctorCheck(CheckLevel.OK, f"video encoder: {describe_encoder(video_encoder)}"))
-    checks.extend(check_obs_recordings_dir(obs_recordings_dir, settings.recordings_dir))
-    # Without PyGObject the screen capture, tray and notifications checks would only repeat the one failure above.
-    # They stay two gates, not one: the transcriber lines sit between them, and the report keeps its order.
-    if pygobject_available:
-        checks.append(_check_screen_capture(read_screencast_portal_version(), is_video_off=is_video_off))
-    checks.append(_check_transcriber(settings))
-    transcriber = settings.transcriber
-    supports_vad = system.whisper_supports_vad(transcriber)
-    is_transcription_off = _is_transcription_off(settings)
-    checks.extend(check_whisper_vad(supports_vad, transcriber.whisper_cli, is_transcription_off=is_transcription_off))
-    if pygobject_available:
-        has_tray = tray_host_present()
-        if has_tray:
-            checks.append(DoctorCheck(CheckLevel.OK, "tray: a tray host shows icons"))
-        else:
-            checks.append(
-                DoctorCheck(
-                    CheckLevel.WARN, "tray: no tray host shows icons; a notification that stays on screen is used"
-                )
-            )
-        checks.append(
-            check_notifications(
-                has_libnotify=system.is_libnotify_available(),
-                has_notify_send=which(NOTIFY_SEND) is not None,
-                has_notification_server=notification_server_present(),
-                has_tray=has_tray,
-            )
-        )
-        checks.append(check_tray_app(read_tray_state()))
-    checks.extend(check_launcher_entry(read_launcher_entry()))
-    return checks
+    pygobject_available = readers.has_pygobject()
+    # Without PyGObject the screen capture, tray and notifications checks would only repeat this first failure: the
+    # video and desktop groups each leave theirs out.
+    pygobject_check = check_pygobject(pygobject_available, sys.executable)
+    return [
+        pygobject_check,
+        *_tool_checks(readers),
+        *_recordings_folder_checks(settings, readers),
+        *_audio_checks(settings, readers),
+        *_video_checks(settings, readers, pygobject_available=pygobject_available),
+        *_transcription_checks(settings, readers.system),
+        *_desktop_checks(readers, pygobject_available=pygobject_available),
+    ]
 
 
 def run_doctor(
