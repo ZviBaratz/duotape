@@ -62,6 +62,7 @@ from duotape.systemd_units import (
     ACTIVE_STATE,
     DEACTIVATING_STATE,
     LISTENING_COPY_UNIT_PREFIX,
+    RELOADING_STATE,
     SESSION_STOP_TIMEOUT_S,
     TRANSCRIBE_UNIT_PREFIX,
     UnitError,
@@ -91,7 +92,7 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 # The session unit's states while a recording starts or runs: the catch-up then does nothing.
-RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, "reloading"})
+RECORDING_STATES = frozenset({ACTIVATING_STATE, ACTIVE_STATE, RELOADING_STATE})
 # The session unit's state while a save (or a discard) ends: the catch-up waits for the unit to end.
 SAVING_STATE = DEACTIVATING_STATE
 # A save's unit ends after its stop sequence, which systemd gives SESSION_STOP_TIMEOUT_S, and after its after-session
