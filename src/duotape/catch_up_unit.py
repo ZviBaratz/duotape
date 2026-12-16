@@ -9,13 +9,12 @@ import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from duotape.job_units import start_job_unit
 from duotape.systemd_units import (
     CATCH_UP_UNIT,
-    UnitError,
     UnitStarter,
     build_systemd_run_command,
     catch_up_unit_properties,
-    is_refused_unit_running,
     is_unit_loaded,
     start_transient_unit,
 )
@@ -93,16 +92,14 @@ def start_catch_up_unit(
     OSError
         If ``systemd-run`` cannot run.
     """
-    try:
-        start_unit(
-            CATCH_UP_UNIT,
-            catch_up_command(launcher),
-            properties=catch_up_unit_properties(),
-            environment=environment,
-            description=CATCH_UP_DESCRIPTION,
-        )
-    except UnitError:
-        if is_refused_unit_running(CATCH_UP_UNIT, is_unit_loaded):
-            LOGGER.info("%s already runs; it does the work", CATCH_UP_UNIT)
-            return
-        raise
+    start_job_unit(
+        CATCH_UP_UNIT,
+        catch_up_command(launcher),
+        properties=catch_up_unit_properties(),
+        environment=environment,
+        description=CATCH_UP_DESCRIPTION,
+        start_unit=start_unit,
+        is_unit_loaded=is_unit_loaded,
+        logger=LOGGER,
+        already_running_note="it does the work",
+    )
