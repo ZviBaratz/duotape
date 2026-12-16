@@ -267,6 +267,8 @@ def run_recorded_checks(
     notification_server: bool = True,
     tray_unit_state: str = "active",
     launcher_entry: LauncherEntry | None = None,
+    has_video_stand_ins: bool = True,
+    reader_calls: list[str] | None = None,
 ) -> RecordedReport:
     """Run every check on stand-in readers that record their calls; a ``graph`` of None cannot be read.
 
@@ -277,14 +279,20 @@ def run_recorded_checks(
     graph
         The audio graph the stand-in for ``read_graph`` returns, or None to make it raise ``PipeWireError``.
     has_pygobject, tools_present, has_notify_send, systemd_version, ffmpeg_version, free_gb, wireplumber_version
-        What the matching stand-in reader answers, as do the remaining parameters.
+        What the matching stand-in reader answers, as do the parameters up to ``launcher_entry``.
+    has_video_stand_ins
+        False leaves ``video_reason``, ``read_video_encoder`` and ``read_obs_recordings_dir`` at None, so
+        ``collect_checks`` asks ``duotape.preflight`` and ``duotape.obs_setup`` (which the test replaces).
+    reader_calls
+        The list the calls are recorded in, shared with stand-ins the test patches in; a new one when None.
 
     Returns
     -------
     RecordedReport
         The report's lines, and the name of each reader called, in order (``which <tool>`` for ``which``).
     """
-    reader_calls: list[str] = []
+    if reader_calls is None:
+        reader_calls = []
 
     def recorded(reader_name: str, value: ReaderValue) -> Callable[..., ReaderValue]:
         def reader(*_arguments: object) -> ReaderValue:
@@ -308,7 +316,7 @@ def run_recorded_checks(
         which=which,
         free_space_gb=recorded("free_space_gb", free_gb),
         read_graph=read_graph,
-        video_reason=recorded("video_reason", video_reason),
+        video_reason=recorded("video_reason", video_reason) if has_video_stand_ins else None,
         tray_host_present=recorded("tray_host_present", tray),
         notification_server_present=recorded("notification_server_present", notification_server),
         wireplumber=WirePlumberReaders(
@@ -316,7 +324,7 @@ def run_recorded_checks(
             read_autoswitch=recorded("read_autoswitch_setting", autoswitch),
         ),
         read_obs_version=recorded("read_obs_version", obs_version),
-        read_video_encoder=recorded("read_video_encoder", video_encoder),
+        read_video_encoder=recorded("read_video_encoder", video_encoder) if has_video_stand_ins else None,
         read_screencast_portal_version=recorded("read_screencast_portal_version", screencast_portal_version),
         system=SystemReaders(
             read_systemd_version=recorded("read_systemd_version", systemd_version),
@@ -324,7 +332,9 @@ def run_recorded_checks(
             whisper_supports_vad=recorded("whisper_supports_vad", supports_vad),
             is_libnotify_available=recorded("is_libnotify_available", has_libnotify),
         ),
-        read_obs_recordings_dir=recorded("read_obs_recordings_dir", obs_recordings_dir),
+        read_obs_recordings_dir=(
+            recorded("read_obs_recordings_dir", obs_recordings_dir) if has_video_stand_ins else None
+        ),
         has_pygobject=recorded("has_pygobject", has_pygobject),
         read_tray_state=recorded("read_tray_state", tray_unit_state),
         read_launcher_entry=recorded("read_launcher_entry", launcher_entry),
@@ -529,6 +539,78 @@ def test_the_whole_report_when_nothing_shows_a_recording_and_space_runs_out(
         ),
     ]
     assert recorded_report.reader_calls == every_reader_call_except(AUTOSWITCH_READER)
+
+
+def test_the_whole_report_when_preflight_and_obs_setup_are_asked(
+    tmp_path: Path, bluetooth_graph: PipeWireGraph, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without stand-ins for the video reason and OBS's profile, doctor asks preflight and OBS's config folder.
+    settings = pinned_settings(tmp_path)
+    obs_config_dir = tmp_path / "obs-studio"
+    obs_recordings_dir = tmp_path / "obs-recordings"
+    obs_recordings_dir.mkdir()
+    reader_calls: list[str] = []
+    settings_passed: list[Settings] = []
+
+    def video_unavailable_reason(passed_settings: Settings) -> str | None:
+        reader_calls.append("video_unavailable_reason")
+        settings_passed.append(passed_settings)
+        return None
+
+    def default_obs_config_dir() -> Path:
+        reader_calls.append("default_obs_config_dir")
+        return obs_config_dir
+
+    def read_profile_encoder(config_dir: Path, passed_settings: Settings) -> EncoderChoice | None:
+        reader_calls.append(f"read_profile_encoder {config_dir}")
+        settings_passed.append(passed_settings)
+        return GPU_ENCODER
+
+    def read_profile_recordings_dir(config_dir: Path, passed_settings: Settings) -> Path | None:
+        reader_calls.append(f"read_profile_recordings_dir {config_dir}")
+        settings_passed.append(passed_settings)
+        return obs_recordings_dir
+
+    monkeypatch.setattr("duotape.preflight.video_unavailable_reason", video_unavailable_reason)
+    monkeypatch.setattr("duotape.obs_setup.default_obs_config_dir", default_obs_config_dir)
+    monkeypatch.setattr("duotape.obs_setup.read_profile_encoder", read_profile_encoder)
+    monkeypatch.setattr("duotape.obs_setup.read_profile_recordings_dir", read_profile_recordings_dir)
+    recorded_report = run_recorded_checks(
+        settings, bluetooth_graph, has_video_stand_ins=False, reader_calls=reader_calls
+    )
+    obs_elsewhere = (
+        f"video: OBS saves to {obs_recordings_dir} before the file is moved to {settings.recordings_dir}; "
+        "run 'duotape setup-obs' again"
+    )
+    assert recorded_report.lines == [
+        PYGOBJECT_LINE,
+        TOOLS_LINE,
+        *TOOL_VERSION_LINES,
+        (CheckLevel.OK, space_line_for(tmp_path, FREE_GB_FOR_EVERYTHING)),
+        *HEADSET_AUDIO_LINES,
+        *READY_VIDEO_LINES,
+        (CheckLevel.WARN, obs_elsewhere),
+        SCREEN_CAPTURE_LINE,
+        ready_transcriber_line(tmp_path),
+        *DESKTOP_LINES,
+    ]
+    video_reason_index = EVERY_READER_CALL.index("video_reason")
+    obs_profile_calls = [
+        "default_obs_config_dir",
+        f"read_profile_encoder {obs_config_dir}",
+        "default_obs_config_dir",
+        f"read_profile_recordings_dir {obs_config_dir}",
+    ]
+    assert recorded_report.reader_calls == [
+        *EVERY_READER_CALL[:video_reason_index],
+        "video_unavailable_reason",
+        "read_obs_version",
+        *obs_profile_calls,
+        # Past the four calls from video_reason to read_obs_recordings_dir, listed above as asked here.
+        *EVERY_READER_CALL[video_reason_index + 4 :],
+    ]
+    assert len(settings_passed) == 3
+    assert all(passed_settings is settings for passed_settings in settings_passed)
 
 
 def test_every_check_passes_with_a_transcriber_and_a_headset(tmp_path: Path, bluetooth_graph: PipeWireGraph) -> None:
@@ -773,6 +855,7 @@ def test_one_obs_stand_in_is_not_ignored(laptop_graph: PipeWireGraph, monkeypatc
         notification_server_present=lambda: True,
         wireplumber=WirePlumberReaders(lambda: CURRENT_WIREPLUMBER, lambda: True),
         system=SystemReaders(lambda: 259, lambda: (8, 0), lambda _transcriber: True, lambda: True),
+        has_pygobject=lambda: True,
         read_tray_state=lambda: "inactive",
         read_launcher_entry=lambda: None,
     )

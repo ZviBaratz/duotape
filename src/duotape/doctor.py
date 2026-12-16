@@ -475,7 +475,20 @@ def _audio_checks(settings: Settings, readers: DoctorReaders) -> list[DoctorChec
 
 
 def _video_unavailable_reason(settings: Settings, readers: DoctorReaders) -> str | None:
-    """Return why video cannot be recorded, or None when OBS is ready, asking preflight unless a reader is given."""
+    """Return why video cannot be recorded, asking ``duotape.preflight`` unless a reader is given.
+
+    Parameters
+    ----------
+    settings
+        The settings preflight checks OBS against.
+    readers
+        Its ``video_reason``, when not None, answers instead of preflight.
+
+    Returns
+    -------
+    str | None
+        Why video is unavailable, or None when OBS is ready.
+    """
     if readers.video_reason is not None:
         return readers.video_reason()
     from duotape.preflight import video_unavailable_reason
@@ -566,7 +579,18 @@ def _transcription_checks(settings: Settings, system: SystemReaders) -> list[Doc
 
 
 def _check_tray_host(has_tray: bool) -> DoctorCheck:
-    """Say whether a tray host shows duotape's icon; without one, a notification that stays on screen is used."""
+    """Say whether a tray host shows duotape's icon; without one, a notification that stays on screen is used.
+
+    Parameters
+    ----------
+    has_tray
+        Whether a tray host shows icons.
+
+    Returns
+    -------
+    DoctorCheck
+        An OK line with a tray host, else a WARN line.
+    """
     if has_tray:
         return DoctorCheck(CheckLevel.OK, "tray: a tray host shows icons")
     return DoctorCheck(CheckLevel.WARN, "tray: no tray host shows icons; a notification that stays on screen is used")
