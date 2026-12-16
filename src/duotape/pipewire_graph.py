@@ -27,6 +27,9 @@ MICROPHONE_CLASSES = (SOURCE_CLASS, VIRTUAL_SOURCE_CLASS)
 DEVICE_MEDIA_CLASSES = (SINK_CLASS, *MICROPHONE_CLASSES)
 CAPTURE_STREAM_CLASS = "Stream/Input/Audio"
 PLAYBACK_STREAM_CLASS = "Stream/Output/Audio"
+STREAM_MEDIA_CLASSES = (CAPTURE_STREAM_CLASS, PLAYBACK_STREAM_CLASS)
+# The class of a sound card or a headset; other devices, such as cameras, are left out.
+AUDIO_DEVICE_CLASS = "Audio/Device"
 BLUETOOTH_API = "bluez5"
 PW_DUMP_TIMEOUT_S = 10
 
@@ -148,8 +151,115 @@ def _parse_device(item: Mapping[str, Any]) -> AudioDevice:
     )
 
 
+def _parse_audio_device(item: Mapping[str, Any], media_class: str) -> AudioDevice | None:
+    """Parse a device object of ``pw-dump``: a sound card or headset, or None for any other kind of device.
+
+    Parameters
+    ----------
+    item
+        The device object.
+    media_class
+        Its ``media.class`` property, or "" when it has none.
+
+    Returns
+    -------
+    AudioDevice | None
+        The audio device; None unless ``media_class`` is ``AUDIO_DEVICE_CLASS``.
+
+    Raises
+    ------
+    KeyError
+        If an audio device has no ``id``.
+    """
+    if media_class != AUDIO_DEVICE_CLASS:
+        return None
+    return _parse_device(item)
+
+
+def _parse_node(item: Mapping[str, Any], props: Mapping[str, Any], media_class: str) -> AudioNode | StreamNode | None:
+    """Parse a node object of ``pw-dump``: a sink or source, an application's stream, or None for any other node.
+
+    Parameters
+    ----------
+    item
+        The node object.
+    props
+        Its ``info.props``.
+    media_class
+        Its ``media.class`` property, or "" when it has none.
+
+    Returns
+    -------
+    AudioNode | StreamNode | None
+        An ``AudioNode`` for a ``DEVICE_MEDIA_CLASSES`` node, a ``StreamNode`` for a capture or playback stream, and
+        None otherwise.
+
+    Raises
+    ------
+    KeyError
+        If an audio node or a stream has no ``id``.
+    """
+    if media_class in DEVICE_MEDIA_CLASSES:
+        return AudioNode(
+            id=item["id"],
+            name=props.get("node.name", ""),
+            description=props.get("node.description", ""),
+            media_class=media_class,
+            device_id=_optional_int(props.get("device.id")),
+        )
+    if media_class in STREAM_MEDIA_CLASSES:
+        return StreamNode(
+            id=item["id"],
+            media_class=media_class,
+            application_name=props.get("application.name", ""),
+            process_id=_optional_int(props.get("application.process.id")),
+        )
+    return None
+
+
+def _parse_link(info: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Parse a link object's ``info``: the (output node, input node) it joins, or None unless both ids are ints."""
+    output_node_id = _optional_int(info.get("output-node-id"))
+    input_node_id = _optional_int(info.get("input-node-id"))
+    if output_node_id is None or input_node_id is None:
+        return None
+    return (output_node_id, input_node_id)
+
+
+def _parse_default_names(
+    item: Mapping[str, Any], default_sink_name: str | None, default_source_name: str | None
+) -> tuple[str | None, str | None]:
+    """Read the default sink's and source's names from a metadata object of ``pw-dump``.
+
+    Only the metadata named ``DEFAULT_METADATA_NAME`` names them. Each of its entries for a default replaces the
+    name before it, an unreadable value included, which sets the name back to None.
+
+    Parameters
+    ----------
+    item
+        The metadata object.
+    default_sink_name, default_source_name
+        The names read from the objects before it, or None.
+
+    Returns
+    -------
+    tuple[str | None, str | None]
+        The default sink's and source's names after this object.
+    """
+    if item.get("props", {}).get("metadata.name") != DEFAULT_METADATA_NAME:
+        return default_sink_name, default_source_name
+    for entry in item.get("metadata") or []:
+        if entry.get("key") == DEFAULT_SINK_KEY:
+            default_sink_name = _read_default_name(entry.get("value"))
+        elif entry.get("key") == DEFAULT_SOURCE_KEY:
+            default_source_name = _read_default_name(entry.get("value"))
+    return default_sink_name, default_source_name
+
+
 def parse_pw_dump(objects: Iterable[Mapping[str, Any]]) -> PipeWireGraph:
     """Build a graph snapshot from ``pw-dump`` output.
+
+    Each object is parsed by its type (device, node, link or metadata); the lists keep the order of the dump.
 
     Parameters
     ----------
@@ -160,6 +270,11 @@ def parse_pw_dump(objects: Iterable[Mapping[str, Any]]) -> PipeWireGraph:
     -------
     PipeWireGraph
         The audio part of the graph.
+
+    Raises
+    ------
+    KeyError
+        If an audio device, an audio node or a stream has no ``id``.
     """
     graph = PipeWireGraph()
     default_sink_name: str | None = None
@@ -169,38 +284,22 @@ def parse_pw_dump(objects: Iterable[Mapping[str, Any]]) -> PipeWireGraph:
         info = item.get("info") or {}
         props = info.get("props", {})
         media_class = props.get("media.class", "")
-        if object_type == DEVICE_TYPE and props.get("media.class") == "Audio/Device":
-            graph.devices.append(_parse_device(item))
-        elif object_type == NODE_TYPE and media_class in DEVICE_MEDIA_CLASSES:
-            graph.nodes.append(
-                AudioNode(
-                    id=item["id"],
-                    name=props.get("node.name", ""),
-                    description=props.get("node.description", ""),
-                    media_class=media_class,
-                    device_id=_optional_int(props.get("device.id")),
-                )
-            )
-        elif object_type == NODE_TYPE and media_class in (CAPTURE_STREAM_CLASS, PLAYBACK_STREAM_CLASS):
-            graph.streams.append(
-                StreamNode(
-                    id=item["id"],
-                    media_class=media_class,
-                    application_name=props.get("application.name", ""),
-                    process_id=_optional_int(props.get("application.process.id")),
-                )
-            )
+        if object_type == DEVICE_TYPE:
+            device = _parse_audio_device(item, media_class)
+            if device is not None:
+                graph.devices.append(device)
+        elif object_type == NODE_TYPE:
+            node = _parse_node(item, props, media_class)
+            if isinstance(node, AudioNode):
+                graph.nodes.append(node)
+            elif isinstance(node, StreamNode):
+                graph.streams.append(node)
         elif object_type == LINK_TYPE:
-            output_node_id = _optional_int(info.get("output-node-id"))
-            input_node_id = _optional_int(info.get("input-node-id"))
-            if output_node_id is not None and input_node_id is not None:
-                graph.links.append((output_node_id, input_node_id))
-        elif object_type == METADATA_TYPE and item.get("props", {}).get("metadata.name") == DEFAULT_METADATA_NAME:
-            for entry in item.get("metadata") or []:
-                if entry.get("key") == DEFAULT_SINK_KEY:
-                    default_sink_name = _read_default_name(entry.get("value"))
-                elif entry.get("key") == DEFAULT_SOURCE_KEY:
-                    default_source_name = _read_default_name(entry.get("value"))
+            link = _parse_link(info)
+            if link is not None:
+                graph.links.append(link)
+        elif object_type == METADATA_TYPE:
+            default_sink_name, default_source_name = _parse_default_names(item, default_sink_name, default_source_name)
     return PipeWireGraph(
         nodes=graph.nodes,
         streams=graph.streams,

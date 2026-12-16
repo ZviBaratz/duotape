@@ -212,6 +212,149 @@ def test_a_stop_during_the_start_does_not_wait_for_a_leftover_obs(paths, setting
     assert "obs.close_leftover" not in events
 
 
+# A status write as a start's order test notes it: every field but the start's time, the folder and the write's time.
+STATUS_FIELDS_THAT_VARY = ("started_at", "folder", "updated_at")
+
+
+def note_each_status_and_tray_step(monkeypatch, dependencies, events: list[str]) -> list[dict]:
+    """Note in ``events`` each status write (as "status") and each tray redraw, and still make them.
+
+    Returns
+    -------
+    list[dict]
+        Each status written, as its fields but ``STATUS_FIELDS_THAT_VARY``, oldest first; filled as the start runs.
+    """
+    statuses_written: list[dict] = []
+
+    def write_status_noting_its_contents(path: Path, status: SessionStatus) -> None:
+        events.append("status")
+        contents = dataclasses.asdict(status)
+        for field_name in STATUS_FIELDS_THAT_VARY:
+            contents.pop(field_name)
+        statuses_written.append(contents)
+        write_status(path, status)
+
+    monkeypatch.setattr(session_module, "write_status", write_status_noting_its_contents)
+    make_tray = dependencies.make_tray
+
+    def make_tray_noting_its_redraws(*arguments):
+        tray = make_tray(*arguments)
+        note_each_tray_redraw(monkeypatch, tray, events)
+        return tray
+
+    dependencies.make_tray = make_tray_noting_its_redraws
+    read_wireplumber_version = dependencies.read_wireplumber_version
+
+    def read_wireplumber_version_noting_the_read():
+        events.append("wireplumber-version?")
+        return read_wireplumber_version()
+
+    dependencies.read_wireplumber_version = read_wireplumber_version_noting_the_read
+    return statuses_written
+
+
+def status_contents(
+    phase: SessionPhase,
+    mode: str = "audio",
+    devices: tuple[str | None, str | None, str, str] = ("", "", "", ""),
+    *,
+    is_obs_asked_to_record: bool = False,
+) -> dict:
+    """Return a status write as ``note_each_status_and_tray_step`` notes it.
+
+    Parameters
+    ----------
+    phase, mode
+        The session's phase and what it records.
+    devices
+        The microphone's and the speaker's node names, then their descriptions.
+    is_obs_asked_to_record
+        Whether OBS was asked to record.
+    """
+    microphone, speaker, microphone_description, speaker_description = devices
+    return {
+        "phase": phase,
+        "mode": mode,
+        "microphone": microphone,
+        "speaker": speaker,
+        "microphone_description": microphone_description,
+        "speaker_description": speaker_description,
+        "warnings": [],
+        "video_note": "",
+        "is_discard_requested": False,
+        "is_obs_asked_to_record": is_obs_asked_to_record,
+        "late_video_file": "",
+    }
+
+
+def test_an_audio_start_takes_its_steps_in_order(
+    paths, settings, laptop_graph: PipeWireGraph, tmp_path: Path, monkeypatch
+) -> None:
+    supervisor, events, dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path)
+    statuses_written = note_each_status_and_tray_step(monkeypatch, dependencies, events)
+    supervisor.start()
+    assert events == [
+        "status",  # the start: no devices yet
+        "status",  # the devices, as soon as they are resolved
+        "recorder.start",
+        "tray.show",
+        f"tray.set_state:{ICON_RECORDING}",
+        "status",  # recording
+        f"tray.set_state:{ICON_RECORDING}",
+        "notify:recording:Recording · audio only",
+        "obs.close_leftover",
+    ]
+    laptop_devices = (
+        laptop_graph.default_source_name,
+        laptop_graph.default_sink_name,
+        LAPTOP_MICROPHONE_DESCRIPTION,
+        LAPTOP_SPEAKER_DESCRIPTION,
+    )
+    assert statuses_written == [
+        status_contents(SessionPhase.STARTING),
+        status_contents(SessionPhase.STARTING, devices=laptop_devices),
+        status_contents(SessionPhase.RECORDING, devices=laptop_devices),
+    ]
+
+
+def test_a_video_start_takes_its_steps_in_order(
+    paths, settings, bluetooth_music_mode_graph: PipeWireGraph, tmp_path: Path, monkeypatch
+) -> None:
+    # A headset the recording switches, with an old WirePlumber: the far side's warning is asked for once, after OBS.
+    supervisor, events, dependencies = make_supervisor(
+        paths, settings, bluetooth_music_mode_graph, tmp_path, mode="video", wireplumber_version=(0, 5, 12)
+    )
+    statuses_written = note_each_status_and_tray_step(monkeypatch, dependencies, events)
+    supervisor.start()
+    headset_output = "bluez_output.AA:BB:CC:DD:EE:FF"
+    headset_input = "bluez_input.AA:BB:CC:DD:EE:FF"
+    assert events == [
+        "status",
+        "status",
+        "recorder.start",
+        "tray.show",
+        f"tray.set_state:{ICON_RECORDING}",
+        "notify:recording:Starting the video…",
+        "obs.launch",
+        "obs.ready",
+        "status",  # OBS is about to be asked to record
+        f"obs.start:{headset_output}.monitor|{headset_input}",
+        "status",  # video, at once
+        "wireplumber-version?",
+        "status",  # recording
+        f"tray.set_state:{ICON_RECORDING}",
+        "notify:recording:Recording · video + audio",
+    ]
+    headset_devices = (headset_input, headset_output, "Test Headphones", "Test Headphones")
+    assert statuses_written == [
+        status_contents(SessionPhase.STARTING),
+        status_contents(SessionPhase.STARTING, devices=headset_devices),
+        status_contents(SessionPhase.STARTING, devices=headset_devices, is_obs_asked_to_record=True),
+        status_contents(SessionPhase.STARTING, "video", headset_devices, is_obs_asked_to_record=True),
+        status_contents(SessionPhase.RECORDING, "video", headset_devices, is_obs_asked_to_record=True),
+    ]
+
+
 def test_a_video_start_leaves_the_leftover_obs_to_its_launch(paths, settings, laptop_graph, tmp_path) -> None:
     supervisor, events, _dependencies = make_supervisor(paths, settings, laptop_graph, tmp_path, mode="video")
     supervisor.start()
