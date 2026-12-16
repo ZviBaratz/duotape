@@ -12,7 +12,7 @@ import pytest
 
 from duotape.audio_recorder import PULSE_CLIENT_NAME
 from duotape.config import Settings, TranscriberSettings
-from duotape.doctor import CheckLevel, DoctorCheck, collect_checks, run_doctor
+from duotape.doctor import CheckLevel, DoctorCheck, DoctorReaders, WirePlumberReaders, collect_checks, run_doctor
 from duotape.doctor_report import format_summary_line
 from duotape.doctor_system import SystemReaders
 from duotape.doctor_tray import LauncherEntry
@@ -58,8 +58,7 @@ def run_checks(
         is_present = has_notify_send if tool == "notify-send" else tools_present
         return f"/usr/bin/{tool}" if is_present else None
 
-    return collect_checks(
-        settings,
+    readers = DoctorReaders(
         which=which,
         free_space_gb=lambda _path: free_gb,
         read_graph=lambda: graph,
@@ -77,11 +76,14 @@ def run_checks(
         has_pygobject=lambda: has_pygobject,
         tray_host_present=lambda: tray,
         notification_server_present=lambda: notification_server,
-        read_wireplumber_version=lambda: wireplumber_version,
-        read_autoswitch_setting=lambda: autoswitch,
+        wireplumber=WirePlumberReaders(
+            read_version=lambda: wireplumber_version,
+            read_autoswitch=lambda: autoswitch,
+        ),
         read_tray_state=lambda: tray_unit_state,
         read_launcher_entry=lambda: launcher_entry,
     )
+    return collect_checks(settings, readers=readers)
 
 
 @pytest.fixture(autouse=True)
@@ -302,16 +304,17 @@ def run_recorded_checks(
             raise PipeWireError(UNREADABLE_GRAPH_ERROR)
         return graph
 
-    checks = collect_checks(
-        settings,
+    readers = DoctorReaders(
         which=which,
         free_space_gb=recorded("free_space_gb", free_gb),
         read_graph=read_graph,
         video_reason=recorded("video_reason", video_reason),
         tray_host_present=recorded("tray_host_present", tray),
         notification_server_present=recorded("notification_server_present", notification_server),
-        read_wireplumber_version=recorded("read_wireplumber_version", wireplumber_version),
-        read_autoswitch_setting=recorded("read_autoswitch_setting", autoswitch),
+        wireplumber=WirePlumberReaders(
+            read_version=recorded("read_wireplumber_version", wireplumber_version),
+            read_autoswitch=recorded("read_autoswitch_setting", autoswitch),
+        ),
         read_obs_version=recorded("read_obs_version", obs_version),
         read_video_encoder=recorded("read_video_encoder", video_encoder),
         read_screencast_portal_version=recorded("read_screencast_portal_version", screencast_portal_version),
@@ -326,6 +329,7 @@ def run_recorded_checks(
         read_tray_state=recorded("read_tray_state", tray_unit_state),
         read_launcher_entry=recorded("read_launcher_entry", launcher_entry),
     )
+    checks = collect_checks(settings, readers=readers)
     lines = [(check.level, check.message) for check in checks]
     return RecordedReport(lines, reader_calls)
 
@@ -757,8 +761,7 @@ def test_a_missing_tool_gets_no_version_line(laptop_graph: PipeWireGraph) -> Non
 def test_one_obs_stand_in_is_not_ignored(laptop_graph: PipeWireGraph, monkeypatch, tmp_path: Path) -> None:
     # A test that passed only the encoder's stand-in had it ignored, and read the real OBS folder.
     monkeypatch.setattr("duotape.obs_setup.default_obs_config_dir", lambda: tmp_path)
-    checks = collect_checks(
-        Settings(),
+    readers = DoctorReaders(
         which=lambda tool: f"/usr/bin/{tool}",
         free_space_gb=lambda _path: 100,
         read_graph=lambda: laptop_graph,
@@ -768,12 +771,12 @@ def test_one_obs_stand_in_is_not_ignored(laptop_graph: PipeWireGraph, monkeypatc
         read_screencast_portal_version=lambda: 5,
         tray_host_present=lambda: True,
         notification_server_present=lambda: True,
-        read_wireplumber_version=lambda: CURRENT_WIREPLUMBER,
-        read_autoswitch_setting=lambda: True,
+        wireplumber=WirePlumberReaders(lambda: CURRENT_WIREPLUMBER, lambda: True),
         system=SystemReaders(lambda: 259, lambda: (8, 0), lambda _transcriber: True, lambda: True),
         read_tray_state=lambda: "inactive",
         read_launcher_entry=lambda: None,
     )
+    checks = collect_checks(Settings(), readers=readers)
     assert any(check.message.startswith("video encoder: GPU") for check in checks)
 
 
