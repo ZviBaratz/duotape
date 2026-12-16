@@ -27,6 +27,7 @@ MODULES_THAT_MUST_NOT_NEED_GI = (
     "duotape.obs_tray_window",
     "duotape.after_session",
     "duotape.catch_up",
+    "duotape.catch_up_unit",
     "duotape.discard",
     "duotape.discard_command",
     "duotape.session_wait",

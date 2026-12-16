@@ -182,7 +182,7 @@ class SessionDependencies:
         Whether the system or the user's systemd manager is stopping (``systemd_units.is_shutting_down``), when a
         job started now would be killed within seconds.
     start_catch_up
-        Starts the catch-up of missed work in its own unit (``catch_up.start_catch_up_unit``): it starts again the
+        Starts the catch-up of missed work in its own unit (``catch_up_unit.start_catch_up_unit``): it starts again the
         jobs an earlier logout, power-off or crash cut short.
     request_stop
         Asks for the session to stop (every stop path goes through this).

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from duotape.audio_recorder import AudioRecorder, count_audio_streams
-from duotape.catch_up import start_catch_up_unit
+from duotape.catch_up_unit import start_catch_up_unit
 from duotape.config import Settings
 from duotape.due_work import write_due_mark
 from duotape.file_manager import open_folder
