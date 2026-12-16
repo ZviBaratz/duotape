@@ -691,6 +691,69 @@ def test_a_catch_up_refused_for_another_reason_is_raised() -> None:
         start_catch_up_unit(LAUNCHER, {}, start_unit=start_unit, is_unit_loaded=lambda _unit: False)
 
 
+def test_the_catch_up_unit_is_started_with_exactly_its_literal_name_argv_and_settings() -> None:
+    start_unit = FakeUnitStarter()
+    start_catch_up_unit(LAUNCHER, {}, start_unit=start_unit)
+    assert start_unit.started == [
+        (
+            "duotape-catch-up",
+            [str(LAUNCHER), "_catch-up"],
+            {
+                "properties": ["Nice=10", f"RuntimeMaxSec={CATCH_UP_RUNTIME_LIMIT_S}"],
+                "environment": {},
+                "description": "duotape catch-up",
+            },
+        )
+    ]
+
+
+def test_a_catch_up_refused_while_one_runs_returns_none_and_journals_exactly_under_the_catch_ups_logger(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    start_unit = FakeUnitStarter(refusal=UnitError("Unit duotape-catch-up.service was already loaded"))
+    with caplog.at_level(logging.INFO):
+        returned = start_catch_up_unit(LAUNCHER, {}, start_unit=start_unit, is_unit_loaded=lambda _unit: True)
+    assert returned is None
+    assert caplog.record_tuples == [
+        ("duotape.catch_up", logging.INFO, "duotape-catch-up already runs; it does the work")
+    ]
+
+
+def test_a_catch_up_refused_while_none_runs_raises_the_refusal_itself_and_journals_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refusal = UnitError("duotape needs systemd 254 or later")
+    with caplog.at_level(logging.INFO), pytest.raises(UnitError) as raised:
+        start_catch_up_unit(
+            LAUNCHER, {}, start_unit=FakeUnitStarter(refusal=refusal), is_unit_loaded=lambda _unit: False
+        )
+    assert raised.value is refusal
+    assert caplog.record_tuples == []
+
+
+@pytest.mark.parametrize(
+    "failure_to_start",
+    [FileNotFoundError("systemd-run"), KeyboardInterrupt()],
+    ids=["os-error", "interrupt"],
+)
+def test_a_catch_up_unit_that_fails_to_start_otherwise_raises_as_is_and_asks_nothing(
+    failure_to_start: BaseException,
+) -> None:
+    def fail_to_start(unit: str, command: Sequence[str], **_options: object) -> None:
+        raise failure_to_start
+
+    asked: list[str] = []
+
+    def is_loaded(unit: str) -> bool:
+        asked.append(unit)
+        return True
+
+    with pytest.raises(type(failure_to_start)) as raised:
+        start_catch_up_unit(LAUNCHER, {}, start_unit=fail_to_start, is_unit_loaded=is_loaded)
+    assert raised.value is failure_to_start
+    assert asked == []
+
+
 def test_the_catch_up_run_command_starts_its_unit_with_systemd_run() -> None:
     run_command = build_catch_up_run_command(LAUNCHER, {"WAYLAND_DISPLAY": "wayland-0", "HOME": "/home/user"})
     assert run_command[:3] == ["systemd-run", "--user", f"--unit={CATCH_UP_UNIT}"]
