@@ -54,7 +54,9 @@ jobs:
           luajit -bl src/duotape/data/duotape-control.lua > /dev/null
 
   test:
-    name: test (${{ matrix.image }})
+    # The check's name comes from `distribution`, not from the image, so that a new Arch pin keeps the name the
+    # branch's required checks list.
+    name: test (${{ matrix.distribution }})
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     strategy:
@@ -63,7 +65,11 @@ jobs:
         # Pinned, so that the image a run starts from changes only here. Fedora moves to each new release by hand;
         # Arch is rolling, and the install script upgrades it to the current packages, so its dated image is only
         # the starting point.
-        image: ["ubuntu:26.04", "debian:13", "fedora:45", "archlinux:base-20261122.0.629543"]
+        include:
+          - { distribution: "ubuntu:26.04", image: "ubuntu:26.04" }
+          - { distribution: "debian:13", image: "debian:13" }
+          - { distribution: "fedora:45", image: "fedora:45" }
+          - { distribution: "archlinux", image: "archlinux:base-20261122.0.629543" }
     steps:
       # The images have no git yet, so this downloads the commit through the API.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
